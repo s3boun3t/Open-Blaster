@@ -4,6 +4,15 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      compatibility:
+        description: Test the evolving Ubuntu development image
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -13,13 +22,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Verify the exact public checkout
         run: python3 -B tools/prepare-public-alpha.py --tracked --check-public
       - name: Python syntax and undefined names (Ruff)
-        run: pipx run --spec ruff==0.17.6 ruff check --select E9,F63,F7,F82 python packaging .github/ci tools/prepare-public-alpha.py
+        run: |
+          pipx run ruff --version
+          pipx run ruff check --select E9,F63,F7,F82 python packaging .github/ci tools/prepare-public-alpha.py
+      - name: CI contract tests
+        run: python3 -B -m unittest discover -s .github/ci -p 'test_ci.py' -v
       - name: ShellCheck
         run: |
           shellcheck --severity=error open-blaster install.sh uninstall.sh packaging/app-launcher.sh python/tests/run-isolated.sh .github/ci/*.sh
@@ -31,10 +44,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/dependency-review-action@v5
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
 
@@ -45,7 +58,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Image cache identity
@@ -53,35 +66,44 @@ jobs:
         run: |
           echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
           echo "uid=$(id -u)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
+      - name: Restore or save CI image cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: image-cache
         with:
           path: ${{ runner.temp }}/openblaster-ci-image.tar
           key: openblaster-ci-${{ runner.os }}-${{ runner.arch }}-${{ steps.identity.outputs.uid }}-${{ steps.identity.outputs.week }}-${{ hashFiles('.github/ci/Dockerfile') }}
       - name: Build or restore Ubuntu 26.04 image
         id: image
+        env:
+          CACHE_HIT: ${{ steps.image-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
+          TIMEFORMAT='CI timing: %3R seconds'
           image="$RUNNER_TEMP/openblaster-ci-image.tar"
+          echo "Image cache hit: $CACHE_HIT"
           if [[ -f "$image" ]]; then
-            docker load -i "$image"
+            time docker load -i "$image"
           else
-            docker build --pull --build-arg "CI_UID=$(id -u)" -t openblaster-alpha-ci .github/ci
-            docker save -o "$image" openblaster-alpha-ci
+            time docker build --pull --build-arg "CI_UID=$(id -u)" -t openblaster-alpha-ci .github/ci
+            time docker save -o "$image" openblaster-alpha-ci
           fi
-          sha256sum "$image"
-          echo "sha256=$(sha256sum "$image" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          stat -c 'Image archive bytes: %s' "$image"
+          digest=$( { time sha256sum "$image"; } )
+          echo "$digest"
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
       - name: Check and record installed dependencies
         run: |
           set -euo pipefail
           docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges openblaster-alpha-ci bash -ec 'apt-get check >&2; dpkg-query -W' > "$RUNNER_TEMP/dependencies.tsv"
-      - uses: actions/upload-artifact@v7
+      - name: Upload dependency inventory
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           archive: true
           name: dependency-inventory
           path: ${{ runner.temp }}/dependencies.tsv
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
+      - name: Upload CI image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           archive: true
           name: ubuntu-ci-image
@@ -97,10 +119,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - name: Download CI image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           skip-decompress: false
           digest-mismatch: error
@@ -112,17 +135,22 @@ jobs:
           IMAGE_SHA256: ${{ needs.environment.outputs.image_sha256 }}
         run: |
           set -euo pipefail
+          TIMEFORMAT='CI timing: %3R seconds'
           {
             [[ "$IMAGE_SHA256" =~ ^[0-9a-f]{64}$ ]]
-            printf '%s  %s\n' "$IMAGE_SHA256" "$RUNNER_TEMP/openblaster-ci-image.tar" | sha256sum --strict -c -
-            docker load -i "$RUNNER_TEMP/openblaster-ci-image.tar"
+            stat -c 'Image archive bytes: %s' "$RUNNER_TEMP/openblaster-ci-image.tar"
+            time (printf '%s  %s\n' "$IMAGE_SHA256" "$RUNNER_TEMP/openblaster-ci-image.tar" | sha256sum --strict -c -)
+            time docker load -i "$RUNNER_TEMP/openblaster-ci-image.tar"
             python3 -B tools/prepare-public-alpha.py --tracked --check-public
-            bash .github/ci/container.sh compile
+            time bash .github/ci/container.sh compile
           } 2>&1 | tee "$RUNNER_TEMP/compile.log"
           mv "$RUNNER_TEMP/openblaster-packages/runtime.tar.gz" "$RUNNER_TEMP/runtime.tar.gz"
-          sha256sum "$RUNNER_TEMP/runtime.tar.gz"
-          echo "sha256=$(sha256sum "$RUNNER_TEMP/runtime.tar.gz" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7
+          stat -c 'Runtime archive bytes: %s' "$RUNNER_TEMP/runtime.tar.gz"
+          digest=$( { time sha256sum "$RUNNER_TEMP/runtime.tar.gz"; } )
+          echo "$digest"
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Upload compile log
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           archive: true
@@ -130,7 +158,8 @@ jobs:
           path: ${{ runner.temp }}/compile.log
           if-no-files-found: warn
           retention-days: 7
-      - uses: actions/upload-artifact@v7
+      - name: Upload compiled runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           archive: true
           name: compiled-runtime
@@ -149,16 +178,18 @@ jobs:
         stage: [demo, dejavu, noto, route, mixer, rate, metadata, package]
     name: ${{ matrix.stage }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - name: Download CI image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           skip-decompress: false
           digest-mismatch: error
           name: ubuntu-ci-image
           path: ${{ runner.temp }}
-      - uses: actions/download-artifact@v8
+      - name: Download compiled runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           skip-decompress: false
           digest-mismatch: error
@@ -171,13 +202,16 @@ jobs:
           RUNTIME_SHA256: ${{ needs.compile.outputs.runtime_sha256 }}
         run: |
           set -euo pipefail
+          TIMEFORMAT='CI timing: %3R seconds'
           {
             [[ "$IMAGE_SHA256" =~ ^[0-9a-f]{64}$ ]]
-            printf '%s  %s\n' "$IMAGE_SHA256" "$RUNNER_TEMP/openblaster-ci-image.tar" | sha256sum --strict -c -
-            docker load -i "$RUNNER_TEMP/openblaster-ci-image.tar"
-            bash .github/ci/container.sh "$CI_STAGE"
+            stat -c 'Image archive bytes: %s' "$RUNNER_TEMP/openblaster-ci-image.tar"
+            stat -c 'Runtime archive bytes: %s' "$RUNNER_TEMP/runtime.tar.gz"
+            time (printf '%s  %s\n' "$IMAGE_SHA256" "$RUNNER_TEMP/openblaster-ci-image.tar" | sha256sum --strict -c -)
+            time docker load -i "$RUNNER_TEMP/openblaster-ci-image.tar"
+            time bash .github/ci/container.sh "$CI_STAGE"
           } 2>&1 | tee "$RUNNER_TEMP/$CI_STAGE.log"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           archive: true
@@ -185,7 +219,7 @@ jobs:
           path: ${{ runner.temp }}/${{ matrix.stage }}.log
           if-no-files-found: warn
           retention-days: 7
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: matrix.stage == 'package' && success()
         with:
           archive: true
@@ -201,16 +235,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - name: Download CI image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           skip-decompress: false
           digest-mismatch: error
           name: ubuntu-ci-image
           path: ${{ runner.temp }}
-      - uses: actions/download-artifact@v8
+      - name: Download compiled runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           skip-decompress: false
           digest-mismatch: error
@@ -223,6 +259,7 @@ jobs:
           SOURCE_DATE_EPOCH: '1767225600'
         run: |
           set -euo pipefail
+          TIMEFORMAT='CI timing: %3R seconds'
           {
             python3 -B tools/prepare-public-alpha.py --tracked --archive "$RUNNER_TEMP/openblaster-sources.tar.gz"
             python3 -B tools/prepare-public-alpha.py --tracked --archive "$RUNNER_TEMP/sources-repeat.tar.gz"
@@ -230,12 +267,14 @@ jobs:
             destination=$(mktemp -d)
             tar -xzf "$RUNNER_TEMP/openblaster-sources.tar.gz" -C "$destination" --no-same-owner --same-permissions
             [[ "$IMAGE_SHA256" =~ ^[0-9a-f]{64}$ ]]
-            printf '%s  %s\n' "$IMAGE_SHA256" "$RUNNER_TEMP/openblaster-ci-image.tar" | sha256sum --strict -c -
-            docker load -i "$RUNNER_TEMP/openblaster-ci-image.tar"
-            CI_SOURCE_DIR="$destination" bash .github/ci/container.sh reproduce
+            stat -c 'Image archive bytes: %s' "$RUNNER_TEMP/openblaster-ci-image.tar"
+            stat -c 'Runtime archive bytes: %s' "$RUNNER_TEMP/runtime.tar.gz"
+            time (printf '%s  %s\n' "$IMAGE_SHA256" "$RUNNER_TEMP/openblaster-ci-image.tar" | sha256sum --strict -c -)
+            time docker load -i "$RUNNER_TEMP/openblaster-ci-image.tar"
+            time env CI_SOURCE_DIR="$destination" bash .github/ci/container.sh reproduce
             (cd "$RUNNER_TEMP" && sha256sum openblaster-sources.tar.gz > openblaster-sources.tar.gz.sha256)
           } 2>&1 | tee "$RUNNER_TEMP/source-distribution.log"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           archive: true
@@ -243,8 +282,8 @@ jobs:
           path: ${{ runner.temp }}/source-distribution.log
           if-no-files-found: warn
           retention-days: 7
-      - uses: actions/upload-artifact@v7
-        if: success() && github.repository == 's3boun3t/OpenBlaster' && (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/public-alpha'))
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: success() && github.repository == 's3boun3t/Open-Blaster' && (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/public-alpha'))
         with:
           archive: true
           name: open-blaster-source-distribution
@@ -252,4 +291,47 @@ jobs:
             ${{ runner.temp }}/openblaster-sources.tar.gz
             ${{ runner.temp }}/openblaster-sources.tar.gz.sha256
           if-no-files-found: error
+          retention-days: 7
+
+  compatibility:
+    if: github.event_name == 'workflow_dispatch' && inputs.compatibility
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Probe evolving Ubuntu dependencies in isolated containers
+        id: probe
+        run: |
+          set -euo pipefail
+          TIMEFORMAT='CI timing: %3R seconds'
+          sed -n '1p' .github/ci/Dockerfile | grep -Eq '^FROM ubuntu:[^[:space:]]+([[:space:]]|$)'
+          time (sed -E '1s/^FROM ubuntu:[^[:space:]]+/FROM ubuntu:devel/' .github/ci/Dockerfile |
+            docker build --pull --build-arg "CI_UID=$(id -u)" -t openblaster-alpha-ci -f - .github/ci)
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            openblaster-alpha-ci bash -ec 'apt-get check >&2; dpkg-query -W' > "$RUNNER_TEMP/evolution-dependencies.tsv"
+          time bash .github/ci/container.sh compile
+          mv "$RUNNER_TEMP/openblaster-packages/runtime.tar.gz" "$RUNNER_TEMP/runtime.tar.gz"
+          digest=$(sha256sum "$RUNNER_TEMP/runtime.tar.gz")
+          echo "$digest"
+          export RUNTIME_SHA256="${digest%% *}"
+          for stage in demo dejavu noto route mixer rate metadata package; do
+            echo "Compatibility stage: $stage"
+            time bash .github/ci/container.sh "$stage"
+          done
+      - name: Record compatibility result
+        if: always()
+        env:
+          PROBE_RESULT: ${{ steps.probe.outcome }}
+        run: |
+          echo "Experimental Ubuntu compatibility: $PROBE_RESULT (non-blocking)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          archive: true
+          name: evolution-dependency-inventory
+          path: ${{ runner.temp }}/evolution-dependencies.tsv
+          if-no-files-found: warn
           retention-days: 7

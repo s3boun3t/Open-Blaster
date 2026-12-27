@@ -39,6 +39,25 @@ def change_stream(snapshot, slot, **changes):
 
 
 class MixerTest(unittest.TestCase):
+    def test_gain_and_balance_boundaries(self):
+        self.assertEqual(audio.scaled_gains((1., .125), 50), (.125, .015625))
+        self.assertEqual(audio.scaled_gains((0., 0.), 100), (1., 1.))
+        self.assertEqual(audio.scaled_gains((1., .5, .25, .125, 0., 1.), 0),
+                         (0.,) * 6)
+        self.assertEqual(audio.route_gains(.5, 0), (.125, .125))
+        self.assertEqual(audio.route_gains(1., -100), (1., 0.))
+        self.assertEqual(audio.route_gains(1., 100), (0., 1.))
+        self.assertEqual(audio.route_gains(0., 100), (0., 0.))
+        self.assertIsNone(audio.stereo_balance(None))
+        self.assertIsNone(audio.stereo_balance((0., 0.)))
+        self.assertEqual(audio.stereo_balance((1., 0.)), -100)
+        self.assertEqual(audio.stereo_balance((0., 1.)), 100)
+        self.assertEqual(audio.stereo_balance((1., 1.)), 0)
+        self.assertEqual(audio.stereo_balance((1., .125)), -50)
+        self.assertTrue(audio.confirmed_gains((.5 ** 3, 0.), (.505 ** 3, 0.)))
+        self.assertFalse(audio.confirmed_gains((.5 ** 3, 0.), (.52 ** 3, 0.)))
+        self.assertFalse(audio.confirmed_gains((1.,), (1., 1.)))
+
     @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
     def test_application_icons_use_the_theme_desktop_and_generic_fallback(self):
         firefox = audio.PlaybackApplication("Firefox", "AE-7", None, None, desktop_id="browser")
@@ -335,4 +354,49 @@ class MixerGtkTest(unittest.TestCase):
         window.show_page("recording")
         self.assertEqual(widget("capture-mic-volume").get_value(), 60)
         self.assertIn(localized("Couper", "Mute"), widget("capture-mic-mute").get_tooltip_text())
+        window.queue_request.assert_not_called()
+
+    def test_pending_fader_cannot_follow_a_replaced_stream_or_hidden_page(self):
+        app = Gtk.Application(application_id="org.openblaster.TestPendingMixer", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1360, 930))
+        window.worker = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+        self.enterContext(patch.object(window.meter, "start"))
+        self.enterContext(patch.object(window.playback_meter, "start"))
+        self.enterContext(patch.object(window.optical_meter, "start"))
+        window.queue_request = Mock()
+        initial = mixer_snapshot()
+        window.render(initial, force=True)
+        window.show_page("mixer")
+        window.present()
+
+        def fader(serial):
+            return next(item for item in descendants(window.grid)
+                        if item.get_name() == f"audio-control-flux-volume-{serial}")
+
+        old = fader(140)
+        self.assertTrue(old.is_sensitive())
+        # Readbacks at zero and after restoration must preserve the control and emit nothing.
+        for gains, expected in (((0., 0.), 0), ((.125, .0625), 50)):
+            window.render(change_stream(initial, 0, volumes=gains))
+            self.assertIs(fader(140), old)
+            self.assertEqual(old.get_value(), expected)
+            window.queue_request.assert_not_called()
+        with patch.object(GLib, "timeout_add", wraps=GLib.timeout_add) as timer:
+            old.set_value(71)
+            pending = timer.call_args.args[1]
+        entries = initial.session.applications
+        renewed = replace(entries[0], target=replace(entries[0].target, serial=240))
+        window.render(replace(initial, session=replace(initial.session, applications=(renewed, *entries[1:]))))
+        self.assertIsNot(fader(240), old)
+        pending()
+        window.queue_request.assert_not_called()
+        current = fader(240)
+        with patch.object(GLib, "timeout_add", wraps=GLib.timeout_add) as timer:
+            current.set_value(72)
+            pending = timer.call_args.args[1]
+        window.show_page("recording")
+        pending()
         window.queue_request.assert_not_called()

@@ -1,0 +1,217 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<interface>
+  <object class="GtkAdjustment" id="volume_adjustment">
+    <property name="lower">0</property>
+    <property name="upper">100</property>
+    <property name="step-increment">1</property>
+    <property name="page-increment">10</property>
+  </object>
+  <object class="GtkBox" id="output">
+    <property name="orientation">horizontal</property>
+    <property name="spacing">4</property>
+    <property name="homogeneous">true</property>
+    <property name="hexpand">true</property>
+    <property name="valign">center</property>
+    <property name="accessible-role">group</property>
+    <child>
+      <object class="GtkButton" id="headphones">
+        <style>
+          <class name="output-choice"/>
+        </style>
+        <child>
+          <object class="GtkBox" id="headphones_face">
+            <property name="orientation">horizontal</property>
+            <property name="spacing">6</property>
+            <child>
+              <object class="GtkImage" id="headphones_icon">
+                <property name="icon-name">audio-headphones-symbolic</property>
+                <property name="hexpand">true</property>
+                <property name="halign">end</property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkLabel" id="headphones_title">
+                <property name="xalign">0</property>
+                <property name="wrap">false</property>
+                <property name="wrap-mode">word-char</property>
+                <property name="hexpand">true</property>
+              </object>
+            </child>
+          </object>
+        </child>
+      </object>
+    </child>
+    <child>
+      <object class="GtkButton" id="speakers">
+        <style>
+          <class name="output-choice"/>
+        </style>
+        <child>
+          <object class="GtkBox" id="speakers_face">
+            <property name="orientation">horizontal</property>
+            <property name="spacing">6</property>
+            <child>
+              <object class="GtkImage" id="speakers_icon">
+                <property name="icon-name">audio-speakers-symbolic</property>
+                <property name="hexpand">true</property>
+                <property name="halign">end</property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkLabel" id="speakers_title">
+                <property name="xalign">0</property>
+                <property name="wrap">false</property>
+                <property name="wrap-mode">word-char</property>
+                <property name="hexpand">true</property>
+              </object>
+            </child>
+          </object>
+        </child>
+      </object>
+    </child>
+  </object>
+  <object class="GtkBox" id="level">
+    <property name="orientation">horizontal</property>
+    <property name="spacing">8</property>
+    <property name="valign">center</property>
+    <style>
+      <class name="overview-volume"/>
+    </style>
+    <child>
+      <object class="GtkButton" id="mute">
+        <property name="name">audio-control-barre-sourdine</property>
+        <property name="valign">center</property>
+        <style>
+          <class name="mute-icon-button"/>
+        </style>
+        <child>
+          <object class="GtkImage" id="mute_icon"/>
+        </child>
+      </object>
+    </child>
+    <child>
+      <object class="GtkScale" id="scale">
+        <property name="orientation">horizontal</property>
+        <property name="adjustment">volume_adjustment</property>
+        <property name="digits">0</property>
+        <property name="draw-value">false</property>
+        <property name="name">audio-control-barre-volume</property>
+        <property name="hexpand">true</property>
+        <property name="valign">center</property>
+        <style>
+          <class name="ob-volume-fader"/>
+        </style>
+      </object>
+    </child>
+    <child>
+      <object class="GtkLabel" id="percent">
+        <property name="xalign">1</property>
+        <property name="wrap">false</property>
+        <property name="wrap-mode">word-char</property>
+        <property name="width-chars">6</property>
+        <style>
+          <class name="ob-volume-value"/>
+        </style>
+      </object>
+    </child>
+  </object>
+  <object class="GtkBox" id="signal_slot">
+    <property name="orientation">horizontal</property>
+    <property name="spacing">0</property>
+    <child>
+      <object class="GtkBox" id="signal">
+        <property name="orientation">vertical</property>
+        <property name="spacing">8</property>
+        <property name="hexpand">true</property>
+        <property name="valign">center</property>
+        <child>
+          <object class="GtkBox" id="process">
+            <property name="orientation">vertical</property>
+            <property name="spacing">2</property>
+            <property name="valign">center</property>
+            <child>
+              <object class="GtkLabel" id="mode_spacer">
+                <property name="label">&#160;</property>
+                <property name="xalign">0</property>
+                <property name="wrap">true</property>
+                <property name="wrap-mode">word-char</property>
+                <style>
+                  <class name="ob-subtle"/>
+                </style>
+              </object>
+            </child>
+            <child>
+              <object class="GtkBox" id="modes">
+                <property name="orientation">horizontal</property>
+                <property name="spacing">4</property>
+                <property name="homogeneous">true</property>
+                <child>
+                  <object class="GtkButton" id="mode_dsp">
+                    <style>
+                      <class name="output-choice"/>
+                    </style>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton" id="mode_sbx">
+                    <style>
+                      <class name="output-choice"/>
+                    </style>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton" id="mode_direct">
+                    <style>
+                      <class name="output-choice"/>
+                    </style>
+                  </object>
+                </child>
+              </object>
+            </child>
+            <child>
+              <object class="GtkLabel" id="requested">
+                <property name="xalign">0.5</property>
+                <property name="wrap">false</property>
+                <property name="wrap-mode">word-char</property>
+                <style>
+                  <class name="ob-subtle"/>
+                </style>
+              </object>
+            </child>
+          </object>
+        </child>
+        <child>
+          <object class="GtkBox" id="optical">
+            <property name="orientation">horizontal</property>
+            <property name="spacing">5</property>
+            <property name="margin-start">12</property>
+            <property name="valign">center</property>
+            <property name="halign">center</property>
+            <style>
+              <class name="footer-optical"/>
+            </style>
+            <child>
+              <object class="GtkBox" id="optical_dot">
+                <property name="valign">center</property>
+                <style>
+                  <class name="sbx-status-dot"/>
+                </style>
+              </object>
+            </child>
+            <child>
+              <object class="GtkLabel" id="optical_title">
+                <property name="xalign">0</property>
+                <property name="wrap">false</property>
+                <property name="wrap-mode">word-char</property>
+                <style>
+                  <class name="ob-value"/>
+                </style>
+              </object>
+            </child>
+          </object>
+        </child>
+      </object>
+    </child>
+  </object>
+</interface>

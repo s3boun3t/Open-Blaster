@@ -84,7 +84,7 @@ def main():
                 # the default when setting one of its ACP port parameters.
                 other = hub.create("node", "other-sink")
                 set_default("other-sink")
-                writer.check_card_identity(("ae9", "AE9", 1, "0000:07:00.0", None, None, None,
+                writer.check_card_identity(("ae9", "AE9", 1, "0000:07:00.0", None, "0.14.1-zxr", None,
                                             "1102:0010", "1102:0071"))
                 for operation, index, changed in (
                         (Operation.AE9_ROUTE, 2, "Route"), (Operation.AE9_PROFILE, 6, "Profile")):

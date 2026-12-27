@@ -11,6 +11,7 @@ This is the only kit module that can change the card. Listen-only apps
 sbae9kit.ae9.
 """
 
+import collections
 from contextlib import contextmanager
 import ctypes
 import ctypes.util
@@ -93,6 +94,7 @@ snd_ctl_elem_info_is_writable = _sig("snd_ctl_elem_info_is_writable", ctypes.c_i
 snd_ctl_elem_value_malloc = _sig("snd_ctl_elem_value_malloc", ctypes.c_int, _P)
 snd_ctl_elem_value_free = _sig("snd_ctl_elem_value_free", None, _vp)
 snd_ctl_elem_value_set_id = _sig("snd_ctl_elem_value_set_id", None, _vp, _vp)
+snd_ctl_elem_value_clear = _sig("snd_ctl_elem_value_clear", None, _vp)
 snd_ctl_elem_read = _sig("snd_ctl_elem_read", ctypes.c_int, _vp, _vp)
 snd_ctl_elem_write = _sig("snd_ctl_elem_write", ctypes.c_int, _vp, _vp)
 snd_ctl_elem_value_get_boolean = _sig("snd_ctl_elem_value_get_boolean", ctypes.c_int, _vp, ctypes.c_uint)
@@ -107,6 +109,11 @@ snd_ctl_elem_value_set_enumerated = _sig("snd_ctl_elem_value_set_enumerated", No
 IEC958_SIZE = 176
 snd_ctl_elem_value_get_iec958 = _sig("snd_ctl_elem_value_get_iec958", None, _vp, ctypes.c_char_p)
 snd_ctl_elem_value_set_iec958 = _sig("snd_ctl_elem_value_set_iec958", None, _vp, ctypes.c_char_p)
+
+snd_ctl_elem_value_get_bytes = _sig("snd_ctl_elem_value_get_bytes", ctypes.c_void_p, _vp)
+snd_ctl_elem_value_set_byte = _sig("snd_ctl_elem_value_set_byte", None, _vp, ctypes.c_uint, ctypes.c_ubyte)
+snd_ctl_elem_tlv_read = _sig("snd_ctl_elem_tlv_read", ctypes.c_int, _vp, _vp,
+                             ctypes.POINTER(ctypes.c_uint), ctypes.c_uint)
 
 snd_ctl_event_malloc = _sig("snd_ctl_event_malloc", ctypes.c_int, _P)
 snd_ctl_event_free = _sig("snd_ctl_event_free", None, _vp)
@@ -123,6 +130,45 @@ class _PollFd(ctypes.Structure):
 snd_ctl_poll_descriptors = _sig("snd_ctl_poll_descriptors", ctypes.c_int, _vp, ctypes.POINTER(_PollFd), ctypes.c_uint)
 
 TYPE_BOOLEAN, TYPE_INTEGER, TYPE_ENUMERATED, TYPE_BYTES, TYPE_IEC958 = 1, 2, 3, 4, 5
+# A control's dB scale from its TLV (kit 0.7.7): the dB at its minimum, the dB
+# per step, and whether the minimum mutes. Value v is min_db + (v - min) * step_db.
+DbScale = collections.namedtuple("DbScale", "min_db step_db mute")
+TLV_CONTAINER, TLV_DB_SCALE, TLV_DB_MINMAX, TLV_DB_MINMAX_MUTE = 0, 1, 4, 5
+TLV_DB_SCALE_MUTE = 0x10000
+
+
+def _s32(word):
+    word &= 0xFFFFFFFF
+    return word - 0x100000000 if word & 0x80000000 else word
+
+
+def parse_db_tlv(words, cmin=0, cmax=0):
+    """A DbScale from TLV words (unsigned ints, as the kernel gives them), or
+    None: DB_SCALE, DB_MINMAX / DB_MINMAX_MUTE (needs the control's range
+    cmin..cmax), the first of those in a CONTAINER. DB_RANGE and DB_LINEAR
+    (several or curved scales) give None."""
+    words = list(words)
+    i = 0
+    while i + 2 <= len(words):
+        kind, size = words[i], words[i + 1]
+        if size < 0 or size % 4 or size // 4 > len(words) - i - 2:
+            return None
+        body = words[i + 2:i + 2 + size // 4]
+        if kind == TLV_CONTAINER:
+            found = parse_db_tlv(body, cmin, cmax)
+            if found:
+                return found
+        elif kind == TLV_DB_SCALE and len(body) >= 2:
+            return DbScale(_s32(body[0]) / 100, (body[1] & 0xFFFF) / 100,
+                           bool(body[1] & TLV_DB_SCALE_MUTE))
+        elif kind in (TLV_DB_MINMAX, TLV_DB_MINMAX_MUTE) and len(body) >= 2:
+            lo, hi = _s32(body[0]) / 100, _s32(body[1]) / 100
+            steps = cmax - cmin
+            return DbScale(lo, (hi - lo) / steps if steps > 0 else 0.0,
+                           kind == TLV_DB_MINMAX_MUTE)
+        i += 2 + (size + 3) // 4
+    return None
+
 EVENT_MASK_VALUE, EVENT_MASK_INFO, EVENT_MASK_ADD = 1, 2, 4
 EVENT_MASK_REMOVE = 0xFFFFFFFF
 
@@ -539,7 +585,8 @@ class Mixer:
             raise AlsaError(errno.ESTALE, f"ALSA control format changed: {c.name}")
         if not c.readable or not snd_ctl_elem_info_is_readable(self._info):
             raise AlsaError(errno.EACCES, f"Unreadable ALSA control: {c.name}")
-        if not 1 <= c.count <= 128 or c.type == TYPE_IEC958 and c.count != 1:
+        limit = 512 if c.type == TYPE_BYTES else 128
+        if not 1 <= c.count <= limit or c.type == TYPE_IEC958 and c.count != 1:
             raise AlsaError(errno.EINVAL, f"Invalid ALSA channel count: {c.name}")
         if writing and (c.inactive or not c.writable or snd_ctl_elem_info_is_inactive(self._info)
                         or not snd_ctl_elem_info_is_writable(self._info)):
@@ -577,6 +624,11 @@ class Mixer:
         return read_channel(c, getter(self._val, 0))
 
     def _read_value(self, name):
+        # The driver may fill only part of the union. Clear before the read,
+        # then restore the verified identity. Terminal _prep calls must
+        # preserve the payload already prepared for a write.
+        snd_ctl_elem_value_clear(self._val)
+        snd_ctl_elem_value_set_id(self._val, self._id)
         if (error := snd_ctl_elem_read(self._h, self._val)) < 0:
             raise _error(error, f"read {name}")
 
@@ -608,6 +660,50 @@ class Mixer:
         err = snd_ctl_elem_write(self._h, self._val)
         if err < 0:
             raise _error(err, f"write {name}")
+
+    @_with_handle
+    def get_bytes(self, name):
+        """Read the bytes of a binary control."""
+        c = self._prep(name)
+        if c.type != TYPE_BYTES:
+            raise TypeError(f"{c.name}: get_bytes() reads bytes controls")
+        self._read_value(c.name)
+        return ctypes.string_at(snd_ctl_elem_value_get_bytes(self._val), c.count)
+
+    @_with_handle
+    def set_bytes(self, name, data, *, write=_DEFAULT_WRITE):
+        """Replace the leading bytes, preserving the remaining readback."""
+        c = self._prep(name, writing=True)
+        if c.type != TYPE_BYTES:
+            raise TypeError(f"{c.name}: set_bytes() writes bytes controls")
+        if write is not _DEFAULT_WRITE and not callable(write):
+            raise ValueError("Expected a synchronous ALSA writer")
+        data = bytes(data)
+        if len(data) > c.count:
+            raise ValueError(f"{c.name}: {len(data)} bytes, the control holds {c.count}")
+        self._read_value(c.name)
+        for i, b in enumerate(data):
+            snd_ctl_elem_value_set_byte(self._val, i, b)
+        self._send(c, write)
+
+    @_with_handle
+    def db_scale(self, name):
+        """Return the control's dB scale from its TLV, if supported."""
+        for words in (64, 1024):           # 256 bytes, then 4 KiB for a long one (kit 0.8.3)
+            # Revalidate the identity before each read by numid.
+            c = self._prep(name)
+            snd_ctl_elem_id_set_numid(self._id, c.numid)
+            buf = (ctypes.c_uint * words)()
+            err = snd_ctl_elem_tlv_read(self._h, self._id, buf, ctypes.sizeof(buf))
+            if err != -errno.ENOMEM:
+                break
+        if err < 0:
+            error = _error(err, f"read {c.name}'s dB scale")
+            self._confirm_loss(error)
+            if -err == errno.ENOMEM:
+                raise error
+            return None
+        return parse_db_tlv(buf[:], c.min, c.max)
 
     def _check_card(self, index, card_id):
         with _releases() as releases:
@@ -642,9 +738,7 @@ class Mixer:
     def set(self, name, value, *, write=_DEFAULT_WRITE):
         """Set a scalar on all channels or an integer value per channel."""
         c = self._prep(name, writing=True)
-        if write is _DEFAULT_WRITE:
-            write = snd_ctl_elem_write
-        if not callable(write):
+        if write is not _DEFAULT_WRITE and not callable(write):
             raise ValueError("Expected a synchronous ALSA writer")
         values = channel_values(c, value)
         self._read_channels(c, True)
@@ -655,6 +749,13 @@ class Mixer:
                 snd_ctl_elem_value_set_enumerated(self._val, ch, value)
             else:
                 snd_ctl_elem_value_set_integer(self._val, ch, value)
+        self._send(c, write)
+
+    def _send(self, c, write):
+        if write is _DEFAULT_WRITE:
+            write = snd_ctl_elem_write
+        if not callable(write):
+            raise ValueError("Expected a synchronous ALSA writer")
         self._prep(c, writing=True)
         self._pending = c, replace(c, items=c.items.copy())
         try:

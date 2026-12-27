@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runtime  # noqa: E402
 import build_proof  # noqa: E402
+import ui_build  # noqa: E402
 
 ROOT = runtime.ROOT
 APP = Path("usr/lib/open-blaster")
@@ -38,7 +39,7 @@ def products(build, *, installed=False):
             build_proof.verify(build, kind)
     files = {}
     for path in runtime.runtime_paths():
-        if path.is_absolute() or ".." in path.parts or path in files or path in (LIB, MO):
+        if path.is_absolute() or ".." in path.parts or path in files or path in (LIB, MO, ui_build.PRODUCT):
             raise ValueError(f"Invalid runtime entry: {path}")
         source = ROOT / ("packaging/app-launcher.sh" if path == Path("open-blaster") else path)
         if path.parts[:2] == ("assets", "runtime") and not source.exists():
@@ -52,13 +53,25 @@ def products(build, *, installed=False):
                 raise ValueError("Unexpected artwork layout")
         files[path] = data, 0o755 if path == Path("open-blaster") else 0o644
     files[LIB] = read(build / LIB), 0o755
-    peq = Path("python/peq.py")
-    template, mode = files[peq]
-    marker = b"@NATIVE_SHA256@"
-    if template.count(marker) != 1:
-        raise ValueError("Missing or ambiguous PEQ library fingerprint")
-    files[peq] = template.replace(marker, sha256(files[LIB][0]).hexdigest().encode()), mode
+    for module in (Path("python/peq.py"), Path("python/tone.py")):
+        template, mode = files[module]
+        marker = b"@NATIVE_SHA256@"
+        if template.count(marker) != 1:
+            raise ValueError(f"Missing or ambiguous native library fingerprint: {module}")
+        files[module] = template.replace(marker, sha256(files[LIB][0]).hexdigest().encode()), mode
     files[MO] = read(build / (MO if installed else Path("po/openblaster.mo"))), 0o644
+    if installed:
+        bundle = read(build / ui_build.PRODUCT)
+        ui_build.validate_bundle(bundle, ui_build.sources())
+    else:
+        bundle = ui_build.verify(build)
+    files[ui_build.PRODUCT] = bundle, 0o644
+    loader = Path("python/ui/resources.py")
+    source, mode = files[loader]
+    marker = b"@UI_SHA256@"
+    if source.count(marker) != 1:
+        raise ValueError("Missing or ambiguous UI resource fingerprint")
+    files[loader] = source.replace(marker, sha256(bundle).hexdigest().encode()), mode
     return files
 
 
@@ -181,7 +194,7 @@ def main(build, action, *args):
         os.execv(sys.executable, [sys.executable, "-IB", str(tests / TESTS / "check_build.py"),
                                   str(build / LIB), str(build / "po/openblaster.mo")])
     if action == "run":
-        for path in (LIB, MO):
+        for path in (LIB, MO, ui_build.PRODUCT):
             print(tests / path, sha256(files[path][0]).hexdigest(), flush=True)
         os.execv("/usr/bin/bash", ["bash", str(tests / TESTS / "run-isolated.sh"), "meson", *args])
 

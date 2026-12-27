@@ -294,7 +294,8 @@ class AdmissionTest(unittest.TestCase):
                 worker=pool, pending=pending, audio_writer=writer, request=object(),
                 level_drag=None, deferred_snapshot=None, refresh_id=0,
                 discard_volume=Mock(), discard_balance=Mock(), cancel_capture=Mock(),
-                clear_help=Mock(),
+                clear_help=Mock(), _closed=False, cancel_dialogs=Mock(),
+                unwatch_resize_animations=Mock(), release_presentation=Mock(),
                 stop_listen=Mock(side_effect=lambda: self.assertFalse(writer.closing.is_set())),
                 cancel_rate_preview=Mock(side_effect=lambda: self.assertTrue(writer.closing.is_set())),
                 meter=Mock(), playback_meter=Mock(), optical_meter=Mock(), stop_channel_test=Mock(),
@@ -307,7 +308,7 @@ class AdmissionTest(unittest.TestCase):
                     win.level_intents = {("target", "volume"): ({"percent": 45}, 75)}
                     win.active_level = win.request_level = win.level_readback = object()
                     self.assertFalse(Overview.close_overview(win))
-                    win.optical_meter.stop.assert_called_once_with()
+                    win.optical_meter.close.assert_called_once_with()
                     win.stop_listen.assert_called_once_with()
                     self.assertFalse(win.level_intents)
                     self.assertIsNone(win.request_level)

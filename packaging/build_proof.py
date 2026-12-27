@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 RECIPES = ("VERSION", "meson.build", "python/meson.build", "po/meson.build",
            "packaging/build_proof.py")
 PRODUCERS = {
-    "native": (("python/pipewire_writer.c", "python/meter_peaks.c", "python/peq.c"),
+    "native": (("python/pipewire_writer.c", "python/meter_peaks.c", "python/peq.c", "python/tone.c", "python/tone.h",
+                "python/pipewire_graph.c"),
                "python/pipewire_writer.so"),
     "catalog": (("po/openblaster-python-fr.po",), "po/openblaster.mo"),
 }
@@ -53,7 +54,7 @@ def write(path, data):
 
 def snapshot_bytes(name, data, stamp):
     header = json.dumps(stamp, sort_keys=True).encode()
-    if name.endswith(".c"):
+    if name.endswith((".c", ".h")):
         return b"/* " + header + b" */\n#line 1\n" + data
     return b"# " + header + b"\n" + data
 
@@ -67,7 +68,7 @@ def product_record(build, kind):
         path = build / name
         content = read(path)
         header = content.split(b"\n", 1)[0]
-        stamp = json.loads(header[3:-3] if name.endswith(".c") else header[2:])
+        stamp = json.loads(header[3:-3] if name.endswith((".c", ".h")) else header[2:])
         if (stamp["inputs"] != fingerprints
                 or content != snapshot_bytes(name, data[name], stamp)
                 or (generation is not None and generation != stamp["generation"])):

@@ -4,9 +4,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Search existing issues first. Please keep vulnerabilities and private data out of public issues; see the [security policy](https://github.com/s3boun3t/OpenBlaster/security/policy).
+        Search existing issues first. Please keep vulnerabilities and private data out of public issues; see the [security policy](https://github.com/s3boun3t/Open-Blaster/security/policy).
 
-        Consultez d’abord les tickets existants. Gardez les vulnérabilités et données privées hors des tickets publics ; voir la [politique de sécurité](https://github.com/s3boun3t/OpenBlaster/security/policy).
+        Consultez d’abord les tickets existants. Gardez les vulnérabilités et données privées hors des tickets publics ; voir la [politique de sécurité](https://github.com/s3boun3t/Open-Blaster/security/policy).
   - type: textarea
     id: need
     attributes:

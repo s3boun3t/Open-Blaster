@@ -4,6 +4,16 @@
 
 ## English
 
+### 0.2.0-alpha.1
+
+- **ZxR Direct.** Switch between RCA speakers and ACM headphones on PCM 1 when the driver and installed ACP profile expose both ports. The output shares one software volume. On ZxR5, a blue halo shows an active route when jack detection is uncertain. Green also requires reliable detection.
+- **Playback and recording.** Redesigned signal paths show application icons, formats and the active route. The ZxR display separates PCM activity from SBX status and confirms successful SBX changes in green. Speaker calibration adapts to narrow windows.
+- **Reliability.** Pending switches are cancelled if their target changes. Meter readers no longer overlap during rapid switches. Closing a window releases its observers. The equalizer handles card removal.
+- **Drivers and audio.** Updated to SbAe9-Kit 0.8.3. Standard AE-9 output selection checks ALSA readback with driver 0.15.0. ZxR5 adds checks for Direct and processed routes and clearer 4.0/4.1 indications. A compatible dedicated driver and its profiles are installed separately.
+- **Internals.** GTK4 templates and separate audio and command modules simplify maintenance. Channel test signals and read-only PipeWire inventory now use C. The application retains a `pw-dump` fallback and recovers from interrupted graph updates. Debian packaging works in French locales.
+
+Hardware coverage remains partial on ZxR, AE-7 and standard AE-9. Ubuntu desktop and hardware checks remain open. See [installation](README.md#install-or-try) and [compatibility](README.md#compatibility).
+
 ### 0.1.0-alpha.3 · Release candidate
 
 This version includes the changes from the unpublished alpha.2, as well as the subsequent AE-9, performance and build improvements.
@@ -54,9 +64,19 @@ This version includes the changes from the unpublished alpha.2, as well as the s
 
 - In a clean Ubuntu 26.04.1 LTS amd64 virtual machine, APT installed and removed the test package. The application version, French and English launches, and all three demo cards were checked as an ordinary user. A separate user install, upgrade and removal preserved the existing preferences. Ubuntu desktop integration and physical audio remain to be tested.
 - On Linux Mint 27, the source candidate used for packaging validation passed 364 isolated GTK4 tests and four private PipeWire benches. Hardware tests cover the ZxR paths documented in the compatibility matrix and selected AE-7 features. AE-9 observations and meters were checked in simulation. Its hardware writes remain disabled. Driver, profile and routing determine which hardware controls are available.
-- Use [GitHub Issues](https://github.com/s3boun3t/OpenBlaster/issues) for questions and bugs. Use the private channel for vulnerabilities once enabled. See [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).
+- Use [GitHub Issues](https://github.com/s3boun3t/Open-Blaster/issues) for questions and bugs. Use the private channel for vulnerabilities once enabled. See [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).
 
 ## Français
+
+### 0.2.0-alpha.1
+
+- **ZxR en Direct.** Basculez entre enceintes RCA et casque ACM sur PCM 1 lorsque le pilote et le profil ACP installé exposent les deux ports. Le volume logiciel est commun. Sur ZxR5, un halo bleu signale une route active si le branchement est incertain. Le vert exige aussi une détection fiable.
+- **Lecture et enregistrement.** Les nouveaux chemins du signal indiquent les applications, les formats et la route active. Sur ZxR, l’affichage distingue l’activité PCM de l’état SBX et confirme en vert les bascules SBX réussies. Le calibrage des enceintes s’adapte aux fenêtres étroites.
+- **Fiabilité.** Les bascules en attente sont annulées si leur cible change. Les lecteurs des vumètres ne se chevauchent plus lors de changements rapides. La fermeture de la fenêtre libère ses observateurs. L’égaliseur gère la disparition de la carte.
+- **Pilotes et audio.** Passage à SbAe9-Kit 0.8.3. Sur AE-9 standard avec le pilote 0.15.0, l’application vérifie la sortie sélectionnée par relecture ALSA. Sur ZxR5, elle contrôle les routes Direct et traitées et précise les indications 4.0 et 4.1. Le pilote dédié compatible et ses profils s’installent séparément.
+- **Maintenance.** Les modèles GTK4 et la séparation des modules audio et de commande facilitent les évolutions. Le signal de test des enceintes et l’inventaire PipeWire en lecture seule passent en C. L’application conserve le secours `pw-dump` et reprend le suivi après interruption du graphe. La construction Debian fonctionne en environnement francophone.
+
+La validation matérielle reste partielle sur ZxR, AE-7 et AE-9 standard. Le bureau et le matériel sous Ubuntu restent à qualifier. Voir [installation](README.fr.md#installer-ou-essayer) et [compatibilité](README.fr.md#compatibilité).
 
 ### 0.1.0-alpha.3 · Candidat à la publication
 
@@ -108,4 +128,4 @@ Cette version inclut les changements de l’alpha 2, non publiée, ainsi que les
 
 - Dans une machine virtuelle Ubuntu 26.04.1 LTS amd64 propre, APT a installé puis retiré le paquet d’essai. La version applicative, les lancements en français et en anglais et les trois cartes en démo ont été vérifiés avec un compte ordinaire. Une installation utilisateur distincte, sa mise à jour et son retrait ont conservé les préférences existantes. L’intégration au bureau et l’audio sur matériel restent à tester sous Ubuntu.
 - Sous Linux Mint 27, le candidat source final du lot d’empaquetage a passé 364 tests GTK4 isolés et quatre bancs PipeWire privés. La validation matérielle porte sur les trajets ZxR documentés dans la matrice de compatibilité et certaines fonctions de l’AE-7. L’AE-9 est couverte en simulation et ses écritures matérielles sont désarmées. Le pilote, le profil et le routage déterminent les commandes matérielles disponibles.
-- Utilisez [GitHub Issues](https://github.com/s3boun3t/OpenBlaster/issues) pour vos questions et les bugs. Utilisez le canal privé pour les vulnérabilités après son activation. Voir [Contribuer](CONTRIBUTING.md#français) et [Sécurité](SECURITY.md#français).
+- Utilisez [GitHub Issues](https://github.com/s3boun3t/Open-Blaster/issues) pour vos questions et les bugs. Utilisez le canal privé pour les vulnérabilités après son activation. Voir [Contribuer](CONTRIBUTING.md#français) et [Sécurité](SECURITY.md#français).

@@ -8,17 +8,23 @@ from i18n import gettext_text as tr
 from audio_types import CardState, OpticalLevels, Session, volume_percent
 from sbae9kit import mixer
 from . import common
-from .common import EQ_CONTROLS, EQ_GAINS
+from .common import EQ_CONTROLS, EQ_GAINS, EQ_BAND_KEYS
 
 # Control names based on SbAe9-SBC 0.25.0, adapted for the ZxR.
 DRIVER_ALIAS = "sb_zxr"
+SEPARATE_PCM_DRIVER = "0.15.0-zxr5"
 OUTPUT_SELECT = "Output Select"
 DIRECT_OUTPUT = "Direct Output"
 LINE_MUTE = ("Rear RCA In Mute Switch", mixer.TYPE_BOOLEAN)
 MASTER_MAX = 90
 MIC_MAX = 99
 RCA_DIRECT = "RCA Direct"
+ACM_DIRECT = "Casque Direct"
+DIRECT_PORTS = {RCA_DIRECT: "Enceintes", ACM_DIRECT: "Casque"}
 ZXR_OUTPUTS = {
+    "creative-zxr-direct-acm;direct-stereo;zxr-direct-acm": ACM_DIRECT,
+    "creative-zxr-direct-acm;zxr-direct-acm": ACM_DIRECT,
+    "creative-zxr-direct-acm": ACM_DIRECT,
     "creative-zxr-direct;direct-stereo;zxr-direct-rca": RCA_DIRECT,
     "creative-zxr-direct;zxr-direct-rca": RCA_DIRECT,
     "creative-zxr-direct": RCA_DIRECT,
@@ -39,13 +45,19 @@ ZXR_STEREO_MIX_PROFILES = (
     "output:direct-stereo+input:stereo-fallback",
     "output:stereo-fallback+output:optical_out+input:stereo-fallback",
 )
+SBX_CONTROLS = common.sbx_controls("Scout Mode")
+DSP_CONTROLS = SBX_CONTROLS | EQ_CONTROLS
 ZXR_PLAYBACK_CONTROLS = {
     "output": (OUTPUT_SELECT, mixer.TYPE_ENUMERATED),
     "direct_output": (DIRECT_OUTPUT, mixer.TYPE_ENUMERATED),
     "jack_headphones": ("Headphone Jack", mixer.TYPE_BOOLEAN),
     "acm_gain": ("ACM 600 Ohm Gain", mixer.TYPE_BOOLEAN),
+    "acm_gain_applied": ("ACM Gain Applied", mixer.TYPE_ENUMERATED),
+    "card_answering": ("Card Answering", mixer.TYPE_BOOLEAN),
+    "optical": ("Optical Out Playback Switch", mixer.TYPE_BOOLEAN),
+    "mirror": ("Optical Out Mirror Switch", mixer.TYPE_BOOLEAN),
     "speakers": ("Speaker Config", mixer.TYPE_ENUMERATED),
-    **common.sbx_controls("Scout Mode"),
+    **SBX_CONTROLS,
     **EQ_CONTROLS,
     "sbx_bass_crossover": ("FX Bass Crossover (10 Hz)", mixer.TYPE_INTEGER),
 }
@@ -105,9 +117,24 @@ def integer_readback(key, control, value, *, stored):
     return value, tuple(range(minimum, maximum + 1))
 
 
+def driver_ready(card):
+    """The 0.15 integration requires a usable PCI DMA binding."""
+    if not card.driver or not card.driver.startswith("0.15."):
+        return True
+    answering = card.settings.get("card_answering")
+    return bool(card.driver == SEPARATE_PCM_DRIVER
+                and card.module == "snd_hda_codec_creative_ae9"
+                and card.module_srcversion and card.pci and card.pci_id == "1102:0012"
+                and card.subsystem_id in ("1102:0033", "1102:0010")
+                and card.zxr_dma_state == "active" and card.zxr_dma_quiesce
+                and answering and answering.value is True and not answering.writable
+                and not answering.inactive)
+
+
 def zxr_rate_driver(card):
     return (card and card.key == "zxr" and card.module == "snd_hda_codec_creative_ae9"
-            and card.driver == "0.14.1-zxr" and card.module_srcversion
+            and card.driver in ("0.14.1-zxr", SEPARATE_PCM_DRIVER) and card.module_srcversion
+            and driver_ready(card)
             and card.pci_id == "1102:0012" and card.subsystem_id in ("1102:0033", "1102:0010"))
 
 
@@ -149,10 +176,18 @@ def zxr_capture_prerequisite(key):
             "morph": "morph_enabled"}.get(key)
 
 
-def rca_stereo(card: CardState, session: Session):
+def direct_stereo(card: CardState, session: Session):
+    route = session.playback_route
+    if not route or DIRECT_PORTS.get(route.output) != card.requested_output:
+        return False
+    if route.output == ACM_DIRECT and card.driver != SEPARATE_PCM_DRIVER:
+        return False
+    if card.driver == SEPARATE_PCM_DRIVER and card.pcm:
+        encoding = {"S16_LE": "S16LE", "S32_LE": "S32LE"}.get(card.pcm_format)
+        if not encoding or session.node_format != encoding or session.node_rate != card.pcm[0]:
+            return False
     return (session.channels == 2 and card.pcm_confirmed
-            and (not card.pcm or (card.pcm_endpoint == "pcm1p" and card.pcm[1] == 2))
-            and card.requested_output == "Enceintes")
+            and (not card.pcm or (card.pcm_endpoint == "pcm1p" and card.pcm[1] == 2)))
 
 
 def playback_controls(card: CardState, session: Session):
@@ -160,13 +195,19 @@ def playback_controls(card: CardState, session: Session):
     route = session.playback_route
     if not route:
         return None
-    if route.output == RCA_DIRECT:
+    if route.output in DIRECT_PORTS:
         volume = bool(session.volume and session.stereo_gains)
-        return volume, volume and session.rca_mute_available and not route.hw_mute
-    if (not route.profile_confirmed or session.channels != 2 or not card.pcm_confirmed
+        mute = volume and session.rca_mute_available and not route.hw_mute
+        if card.driver == SEPARATE_PCM_DRIVER:
+            mute = mute and card.master_enabled is True
+        return volume, mute
+    if (not route.profile_confirmed or "output:analog-surround-51" in route.profile_name
+            or session.channels != 2 or not card.pcm_confirmed
             or (card.pcm and (card.pcm_endpoint != "pcm0p" or card.pcm[1] != 2))):
         return None
     processed = zxr_processed_output(card)
+    if card.driver == SEPARATE_PCM_DRIVER and not processed:
+        return None
     if route.profile_name and processed and card.requested_output != route.output:
         return None
     return processed and card.master_writable, processed and card.switch_writable
@@ -204,10 +245,21 @@ def microphone_level(card: CardState):
 
 def paired_profiles(profile_name, props, direct):
     current, other = ("direct-stereo", "stereo-fallback") if direct else ("stereo-fallback", "direct-stereo")
+    # These profiles have an independent DBpro input or six-channel playback.
+    # They have no Direct peer preserving the same mappings.
+    if not direct:
+        if (profile_name in ("output:stereo-fallback+input:optical_in",
+                             "output:stereo-fallback+input:rear_line_in")
+                and props.get("device.profile.name") == "stereo-fallback"):
+            return ()
+        if (profile_name in ("output:analog-surround-51+input:stereo-fallback",
+                             "basic:output:analog-surround-51+input:stereo-fallback")
+                and props.get("device.profile.name") == "analog-surround-51"):
+            return ()
     if (props.get("device.profile.name", current) != current
             or not re.fullmatch(rf"(basic:)?output:{current}(\+output:optical_out)?(\+input:stereo-fallback)?",
                                 profile_name)):
-        return ()
+        return None
     paired = profile_name.replace("output:" + current, "output:" + other)
     if not direct and "+output:optical_out" in paired:
         # A confirmed RCA selection can drop the optical output mapping.
@@ -359,9 +411,9 @@ def processed_mode_block(card, session, outputs):
     return None
 
 
-def processing_choices(snapshot, outputs, *, rca):
+def processing_choices(snapshot, outputs, *, direct_pcm1):
     card = snapshot.card
-    if rca:
+    if direct_pcm1:
         return () if processed_mode_block(card, snapshot.session, outputs) else ("DSP", "SBX")
     output = card.settings.get("output")
     master = card.settings.get("sbx_master")
@@ -380,8 +432,8 @@ def processing_choices(snapshot, outputs, *, rca):
         if zxr_speaker_direct(card):
             if RCA_DIRECT in outputs:
                 modes.append("Direct")
-        elif output.value != "Headphones" or (
-                direct_port and direct_port.writable and "Headphones" in direct_port.choices):
+        elif card.driver != SEPARATE_PCM_DRIVER and (output.value != "Headphones" or (
+                direct_port and direct_port.writable and "Headphones" in direct_port.choices)):
             modes.append("Direct")
     return tuple(modes)
 
@@ -461,3 +513,119 @@ def optical_levels(node, props, gains, mute, channels):
                    for v in (*props.values(), *node.props.values()))):
         return None
     return OpticalLevels((soft[0], soft[1]), gains, mute, props["softMute"])
+
+
+def zxr_speaker_indices(layout):
+    return {"2.0": (0, 1), "2.1": (0, 1, 3), "4.0": (0, 1, 4, 5),
+            "4.1": (0, 1, 3, 4, 5), "5.1": tuple(range(6))}.get(layout, ())
+
+
+def zxr_speaker_layout_clock_blocked(snapshot):
+    card, session = snapshot.card, snapshot.session
+    return bool(card and session and card.key == "zxr" and card.requested_output == "Enceintes"
+                and zxr_processed_output(card) and card.pcm_confirmed and card.pcm
+                and speaker_layout_rate(card, session) > max(rates.ZXR_DSP))
+
+
+def zxr_effect_choices(snapshot, key):
+    card, session = snapshot.card, snapshot.session
+    if key == "sbx_master":
+        return zxr_sbx_master_choices(snapshot)
+    settings = card.settings
+    item = settings.get(key)
+    if not item or item.value is None or not item.writable:
+        return ()
+    playback_effect = key in DSP_CONTROLS or key == "sbx_bass_crossover"
+    if not (zxr_processed_controls(card) or playback_effect and zxr_running_stereo_192(snapshot)):
+        return ()
+    scout = settings.get("sbx_scout")
+    master = settings.get("sbx_master")
+    if key in EQ_CONTROLS:
+        if scout and scout.value is not False:
+            return ()
+        if key == "eq_preset":
+            # The ZxR driver reports Custom for unmatched bands. That index does not load a curve.
+            return tuple(choice for choice in item.choices if choice != "Custom")
+        return item.choices
+    if key == "speakers" or key in ZXR_SPEAKER_CONTROLS:
+        if card.requested_output != "Enceintes":
+            return ()
+        layout = settings.get("speakers")
+        indices = zxr_speaker_indices(layout.value) if layout else ()
+        if key == "speakers":
+            # A live layout write reconfigures the speaker pins and DSP, even to 2.0.
+            if zxr_speaker_layout_clock_blocked(snapshot):
+                return ()
+            valid = ("2.0", "2.1") if session.channels == 2 else ("4.0", "4.1", "5.1") if session.channels == 6 else ()
+            if speaker_layout_rate(card, session) > max(rates.ZXR_DSP):
+                valid = tuple(value for value in valid if value == "2.0")
+            return tuple(value for value in item.choices if value in valid)
+        if key.rsplit("_", 1)[-1].isdigit():
+            return item.choices if int(key.rsplit("_", 1)[-1]) in indices else ()
+        if key == "speaker_full_rear" and 4 not in indices:
+            return ()
+        if key == "speaker_sub_boost":
+            return ()
+        if key == "speaker_crossover":
+            redirect = settings.get("speaker_redirect")
+            return item.choices if redirect and redirect.value else ()
+        return item.choices if indices else ()
+    if key in SBX_CONTROLS or key == "sbx_bass_crossover":
+        if key == "sbx_scout":
+            return item.choices if master and master.value is True else (False,) if item.value else ()
+        if not master or master.value is not True:
+            return ()
+        if scout and scout.value is not False:
+            return ()
+        effect = key.removeprefix("sbx_").rsplit("_", 1)[0]
+        if key == "sbx_smart_mode":
+            effect = "smart"
+        switch = settings.get(f"sbx_{effect}_switch")
+        return item.choices if key.endswith("_switch") or switch and switch.value else ()
+    return ()
+
+
+def choices_for(snapshot, key, target, *, direct_pcm1, processing_choices):
+    card, session = snapshot.card, snapshot.session
+    setting = card.settings.get("output")
+    if key == "processed_mode" and direct_pcm1(snapshot):
+        return processing_choices(snapshot)
+    if key == "output" and setting and target.route.profile_name:
+        route = target.route
+        profile_ready = (not session.wireplumber_seen or session.zxr_device == (
+            route.device_id, route.device_serial, route.profile))
+        if direct_pcm1(snapshot):
+            if not profile_ready:
+                return ()
+            processed = tuple(port for port in ZXR_PORTS if port in route.alternate_outputs
+                              and not processed_clock_block(card, session, output=port))
+            if card.driver != SEPARATE_PCM_DRIVER:
+                return processed
+            jack = card.settings.get("jack_headphones")
+            port = card.settings.get("direct_output")
+            if not port or not port.writable or port.inactive:
+                return processed
+            direct = tuple(r.output for r in route.routes
+                           if r.output in DIRECT_PORTS and r.output != route.output
+                           and ZXR_PORTS[DIRECT_PORTS[r.output]] in port.choices
+                           and (r.output != ACM_DIRECT or (session.volume and session.stereo_gains
+                                and jack and jack.value is True
+                                and not jack.writable and not jack.inactive)))
+            return processed + direct
+        direct_choice = ((RCA_DIRECT,) if profile_ready and RCA_DIRECT in route.alternate_outputs
+                         and "Direct Stereo" in setting.choices else ())
+        if setting.value in ZXR_PORTS.values() and setting.writable:
+            return tuple(r.output for r in route.routes if ZXR_PORTS.get(r.output) in setting.choices) + direct_choice
+        if setting.value == "Direct Stereo":
+            port = card.settings.get("direct_output")
+            return tuple(k for k, item in ZXR_PORTS.items()
+                         if port and port.writable and item in port.choices) + direct_choice
+    if direct_pcm1(snapshot):
+        return ()
+    if key == "output" and setting and setting.value == "Direct Stereo":
+        port_setting = card.settings.get("direct_output")
+        if port_setting and port_setting.writable:
+            return tuple(port for port, item in ZXR_PORTS.items() if item in port_setting.choices)
+    if key == "eq_flat":
+        return (True,) if all(zxr_effect_choices(snapshot, band) for band in EQ_BAND_KEYS) else ()
+    return zxr_effect_choices(snapshot, key)

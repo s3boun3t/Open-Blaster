@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Freeze the bytes Ninja will actually compile, even with preserved mtimes.
 native_inputs = custom_target('native-inputs',
-  input: ['pipewire_writer.c', 'meter_peaks.c', 'peq.c'],
-  output: ['pipewire_writer.c', 'meter_peaks.c', 'peq.c'],
+  input: ['pipewire_writer.c', 'meter_peaks.c', 'peq.c', 'tone.c', 'tone.h', 'pipewire_graph.c'],
+  output: ['pipewire_writer.c', 'meter_peaks.c', 'peq.c', 'tone.c', 'tone.h', 'pipewire_graph.c'],
   command: [py, proof, 'snapshot', meson.project_build_root(), 'native'],
   build_always_stale: true)
 
 # Loaded by ctypes, without a lib prefix or a Python extension suffix.
-writer = shared_module('pipewire_writer', native_inputs,
+tone = static_library('tone', [native_inputs[3], native_inputs[4]],
+  pic: true,
+  c_args: ['-fno-fast-math', '-ffp-contract=off', '-frounding-math',
+           '-ffile-prefix-map=' + meson.project_source_root() + '=.'])
+writer = shared_module('pipewire_writer', [native_inputs[0], native_inputs[1], native_inputs[2],
+                                          native_inputs[5]],
+  link_whole: tone,
   name_prefix: '',
   # Distribute the same stripped module that the release tests exercise.
   link_args: get_option('buildtype') == 'release' ? ['-Wl,-s'] : [],

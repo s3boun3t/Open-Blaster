@@ -21,11 +21,12 @@ case "$1" in
       fi
     done
     python3 -B tools/prepare-public-alpha.py --check-public
-    python3 -B -c 'import sys, gi; print(sys.version, gi.__version__, sys._is_gil_enabled()); assert sys.version_info >= (3, 14)'
+    python3 -B -c 'import sys, gi; print(sys.version, gi.__version__, getattr(sys, "_is_gil_enabled", lambda: "unknown")()); assert sys.version_info >= (3, 14)'
     cat /etc/os-release
     meson --version
     ninja --version
     meson setup /tmp/build --wrap-mode=nodownload
+    python3 -B .github/ci/check_test_parity.py --check /tmp/build
     meson compile -C /tmp/build -v test-root
     OPENBLASTER_DISTRIBUTION_BUILD=/tmp/build python3 -B -m unittest discover -s python/tests -p test_distribution.py -v
     python3 -B .github/ci/verify-runtime.py /tmp/build
@@ -55,13 +56,9 @@ case "$1" in
     cd /app
     export PYTHONPATH=/app/python:/app/python/tests OPENBLASTER_TEST_RECEIPT=/runtime/test-root.json
     case "$1" in
-      demo) bash python/tests/run-isolated.sh --inside meson smoke demo ;;
-      dejavu|noto)
-        for language in fr en; do
-          bash python/tests/run-isolated.sh --inside meson gtk "$language-$1"
-        done
+      demo|dejavu|noto|route|mixer|rate|metadata)
+        python3 -B /src/.github/ci/check_test_parity.py --run "$1"
         ;;
-      route|mixer|rate|metadata) bash python/tests/run-isolated.sh --inside meson pipewire "$1" ;;
       package)
         package=(/runtime/packages/*.deb)
         test "${#package[@]}" = 1

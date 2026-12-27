@@ -42,3 +42,23 @@ EQ_GAINS.update({key: (f"EQ {band} Volume", mixer.TYPE_INTEGER)
                  for key, band in zip(EQ_BAND_KEYS, EQ_BANDS)})
 EQ_CONTROLS = {"eq_switch": ("EQ Switch", mixer.TYPE_BOOLEAN),
                "eq_preset": ("EQ Preset", mixer.TYPE_ENUMERATED), **EQ_GAINS}
+
+
+def bass_supported(snapshot):
+    card, session = snapshot.card, snapshot.session
+    if not card:
+        return False
+    if card.key == "ae9":
+        return True
+    speakers = card.settings.get("speakers")
+    return card.output == "Casque" or bool(
+        card.output == "Enceintes" and session and session.channels == 2
+        and speakers and speakers.value == "2.0"
+    )
+
+
+def equalizer_path(card):
+    switch = card.settings.get("eq_switch") if card else None
+    return bool(switch and switch.value is not None
+                and (switch.inactive is False or switch.inactive is None and switch.writable)
+                and (card.processing or "").startswith("DSP"))

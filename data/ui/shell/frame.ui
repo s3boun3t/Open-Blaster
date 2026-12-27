@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<interface>
+  <object class="GtkScrolledWindow" id="frame">
+    <property name="hscrollbar-policy">external</property>
+    <property name="vscrollbar-policy">never</property>
+    <child>
+      <object class="GtkBox" id="shell">
+        <property name="orientation">vertical</property>
+        <property name="spacing">0</property>
+        <style>
+          <class name="ob-shell"/>
+          <class name="overview-shell"/>
+        </style>
+        <child>
+          <object class="GtkGrid" id="body">
+            <property name="vexpand">true</property>
+            <child>
+              <object class="GtkScrolledWindow" id="navigation">
+                <property name="hscrollbar-policy">never</property>
+                <style>
+                  <class name="overview-sidebar-scroll"/>
+                </style>
+                <layout>
+                  <property name="column">0</property>
+                  <property name="row">0</property>
+                </layout>
+              </object>
+            </child>
+            <child>
+              <object class="GtkBox" id="main_area">
+                <property name="orientation">vertical</property>
+                <property name="spacing">12</property>
+                <property name="hexpand">true</property>
+                <style>
+                  <class name="overview-content"/>
+                </style>
+                <layout>
+                  <property name="column">1</property>
+                  <property name="row">0</property>
+                </layout>
+                <child>
+                  <object class="GtkScrolledWindow" id="scroll">
+                    <property name="hscrollbar-policy">never</property>
+                    <property name="vexpand">true</property>
+                    <child>
+                      <object class="GtkGrid" id="workspace">
+                        <property name="row-spacing">16</property>
+                        <property name="column-spacing">16</property>
+                        <child>
+                          <object class="GtkBox" id="identity_column">
+                            <property name="orientation">vertical</property>
+                            <property name="spacing">16</property>
+                            <property name="valign">start</property>
+                            <property name="hexpand">false</property>
+                            <layout>
+                              <property name="column">0</property>
+                              <property name="row">0</property>
+                            </layout>
+                            <child>
+                              <object class="GtkBox" id="identity">
+                                <property name="orientation">vertical</property>
+                                <property name="spacing">12</property>
+                                <property name="valign">start</property>
+                                <property name="hexpand">false</property>
+                                <style>
+                                  <class name="ob-card"/>
+                                  <class name="overview-identity"/>
+                                </style>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkGrid" id="grid">
+                            <property name="column-homogeneous">true</property>
+                            <property name="column-spacing">16</property>
+                            <property name="row-spacing">16</property>
+                            <property name="hexpand">true</property>
+                            <property name="valign">start</property>
+                            <layout>
+                              <property name="column">1</property>
+                              <property name="row">0</property>
+                            </layout>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkLabel" id="session_status">
+                    <property name="label"></property>
+                    <property name="xalign">0</property>
+                    <property name="wrap">false</property>
+                    <property name="wrap-mode">word-char</property>
+                    <property name="ellipsize">end</property>
+                    <style>
+                      <class name="ob-subtle"/>
+                      <class name="overview-status"/>
+                    </style>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkGrid" id="footer">
+                    <property name="column-homogeneous">true</property>
+                    <property name="column-spacing">12</property>
+                    <property name="row-spacing">8</property>
+                    <property name="vexpand">false</property>
+                    <style>
+                      <class name="ob-card"/>
+                      <class name="overview-footer"/>
+                    </style>
+                  </object>
+                </child>
+              </object>
+            </child>
+          </object>
+        </child>
+      </object>
+    </child>
+  </object>
+</interface>

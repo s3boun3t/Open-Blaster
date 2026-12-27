@@ -1,7 +1,7 @@
 # Code repris de SbAe9-SBC
 
-Le [lot 5](#19-décembre-2026--lot-5-mixeur-et-protections-décriture) décrit
-les quatre modules embarqués actuels et leurs écarts au Kit 0.7.2.
+Les quatre modules embarqués reposent sur le Kit 0.8.3.
+Les sections antérieures conservent la provenance des versions historiques.
 
 À l’origine, `__init__.py` et `mixer.py` provenaient de la copie installée de
 SbAe9-SBC 0.25.0, qui embarque SbAe9-Kit 0.4.2. Ils conservent leur licence
@@ -252,3 +252,76 @@ une réconciliation périodique des valeurs et métadonnées. Le cache sert à
 l'observation graphique. Les observations et relectures des commandes
 continuent d'utiliser le mixeur frais et ses protections `write_prepared`.
 La fermeture et l'avis de rechargement libèrent le descripteur observateur.
+
+
+## 21 décembre 2026 · K1, Kit 0.8.1
+
+Base GPL-2.0-only [fe02b86fdc12270aa022384f21fc1029bb85bf61](https://github.com/3xHelix/SbAe9-Kit/tree/fe02b86fdc12270aa022384f21fc1029bb85bf61).
+Comparaison à trois sources avec 0.7.2 amont et le témoin local A6e.3.
+Les quatre modules restent embarqués. Les modules Qt, la mise à jour
+automatique et les simulations amont restent dans les sources de
+qualification épinglées. L'application conserve ses propres simulations.
+
+- Nettoyage du tampon valeur avant chaque lecture ALSA (y compris les
+  lectures initiales des écritures). La revalidation d'identité après
+  préparation conserve le contenu à envoyer. Le nettoyage des métadonnées
+  reste obligatoire.
+- Reprise des API binaires et de dB/TLV avec les protections locales
+  d'identité, de cardinalité, d'accès, de perte de carte et de fermeture.
+  Les écritures binaires bénéficient du même rappel synchrone et de
+  write_prepared que les valeurs scalaires. Aucun appel applicatif ajouté.
+- Le catalogue amont distingue AE-5 et AE-5 Plus par sous-système.
+  L'adaptateur kit_boards conserve leur exclusion des cibles autorisées.
+  Le DSD AE-7 reste désactivé dans les capacités de base ; le nom de
+  l'option du pilote 0.14.2 est documentaire.
+- Les validations locales des énumérations, des canaux et des cibles
+  restent en place, ainsi que l'observateur et les particularités AE-9/ZxR.
+
+| Module | SHA-256 amont 0.8.1 | SHA-256 adapté |
+| --- | --- | --- |
+| __init__.py | `5e74b8b9a2888e5ff0895466d71e2d3bda756518ca4c3b99658b40b148025da3` | `5e74b8b9a2888e5ff0895466d71e2d3bda756518ca4c3b99658b40b148025da3` |
+| ae9.py | `0b7d9ee04c5eaddaecc92ca0e2d5120bde29d677a1468f908c5df8956860a576` | `a98cb7ced2acbd4fc5cfcf682bfa2f33eb8f0ce10473058f2e2ebe9f569e1373` |
+| boards.py | `4684ca8b1064a3e5d59620515bb2414db1070160fecb76291591c4f56458a982` | `4684ca8b1064a3e5d59620515bb2414db1070160fecb76291591c4f56458a982` |
+| mixer.py | `286b36aeefdcbfffb37a692da7dc132bfed88c279b6ae9b9e9691633566fd46a` | `5d312b5246ae2c30293250e61004ee880c686e1515f0e4637d46bdf67f8ab337` |
+
+## 22 décembre 2026 · K2, Kit 0.8.2
+
+Base GPL-2.0-only [406681a6b56ca5db17db62123e9bb8ceffa63a3d](https://github.com/3xHelix/SbAe9-Kit/commit/406681a6b56ca5db17db62123e9bb8ceffa63a3d).
+Le diff depuis K1 change uniquement KIT_VERSION dans les quatre modules
+de production. Les trois autres modules conservent leurs empreintes K1
+et toutes les adaptations locales. Le nouveau relevé AE-9 du pilote
+0.14.2, les échelles dB, les états inactifs et les tests associés restent
+au banc amont. Les simulations Open Blaster et les gardes de compatibilité
+restent celles de C3i-tone.
+
+| Module | SHA-256 amont 0.8.2 | SHA-256 adapté |
+| --- | --- | --- |
+| __init__.py | `87125170e30920679cdb5c609ab845b09345ca22bc5099382f13a1b3b39e90f1` | `87125170e30920679cdb5c609ab845b09345ca22bc5099382f13a1b3b39e90f1` |
+| ae9.py | `0b7d9ee04c5eaddaecc92ca0e2d5120bde29d677a1468f908c5df8956860a576` | `a98cb7ced2acbd4fc5cfcf682bfa2f33eb8f0ce10473058f2e2ebe9f569e1373` |
+| boards.py | `4684ca8b1064a3e5d59620515bb2414db1070160fecb76291591c4f56458a982` | `4684ca8b1064a3e5d59620515bb2414db1070160fecb76291591c4f56458a982` |
+| mixer.py | `286b36aeefdcbfffb37a692da7dc132bfed88c279b6ae9b9e9691633566fd46a` | `5d312b5246ae2c30293250e61004ee880c686e1515f0e4637d46bdf67f8ab337` |
+
+## 26 décembre 2026 · Kit 0.8.3
+
+Base GPL-2.0-only [v0.8.3](https://github.com/3xHelix/SbAe9-Kit/commit/0319095264e0f92798653abeacaf894585a039c8), révision
+`0319095264e0f92798653abeacaf894585a039c8`. Le tag annoté et le commentaire de l’archive concordent.
+SHA-256 de l’archive `b1d1cb46a37781653d3edef4d78d1f0489095aba3eedd859aff4638ab1fdfbab`.
+
+Les fonctions de recherche privilégient `ae-` puis `ae9-`. Le nom affiché
+par défaut conserve le préfixe historique. Le préavis reste `ae9-reload`.
+Open Blaster lit ce fichier et conserve sa sélection de cartes dans
+`kit_boards.py`, qui exclut AE-5 et AE-5 Plus. Les fonctions de commande
+du Kit fournissent des chemins ou du texte. Le module `updates.py`, les
+outils de relevé et les simulations amont restent hors distribution.
+
+Les adaptations K2 de `ae9.py` et du mixeur sont conservées. Sur ENOMEM,
+`db_scale` passe de 256 octets à 4 Kio une seule fois. La vérification
+locale de l’identité et des droits précède chaque lecture par numid.
+Le second ENOMEM remonte au demandeur. La perte confirmée ferme le handle.
+
+| Module | SHA-256 amont 0.8.3 | SHA-256 intégré |
+| --- | --- | --- |
+| __init__.py | `e4acd4bf877c775bbabc8b02f1caeaff12bcf7b291e884453cde73c21dc1efee` | `e4acd4bf877c775bbabc8b02f1caeaff12bcf7b291e884453cde73c21dc1efee` |
+| ae9.py | `7d6b55f7c287e2ae3323de7469fc2c54cabb9abed887b08bf56463ec31f7d5aa` | `fb0188e58e88466ffab4d862b51c4b465f37d0027c90e25007c57441803200be` |
+| boards.py | `17ff541f9c4a77085a80cc9b0ac592272acf004ed97a8afa1f4a890a54ac25ca` | `17ff541f9c4a77085a80cc9b0ac592272acf004ed97a8afa1f4a890a54ac25ca` |
+| mixer.py | `bf26b7c14c57ad77b3409adbe92e752302eb1ec0fa16c0900c22a8823cfb64b6` | `00b653ce5b916a2a73aa421a747b8ec2dd25b2682fb3939f933747d52f5b89d7` |

@@ -88,6 +88,7 @@ scrollbar slider { background: alpha(@ob_muted, .72); }
 scrollbar slider:hover { background: @ob_muted; }
 separator { background: @ob_line; }
 .ob-subtle.ob-error { color: @ob_red; }
+.ob-subtle.ob-success { color: @ob_activity; }
 .ob-header { min-height: 36px; }
 .ob-sidebar { padding: 8px 12px; }
 .ob-shell.horizontal .ob-sidebar { padding: 20px 12px; }
@@ -251,12 +252,47 @@ scale.ob-volume-fader:disabled slider {
 .overview-identity.overview-identity-compact { padding: 12px; }
 .overview-identity-compact .ob-device { font-size: 1.24em; }
 
-.playback-path-stage {
-  border: 1px solid @ob_line;
-  border-radius: 8px;
-  padding: 10px;
+.playback-path-stage { min-height: 56px; }
+.signal-badge {
+  padding: 3px 6px;
+  border-radius: 20px;
+  font-size: .79em;
+  font-weight: bold;
+  background: alpha(currentColor, .13);
 }
-.signal-path-icon { color: @ob_accent; }
+@media (prefers-color-scheme: dark) {
+  .signal-badge { color: #c1cbd9; }
+  .rate-44100 { color: #5abfff; }
+  .rate-48000 { color: #38dbc4; }
+  .rate-88200 { color: #c69cff; }
+  .rate-96000 { color: #ffac5c; }
+  .rate-176400 { color: #f884c0; }
+  .rate-192000 { color: #f7d358; }
+  .bits-16 { color: #83b8ff; }
+  .bits-24 { color: #ff9b72; }
+  .signal-path-icon, .playback-path-stage .direct { color: #8ad898; }
+  .signal-path-icon.input { color: #f39dc9; }
+  .signal-path-icon.alsa-symbolic, .signal-mark.alsa-symbolic { color: #abb9ff; }
+  .signal-path-icon.pipewire-symbolic, .signal-mark.pipewire-symbolic { color: #62c6ff; }
+  .signal-mark { color: #b39bff; }
+}
+@media (prefers-color-scheme: light) {
+  .signal-badge { color: #49576a; }
+  .rate-44100 { color: #005487; }
+  .rate-48000 { color: #006456; }
+  .rate-88200 { color: #653595; }
+  .rate-96000 { color: #883d00; }
+  .rate-176400 { color: #942457; }
+  .rate-192000 { color: #715300; }
+  .bits-16 { color: #235495; }
+  .bits-24 { color: #943117; }
+  .signal-path-icon, .playback-path-stage .direct { color: #246335; }
+  .signal-path-icon.input { color: #952856; }
+  .signal-path-icon.alsa-symbolic, .signal-mark.alsa-symbolic { color: #414c98; }
+  .signal-path-icon.pipewire-symbolic, .signal-mark.pipewire-symbolic { color: #005f96; }
+  .signal-mark { color: #62419c; }
+}
+.playback-path-stage.tight .signal-badge { padding: 3px; font-size: .75em; }
 .signal-path-toggle button { min-width: 7em; }
 
 .playback-diagram, .playback-inspector, .playback-badge {
@@ -352,7 +388,6 @@ scale.playback-balance { padding: 4px; min-width: 24px; }
     background: @ob_panel; border-color: @ob_line; box-shadow: none;
   }
 }
-.playback-path-stage { min-height: 52px; }
 .meter-tick { font-size: .79em; }
 .meter-segments block {
   min-height: 8px;
@@ -577,23 +612,14 @@ scale.ob-volume-fader.eq-band-fader slider {
   border-radius: 8px;
   padding: 8px;
 }
-.recording-zxr-sources .capture-source {
-  min-height: 46px;
-  padding: 7px 10px;
-}
 .recording-mic-options { margin-top: 6px; }
 .recording-mic-field .capture-read-only { padding: 9px 10px; }
-.recording-tall .recording-mic-field,
-.recording-tall .recording-zxr-format-field {
+.recording-tall .recording-mic-field {
   border: 1px solid @ob_line;
   background: @ob_bg;
   border-radius: 12px;
   padding: 12px;
 }
-.recording-zxr-meter .capture-db { font-size: 2em; }
-.recording-peak-button { min-height: 26px; padding: 2px 6px; }
-.recording-mute { color: @ob_text; padding: 7px 12px; }
-.recording-mute.capture-muted { color: @ob_red; background: @ob_red_soft; border-color: @ob_red; }
 .recording-zxr-controls { margin-top: 8px; }
 .mixer-unavailable label { color: @ob_muted; }
 .scout-feature { border: 1px solid @ob_line; border-radius: 12px; }
@@ -743,7 +769,7 @@ scale.ob-volume-fader.eq-band-fader slider {
   }
   .playback-select > button { font-weight: 600; }
   .meter-segments block.filled { background: @ob_green; }
-  .capture-muted, .recording-mute.capture-muted, .playback-button.capture-muted {
+  .capture-muted, .playback-button.capture-muted {
     color: @ob_red;
     border-color: @ob_red;
     background: @ob_red_soft;

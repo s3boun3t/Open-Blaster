@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<gresources>
+  <gresource prefix="/org/openblaster/OpenBlaster/ui">
+    <file>components/panel.ui</file>
+    <file>shell/frame.ui</file>
+    <file>shell/navigation.ui</file>
+    <file>shell/footer.ui</file>
+  </gresource>
+</gresources>

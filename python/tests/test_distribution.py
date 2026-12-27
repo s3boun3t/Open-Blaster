@@ -96,6 +96,9 @@ class UserInstallationTest(unittest.TestCase):
                 self.assertEqual(dest.read_bytes(), path.read_bytes())
                 self.assertEqual(stat.S_IMODE(dest.stat().st_mode), stat.S_IMODE(path.stat().st_mode))
         self.assertEqual(stat.S_IMODE((app / "locale/fr/LC_MESSAGES/openblaster.mo").stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE((app / "data/ui/openblaster-ui.gresource").stat().st_mode), 0o644)
+        self.assertFalse((app / "data/ui/components/panel.ui").exists())
+        self.assertFalse((app / "data/ui/ui-proof.json").exists())
 
     def test_upgrade_replaces_an_owned_file_with_the_new_build(self):
         self.invoke("install.sh")

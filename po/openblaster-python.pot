@@ -18,6 +18,14 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;\n"
 
+#: python/ui/text.py
+msgid "ACM Direct headphones"
+msgstr ""
+
+#: python/overview.py
+msgid "Both Direct outputs share the same software volume. Check the level before switching."
+msgstr ""
+
 #: python/overview.py:107 python/audio.py:3219 python/audio.py:3226
 msgid "Headphones"
 msgstr ""
@@ -4904,4 +4912,107 @@ msgstr ""
 
 #: python/overview.py
 msgid "Preset DM-1 - Improve vocal and clarity"
+msgstr ""
+
+#: python/ui/playback.py
+msgid "ALSA playback switch is off"
+msgstr ""
+
+#: python/ui/playback.py
+msgid "ALSA playback switch unconfirmed"
+msgstr ""
+
+#: python/ui/playback.py
+msgid "Profile changes are managed in Cinnamon."
+msgstr ""
+
+#: python/ui/connections.py
+msgid "ACM applied gain"
+msgstr ""
+
+#: python/ui/connections.py
+msgid "Low"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Capture node format"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Forced quantum"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Nominal quantum"
+msgstr ""
+
+#: python/overview.py
+msgid "ZxR controls unavailable · driver or DMA state unconfirmed"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Observed"
+msgstr ""
+
+#: python/ui/text.py
+msgid "PCM 0 active"
+msgstr ""
+
+#: python/ui/text.py
+msgid "PCM 0 idle"
+msgstr ""
+
+#: python/ui/text.py
+msgid "PCM 0 unconfirmed"
+msgstr ""
+
+#: python/ui/text.py
+msgid "SBX enabled"
+msgstr ""
+
+#: python/ui/text.py
+msgid "SBX disabled"
+msgstr ""
+
+#: python/audio_core/processing.py
+msgid "SBX enabled · Playback continued"
+msgstr ""
+
+#: python/audio_core/processing.py
+msgid "SBX disabled · Playback continued"
+msgstr ""
+
+#: python/ui/text.py
+msgid "SBX state unknown"
+msgstr ""
+
+#: python/commands.py
+msgid "Switch canceled: the request expired before dispatch."
+msgstr ""
+
+msgid "{bits} b"
+msgstr ""
+
+msgid "32-bit container"
+msgstr ""
+
+msgid "Multiple applications"
+msgstr ""
+
+msgid "Level meter"
+msgstr ""
+
+msgid "Connection undetermined"
+msgstr ""
+
+msgid "Active audio stream · Connection undetermined"
+msgstr ""
+
+msgid "No active stream"
+msgstr ""
+
+msgid "ACM headphones · Active audio stream · Connection undetermined"
+msgstr ""
+
+msgid "ACM headphones · Connection undetermined"
 msgstr ""

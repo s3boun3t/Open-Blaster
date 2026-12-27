@@ -155,10 +155,12 @@ class AudioWriter:
 
     def require_writable_card(self, scope=None):
         if scope:
-            if (self.card_identity and self.card_identity[0] == "ae9"
+            if (self.card_identity and len(self.card_identity) == 9 and self.card_identity[0] == "ae9"
+                    and self.card_identity[5] in ae9_card.CONTROL_DRIVERS
+                    and (scope != "acm_output" or self.card_identity[5] == "0.15.0")
                     and self.card_identity[-2] in ("1102:0010", "1102:0012")
                     and self.card_identity[-1] == "1102:0071"
-                    and scope in ("master", "stream", "output", *ae9_card.ACM_SWITCHES, *ae9_card.FORMAT_CHOICES, *ae9_card.CAPTURE_WRITES,
+                    and scope in ("master", "stream", "output", "acm_output", *ae9_card.ACM_SWITCHES, *ae9_card.FORMAT_CHOICES, *ae9_card.CAPTURE_WRITES,
                                   *ae9_card.DSP_CONTROLS, *ae9_card.SETUP_CONTROLS,
                                   "source", "capture_node", "capture_route", "capture_stream", "clock")):
                 return
@@ -189,7 +191,7 @@ class AudioWriter:
                     permitted = send == self.lib.ob_pw_enqueue_optical and args[2] == Operation.AE9_SOURCE
                 elif self.ae9_scope == "clock":
                     permitted = send == self.lib.ob_pw_enqueue_clock
-                elif self.ae9_scope in (*ae9_card.ACM_SWITCHES, *ae9_card.FORMAT_CHOICES, *ae9_card.CAPTURE_WRITES,
+                elif self.ae9_scope in ("acm_output", *ae9_card.ACM_SWITCHES, *ae9_card.FORMAT_CHOICES, *ae9_card.CAPTURE_WRITES,
                                        *ae9_card.DSP_CONTROLS, *ae9_card.SETUP_CONTROLS):
                     permitted = send == self.commit_ae9_acm
                 else:
@@ -335,7 +337,9 @@ class AudioWriter:
             if (self.closing.is_set() or self.generation != self.bound_generation
                     or self.card_identity != self.ae9_card
                     or (card.key, card.id, card.index) != self.ae9_card[:3]
-                    or not ae9_card.scalar_descriptor(self.ae9_scope, control)):
+                    or self.ae9_scope == "acm_output" and self.ae9_card[5] != "0.15.0"
+                    or not ae9_card.scalar_descriptor(
+                        "output" if self.ae9_scope == "acm_output" else self.ae9_scope, control)):
                 raise WriteRefused(tr("ALSA write refused."))
 
             if (self.ae9_scope in (*ae9_card.DSP_CONTROLS, *ae9_card.SETUP_CONTROLS, *ae9_card.VOICE_CHOICES, "monitor")

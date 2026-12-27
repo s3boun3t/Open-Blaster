@@ -8,14 +8,16 @@ pass them in.
 
     ae9       read-only AE-9 facts: PipeWire node detection, driver version
               and options, ae9-reload's notice, what the card's PCMs are open at
-    boards    which cards are ours: AE-9, AE-7 (AE-5 reserved), their models,
+    boards    which cards are ours: AE-9, AE-7, AE-5 / AE-5 Plus, their models,
               features and names (used through ae9)
     mixer     ALSA mixer controls via ctypes, read and WRITE (control apps only)
     palettes  the colour palettes (Command, Helix, Albino, Wololo)
     glass     Glass: see-through backgrounds, KDE blur behind
     desktop   UI scale, XWayland choice, WM_CLASS, relaunch, app icon
     frame     the frameless window's title bar and edge grips
+    updates   the update checker: GitHub's latest release, sha256 and the
+              release key's signature, install (UpdateConfig per app)
     testing   the fake AE-9 both apps' tests run against (tests only)
 """
 
-KIT_VERSION = "0.7.2"
+KIT_VERSION = "0.8.3"

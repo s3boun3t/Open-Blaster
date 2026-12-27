@@ -1,16 +1,22 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Sound Blaster AE-9 controls and value conversions."""
+from dataclasses import replace
 import math
 import sbx_profiles
-from audio_types import Setting
+from audio_types import Setting, route_binding
 from sbae9kit import mixer
 from . import common
+from .common import EQ_BAND_KEYS, EQ_GAINS
 
 # SbAe9-SBC 0.27.0 (sbcommand/card.py), Kit 0.7.2, and the installed
 # DKMS 0.14.1-zxr source: creative_board_id.c and creative_ae9_{core,dsp,fx,pcm}.c.
 PCI_IDS = ("1102:0010", "1102:0012")
 SUBSYSTEM_ID = "1102:0071"
 MODEL_NAME = "Sound Blaster AE-9"
+# Dedicated driver builds whose AE-9 PCM parameters and control descriptors
+# are covered by the application. Unknown versions still fail closed.
+CONTROL_DRIVERS = frozenset(("0.14.1-zxr", "0.15.0"))
+UPSTREAM_OUTPUT_PORT = "analog-output"
 CAPTURE_PCMS = {**common.CAPTURE_PCMS, "optical": 1, "line": 3}
 # creative_ae9_pcm.c: analog ACM mic and independent rear RCA ADC.
 ADC_RATES = (44100, 48000, 88200, 96000, 192000)
@@ -51,7 +57,8 @@ ACM_SWITCHES = {"acm_display": "Head Unit Display", "acm_auto": "Head Unit Auto 
 MIXER_INTERFACE = 2
 BOOLEAN, ENUM, INTEGER = mixer.TYPE_BOOLEAN, mixer.TYPE_ENUMERATED, mixer.TYPE_INTEGER
 
-DSP_CONTROLS = common.sbx_controls("Scout Mode Switch") | common.EQ_CONTROLS
+SBX_CONTROLS = common.sbx_controls("Scout Mode Switch")
+DSP_CONTROLS = SBX_CONTROLS | common.EQ_CONTROLS
 DSP_ENUMS = {"sbx_smart_mode": ("Normal", "Loud", "Night"),
              "eq_preset": tuple(sbx_profiles.HW_EQ_PRESETS)}
 
@@ -160,6 +167,9 @@ def capture_rates(key, settings):
 
 
 def scalar_descriptor(key, control):
+    if key == "output":
+        return (writable_scalar(control, ENUM) and control.name == "Head Unit Output"
+                and tuple(control.items) == tuple(PORTS))
     if key in ACM_SWITCHES:
         return writable_scalar(control, BOOLEAN) and control.name == ACM_SWITCHES[key]
     if key in CAPTURE_WRITES:
@@ -290,3 +300,194 @@ def stereo_pcm(pcm, encoding, negotiated, *, optical=False):
     encodings = ("S16_LE", "S32_LE") if optical else ("S32_LE",)
     return (type(rate) is int and rate > 0 and channels == 2 and pcm == (rate, 2)
             and encoding in encodings and format_name in (encoding, encoding.replace("_", "")))
+
+
+def ae9_voice_choices(snapshot, key):
+    settings = snapshot.card.capture_settings
+    if any(not settings.get(k) or settings[k].inactive or settings[k].value not in values
+           for k, values in VOICE_CHOICES.items()):
+        return ()
+    if active_value(settings, "monitor") is not False:
+        return ()
+    if key != "voice" and active_value(settings, "voice") is not True:
+        return ()
+    pcm, _ = snapshot.card.capture_formats.get("mic", (None, None))
+    allowed = []
+    for value in VOICE_CHOICES[key]:
+        updated = dict(settings, **{key: replace(settings[key], value=value)})
+        # cv_apply cannot route a running 96 kHz ADC into the voice processor.
+        if (pcm and pcm[0] != 48000 and voice_wanted(updated)
+                and value not in (False, "Off", "Neutral") and value != settings[key].value):
+            continue
+        allowed.append(value)
+    return tuple(allowed)
+
+
+def ae9_setup_choices(snapshot, key):
+    card = snapshot.card
+    settings = card.settings
+    current = settings.get(key)
+    if (not current or not current.writable or current.inactive or current.value is None
+            or snapshot.ae9_command_blocker(snapshot, "processing") or not snapshot.session.wireplumber_seen
+            or card.pcm and card.processing != "DSP"):
+        return ()
+    if key in ("line_virtual", "virtual"):
+        return current.choices
+    if key == "headphone_profile":
+        if card.requested_output != "Casque":
+            return ()
+        return ("Off", *(name for name, _, _ in card.ae9_firs if name in current.choices))
+    if card.requested_output != "Enceintes":
+        return ()
+    layout = active_value(settings, "speakers")
+    if layout not in LAYOUTS:
+        return ()
+    if key in ("speaker_sub_boost", "speaker_crossover") and not active_value(settings, "speaker_redirect"):
+        return ()
+    if key.startswith(("speaker_level_", "speaker_distance_")):
+        code = SURROUND_CHANNELS[int(key[-1])]
+        if code not in LAYOUTS[layout]:
+            return ()
+    return current.choices
+
+
+def ae9_dsp_choices(snapshot, key):
+    # fx_update_active publishes EQ_ALONE independently of the SBX master.
+    # An idle PCM has no effective mode yet, but can accept DSP settings.
+    card = snapshot.card
+    if (snapshot.ae9_command_blocker(snapshot, "processing") or not snapshot.session.wireplumber_seen
+            or card.pcm and card.processing != "DSP"):
+        return ()
+    settings = card.settings
+    master = active_value(settings, "sbx_master")
+    scout = settings.get("sbx_scout")
+    if type(master) is not bool or not scout or type(scout.value) is not bool:
+        return ()
+    if key == "eq_flat":
+        return (True,) if all(ae9_dsp_choices(snapshot, band) for band in EQ_BAND_KEYS) else ()
+    setting = settings.get(key)
+    if not setting or setting.inactive or not setting.writable or setting.value is None:
+        return ()
+    if key == "sbx_master":
+        return setting.choices
+    if key == "sbx_scout":
+        return setting.choices if master else ()
+    if key == "eq_preset" and not all(
+            band in settings and settings[band].value is not None for band in EQ_GAINS):
+        return ()
+    # fx_scout saves only these controls. They remain reserved even if
+    # switching the master off temporarily suspends Scout.
+    if scout.value and key.startswith(("eq_", "sbx_smart_")):
+        return ()
+    if key in SBX_CONTROLS and not master:
+        return ()
+    return setting.choices
+
+
+def ae9_channel_names(snapshot):
+    route = snapshot.session.ae9_analog_route if snapshot.session else None
+    if route and route.profile_confirmed:
+        if route.profile_name in ACP_SURROUND:
+            return SURROUND_CHANNELS
+        if route.profile_name in ACP_STEREO:
+            return STEREO_CHANNELS
+    return ()
+
+
+def can_ae9_channels(snapshot, target):
+    if not (snapshot and target and target.model == "ae9" and target.volume
+            and route_binding(target) and snapshot.playback_target() == target):
+        return False
+    gains, _, channels = snapshot.session.ae9_route_levels
+    return (channels == ae9_channel_names(snapshot) and len(gains) == len(channels)
+            and bool(channels) and all(0 <= gain <= 1 for gain in gains))
+
+
+def ae9_master_basis(snapshot):
+    settings = snapshot.card.settings
+    return (snapshot.session.ae9_route_levels, active_value(settings, "master_volume"),
+            active_value(settings, "master_switch"))
+
+
+def ae9_levels_agree(snapshot):
+    levels, raw, enabled = ae9_master_basis(snapshot)
+    if not levels or type(raw) is not int or not 0 <= raw <= MASTER_MAX or type(enabled) is not bool:
+        return False
+    gains, muted, channels = levels
+    if (not gains or channels != ae9_channel_names(snapshot) or len(gains) != len(channels)
+            or muted is not (not enabled)):
+        return False
+    peak = math.cbrt(max(gains))
+    if peak == 0:
+        return master_raw_to_pct(raw) < .005
+    return abs(raw - master_pct_to_raw(peak)) <= 1
+
+
+def choices_for(snapshot, key, target, *, format_ready):
+    card, session = snapshot.card, snapshot.session
+    route = target.route
+    if (len(session.ae9_defaults) != 3 or any(
+            len(names) > 1 or None in names for names in (*session.ae9_defaults, session.configured_sinks))):
+        return ()
+    if key in SETUP_CONTROLS:
+        return ae9_setup_choices(snapshot, key)
+    if key in DSP_CONTROLS or key == "eq_flat":
+        return ae9_dsp_choices(snapshot, key)
+    if key in FORMAT_CHOICES:
+        setting = card.settings.get(key)
+        if (not setting or not setting.writable or setting.inactive
+                or setting.choices != FORMAT_CHOICES[key] or not format_ready(snapshot)):
+            return ()
+        if key == "direct":
+            clock = session.graph_clock
+            if not clock or not snapshot.clock_observation:
+                return ()
+            if clock.forced_rate and clock.forced_rate not in playable_now(card, session.channels, "DSP"):
+                return (True,)
+        return setting.choices
+    if key == "output" and card.ae9_port_writable:
+        if route.name == UPSTREAM_OUTPUT_PORT:
+            if card.driver == "0.15.0" and route.profile_name in ACP_STEREO and target.volume:
+                return tuple(PORTS.values())
+            return ()
+        return tuple(port.output for port in route.routes)
+    if key == "stream_layout" and card.ae9_port_writable and route.alternate_profile is not None:
+        if route.alternate_profile_name not in ACP_SURROUND:
+            return (2,)
+        if card.ae9_rates:
+            clock = session.graph_clock
+            compatible = playable_now(card, 6, requested_processing(card))
+            if not compatible or clock and clock.forced_rate and clock.forced_rate not in compatible:
+                return ()
+        return (6,)
+    if (key in card.ae9_acm_writes and key in ACM_SWITCHES
+            and card.requested_output == route.output
+            and type(active_value(card.settings, key)) is bool):
+        return False, True
+    return ()
+
+
+def processing_choices(snapshot, choices_for):
+    card = snapshot.card
+    direct = choices_for(snapshot, "direct")
+    master = card.settings.get("sbx_master")
+    modes = []
+    can_write_master = bool(choices_for(snapshot, "sbx_master"))
+    can_restore_master = bool(master and type(master.value) is bool
+                              and master.choices == (False, True)
+                              and active_value(card.settings, "direct") is True
+                              and False in direct)
+    if can_write_master or can_restore_master:
+        modes.extend(("DSP", "SBX"))
+    elif False in direct and (master is None or master.value is False):
+        modes.append("DSP")
+    if True in direct:
+        modes.append("Direct")
+    return tuple(modes)
+
+
+def requested_processing(card):
+    direct = active_value(card.settings, "direct")
+    if card.ae9_rates and type(direct) is bool:
+        return "Direct" if direct else "DSP"
+    return None

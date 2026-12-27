@@ -4,10 +4,11 @@ from dataclasses import replace
 
 import rate_preferences as rates
 from i18n import gettext_text as tr
-from audio_types import CardState, Session, volume_percent
+from audio_types import CardState, Session, route_binding, volume_percent
 import kit_boards as boards
 from sbae9kit import mixer
 from . import common
+from .common import EQ_CONTROLS, EQ_BAND_KEYS, bass_supported, equalizer_path
 
 # Control names and wpctl volume convention from SbAe9-SBC 0.25.0.
 OUTPUT = "Head Unit Output"
@@ -246,3 +247,74 @@ def processing_rate_plan(mode, preference, pcm, clock, *, compatible, restore, p
             return (plan, original) if plan else (None, None)
         return propose(preference, use_graph_rates=True), None
     return None, None
+
+
+def choices_for(snapshot, key, target, *, choices_for, headphone_profiles):
+    card, session = snapshot.card, snapshot.session
+    if key == "stream_layout":
+        route = target.route
+        if (route_binding(target) and card.output == "Enceintes" and (card.processing or "").startswith("DSP")
+                and type(route.device_id) is int and type(route.device_serial) is int
+                and route.alternate_profile is not None and session.channels in (2, 6)):
+            return (6 if session.channels == 2 else 2,)
+        return ()
+    if key in EQ_CONTROLS or key == "eq_flat":
+        scout = card.settings.get("sbx_scout")
+        if not equalizer_path(card) or (scout and scout.value is not False):
+            return ()
+        if key == "eq_flat":
+            return (True,) if all(choices_for(snapshot, band) for band in EQ_BAND_KEYS) else ()
+    setting = card.settings.get(key)
+    if not setting or setting.value is None or not setting.writable:
+        return ()
+    choices = setting.choices
+    if key == "output":
+        route = target.route
+        if not route_binding(target):
+            return ()
+        if not any(choice.name == route.name for choice in route.routes):
+            return ()
+        return tuple(
+            output for output, value in (("Casque", "Headphones"), ("Enceintes", "Speakers"))
+            if value in choices and sum(route_choice.output == output for route_choice in route.routes) == 1
+        )
+    dsp = (card.processing or "").startswith("DSP")
+    if key in SBX_CONTROLS:
+        scout = card.settings.get("sbx_scout")
+        if not dsp:
+            return ()
+        if key == "sbx_scout":
+            master = card.settings.get("sbx_master")
+            return choices if master and master.value else ()
+        if scout and scout.value is not False:
+            return ()
+        if key == "sbx_master":
+            return choices
+        master = card.settings.get("sbx_master")
+        if not master or master.value is not True:
+            return ()
+        _, effect, control = key.split("_", 2)
+        if effect == "bass" and not bass_supported(snapshot):
+            return ()
+        switch = card.settings.get(f"sbx_{effect}_switch")
+        if control != "switch" and (not switch or switch.value is not True):
+            return ()
+        return choices
+    if key in EQ_CONTROLS:
+        return choices
+    if key == "gain":
+        return choices if card.output == "Casque" else ()
+    if key == "headphone_profile":
+        if card.output == "Casque" and dsp:
+            profiles = headphone_profiles(choices)
+            return profiles if any(profile != setting.value for profile in profiles) else ()
+        return ()
+    if key == "speakers":
+        if card.output != "Enceintes" or not dsp:
+            return ()
+        compatible = {2: ("2.0", "2.1"), 6: ("4.0", "4.1", "5.1")}.get(session.channels, ())
+        return tuple(choice for choice in choices if choice in compatible)
+    if key == "direct":
+        return tuple(choice for choice in choices if choice is False or session.channels == 2)
+    # Virtualization stays forced on with AE-7 DSP. Optical paths are unqualified.
+    return choices if key == "filter" else ()

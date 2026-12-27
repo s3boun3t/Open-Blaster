@@ -75,6 +75,9 @@ class CardState:
     ae9_port_writable: bool = False
     ae9_acm_writes: tuple[str, ...] = ()
     ae9_firs: tuple[tuple[str, str, str], ...] = ()
+    zxr_dma_state: str | None = None
+    zxr_dma_quiesce: bool = False
+    zxr_capture_running: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,18 @@ class PlaybackTarget:
     mute: bool
     generation: int | None = None
     model: str = "ae7"
+
+
+def route_binding(target):
+    return target.generation is not None and route_identity(target.route)
+
+
+def route_identity(route):
+    return (route.profile_confirmed and
+            all(type(value) is int and 0 <= value < 2**31 for value in
+                (route.node_id, route.device_id, route.profile_device, route.active_index)) and
+            all(type(value) is int and 0 < value < 2**64 for value in
+                (route.serial, route.device_serial)))
 
 
 @dataclass(frozen=True)
@@ -282,6 +297,7 @@ class Session:
     ae9_mic_feedback: bool = False
     ae9_defaults: tuple[tuple[str | None, ...], ...] = ()
     ae9_capture_readers: tuple[tuple[str, tuple[int, int] | bool | None], ...] = ()
+    zxr_profile_name: str | None = None
 
 
 @dataclass(frozen=True)

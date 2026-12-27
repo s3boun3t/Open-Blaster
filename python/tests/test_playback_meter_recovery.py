@@ -139,6 +139,48 @@ class PlaybackMeterRecoveryTest(unittest.TestCase):
         self.assertFalse(self.meter.retry_timer)
         self.assertTrue(self.meter.check_samples())
 
+    def reap(self, process):
+        callback = process.wait_async.call_args.args[1]
+        self.assertIsNotNone(callback)
+        callback(process, None)
+
+    def test_retirement_coalesces_follow_and_stop_or_close_cancels(self):
+        first, last = Mock(), Mock()
+        self.spawn.side_effect = (first, last)
+        self.meter.follow(self.target)
+        old_watchdog = self.timers[self.meter.watchdog]
+        self.meter.follow(replace(self.target, serial=124))
+        fresh = replace(self.target, generation=9)
+        self.meter.follow(fresh)
+        self.assertIsNone(self.meter.process)
+        self.assertIsNone(self.meter.target)
+        self.spawn.assert_called_once()
+        self.reap(first)
+        self.assertEqual(self.meter.target, fresh)
+        self.now += 4_000_000
+        self.assertFalse(old_watchdog())
+        self.assertIs(self.meter.process, last)
+        self.meter.follow(self.target)
+        self.meter.close()
+        self.reap(last)
+        self.assertIsNone(self.meter.process)
+        self.assertFalse(self.timers)
+
+    def test_retry_and_retirement_require_both_events(self):
+        first, last = Mock(), Mock()
+        self.spawn.side_effect = (first, last)
+        self.meter.follow(self.target)
+        self.receive(first, b"")
+        self.reap(first)
+        self.spawn.assert_called_once()
+        self.retry()
+        self.assertIs(self.meter.process, last)
+        self.meter.follow(replace(self.target, serial=999))
+        self.meter.follow(None)
+        self.reap(last)
+        self.assertIsNone(self.meter.process)
+        self.assertFalse(self.timers)
+
     def test_eof_watchdog_target_removal_pause_and_late_result(self):
         first, second, resumed = Mock(), Mock(), Mock()
         self.spawn.side_effect = (first, second, resumed)
@@ -146,6 +188,8 @@ class PlaybackMeterRecoveryTest(unittest.TestCase):
         self.receive(first, b"")
         self.assertEqual(first.force_exit.call_count, 1)
         self.retry()
+        self.assertIsNone(self.meter.process)
+        self.reap(first)
         self.assertIs(self.meter.process, second)
         self.receive(first, b"")
         self.assertFalse(self.meter.retry_timer)
@@ -161,6 +205,7 @@ class PlaybackMeterRecoveryTest(unittest.TestCase):
         self.meter.follow(None)
         self.assertEqual(self.spawn.call_count, 2)
         self.meter.follow(self.target)
+        self.reap(second)
         self.assertIs(self.meter.process, resumed)
         self.meter.stop()
         self.assertFalse(self.timers)
@@ -181,6 +226,7 @@ class PlaybackMeterRecoveryTest(unittest.TestCase):
         self.meter.follow(fresh)
         self.meter.follow(fresh)
         first.force_exit.assert_called_once()
+        self.reap(first)
         self.assertIs(self.meter.process, renewed)
         self.assertEqual(self.spawn.call_count, 2)
         self.assertEqual(self.spawn.call_args_list[0].args, self.spawn.call_args_list[1].args)

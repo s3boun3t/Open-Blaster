@@ -9,12 +9,175 @@ import gi
 gi.require_version("Graphene", "1.0")
 from gi.repository import GLib, Graphene, Gtk, Pango  # pyright: ignore[reportAttributeAccessIssue]
 
+from appearance import set_svg
+from i18n import gettext_text as tr
+
 
 PERIOD = 4_000_000  # The four-second cycle in outputs/lecture.gif.
 FRAME_INTERVAL = 1_000_000 // 24
-FULL_TRACK_HEIGHT = 100
-# The scroll viewport excludes the permanent controls and window chrome.
-FULL_TRACK_VIEWPORT_HEIGHT = 850
+
+
+def sample_bits(encoding):
+    """Report only widths specified by the negotiated ALSA or SPA format."""
+    if encoding in ("S16_LE", "S16_BE", "S16LE", "S16BE", "S16"):
+        return 16
+    if encoding in ("S24_LE", "S24_BE", "S24_3LE", "S24_3BE", "S24LE", "S24BE",
+                    "S24_32LE", "S24_32BE", "S24", "S24_32"):
+        return 24
+    if encoding in ("S32_LE", "S32_BE", "S32LE", "S32BE", "S32", "F32LE", "F32BE",
+                    "F32", "FLOAT_LE", "FLOAT_BE"):
+        return 32
+    return None
+
+
+def draw_symbol(widget, cr, width, height, symbol):
+    color = widget.get_color()
+    cr.set_source_rgb(color.red, color.green, color.blue)
+    size = min(width, height)
+    cr.translate(width / 2, height / 2)
+    cr.scale(size / 12, size / 12)
+    cr.set_line_cap(1)
+    cr.set_line_join(1)
+    if symbol == "alsa-symbolic":
+        cr.set_line_width(1.2)
+        cr.move_to(-2.2, 4)
+        cr.line_to(0, -4)
+        cr.line_to(2.2, 4)
+        cr.move_to(-1.5, 1.5)
+        cr.line_to(1.5, 1.5)
+    elif symbol == "pipewire-symbolic":
+        cr.set_line_width(.8)
+        cr.move_to(-2, -3)
+        cr.line_to(-2, 3)
+        cr.move_to(-2, .5)
+        cr.line_to(2, -1.3)
+        cr.line_to(2, -3)
+        for x, y in ((-2, -3.6), (2, -3.6), (-2, 3.6)):
+            cr.new_sub_path()
+            cr.arc(x, y, .85, 0, tau)
+    elif symbol == "rate":
+        cr.set_line_width(1.5)
+        for i, y in enumerate((0, -3, 4, -4, 3, 0)):
+            cr.line_to(-5 + 2 * i, y)
+    elif symbol == "bits":
+        cr.set_line_width(1.6)
+        for x in (-3, 0, 3):
+            cr.move_to(x, 4)
+            cr.line_to(x, -3 - x / 3)
+    else:
+        cr.set_line_width(.9)
+        for x, length in zip((-5, -2.5, 0, 2.5, 5), (1, 2.6, 4.7, 2.6, 1)):
+            if widget.has_css_class("direct"):
+                if x < length - 1:
+                    cr.move_to(x, -length)
+                    cr.line_to(x, min(length, -x - 1))
+                if -x < length - 1:
+                    cr.move_to(x, max(-length, -x + 1))
+                    cr.line_to(x, length)
+            else:
+                cr.move_to(x, -length)
+                cr.line_to(x, length)
+        if widget.has_css_class("direct"):
+            cr.move_to(-5.5, 5.5)
+            cr.line_to(5.5, -5.5)
+    cr.stroke()
+
+
+class SignalStage(Gtk.Grid):
+    """A stable row with an optional second line of measured values."""
+
+    def __init__(self, title, symbol, drawing):
+        super().__init__(column_spacing=7, row_spacing=3, hexpand=True, vexpand=True,
+                         valign=Gtk.Align.CENTER, accessible_role=Gtk.AccessibleRole.GROUP)
+        self.add_css_class("playback-path-stage")
+        self.icon = Gtk.Image(icon_name=symbol, pixel_size=30)
+        mark = symbol in ("alsa-symbolic", "pipewire-symbolic")
+        if symbol == "audio-input-microphone-symbolic":
+            self.icon.add_css_class("input")
+        self.icon.add_css_class("signal-path-icon")
+        self.attach(self.icon, 0, 0, 1, 2)
+        self.mode = Gtk.DrawingArea(visible=False)
+        self.mode.add_css_class("signal-mark")
+        self.attach(self.mode, 0, 0, 1, 2)
+        if drawing:
+            self.mode.set_draw_func(draw_symbol, symbol if mark else "mode")
+        if mark:
+            self.icon.add_css_class(symbol)
+            self.mode.add_css_class(symbol)
+            if not Gtk.IconTheme.get_for_display(self.get_display()).has_icon(symbol):
+                self.icon.set_visible(not drawing)
+                self.mode.set_visible(drawing)
+                self.icon.set_from_icon_name("audio-card-symbolic" if symbol == "alsa-symbolic"
+                                             else "network-wired-symbolic")
+        self.heading = Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END,
+                                 max_width_chars=1, hexpand=True)
+        self.heading.add_css_class("ob-value")
+        self.output = Gtk.Image(pixel_size=20, visible=False)
+        header = Gtk.Box(spacing=8, hexpand=True, vexpand=True, valign=Gtk.Align.CENTER)
+        header.append(self.heading)
+        header.append(self.output)
+        self.attach(header, 1, 0, 1, 1)
+        self.badges = Gtk.Box(spacing=5, visible=False)
+        self.attach(self.badges, 1, 1, 1, 1)
+        self.rate, self.bits = Gtk.Label(), Gtk.Label()
+        for value, kind in ((self.rate, "rate"), (self.bits, "bits")):
+            pill = Gtk.Box(spacing=4)
+            if drawing:
+                mark = Gtk.DrawingArea(content_width=12, content_height=12)
+                mark.set_draw_func(draw_symbol, kind)
+                pill.append(mark)
+            pill.append(value)
+            self.badges.append(pill)
+        self.app_key = self.accessible_title = None
+        self.container = False
+
+    def compact(self, narrow):
+        for widget in (self.icon, self.mode):
+            self.get_layout_manager().get_layout_child(widget).set_row_span(1 if narrow else 2)
+        cell = self.get_layout_manager().get_layout_child(self.badges)
+        cell.set_column(0 if narrow else 1)
+        cell.set_column_span(2 if narrow else 1)
+        size = 23 if narrow else 32
+        self.icon.set_pixel_size(size)
+        self.mode.set_size_request(size, size)
+
+    def application(self, app, image_factory, fallback):
+        key = (app.title, app.desktop_id, app.icon_name) if app else fallback
+        if key == self.app_key:
+            return
+        self.app_key = key
+        if getattr(self.icon, "ob_svg", None):
+            self.icon.ob_svg = None
+        if app:
+            image = image_factory(app, self.icon.get_pixel_size())
+            if image.get_gicon():
+                self.icon.set_from_gicon(image.get_gicon())
+                return
+            fallback = image.get_icon_name()
+        if fallback == "signal-graph":
+            set_svg(self.icon, fallback)
+        else:
+            self.icon.set_from_icon_name(fallback)
+
+    @staticmethod
+    def badge(label, text, style):
+        if label.get_label() != text:
+            label.set_label(text)
+            label.get_parent().set_css_classes(["signal-badge", style])
+
+    def stream_rates(self, rates, rate_text):
+        self.badges.set_visible(True)
+        self.bits.get_parent().set_visible(False)
+        rate = next(iter(rates)) if len(rates) == 1 else None
+        text = rate_text(rate) if rate else "≠ kHz" if len(rates) > 1 and None not in rates else "? kHz"
+        self.badge(self.rate, text, f"rate-{rate}")
+
+    def format_values(self, rate, rate_text, encoding=None):
+        bits = sample_bits(encoding)
+        self.badges.set_visible(True)
+        self.badge(self.rate, rate_text(rate) if rate else "? kHz", f"rate-{rate}")
+        self.badge(self.bits, tr("{bits} b").format(bits=bits or "?"), f"bits-{bits}")
+        self.container = bits == 32
 
 
 class SignalPulse(Gtk.Widget):
@@ -23,22 +186,19 @@ class SignalPulse(Gtk.Widget):
 
 
 class SignalPathDiagram(Gtk.Overlay):
-    def __init__(self, stages, titles, lines, drawing, *, compact_track_height=FULL_TRACK_HEIGHT, vertical=False):
+    def __init__(self, steps, drawing):
         super().__init__()
-        self.stages = stages
-        self.vertical = vertical
-        self.compact_track_height = compact_track_height
-        self.track_height = -1
-        self.titles = titles
-        self.lines = lines
-        self.grid = Gtk.Grid(column_homogeneous=True, column_spacing=10, row_spacing=6)
+        self.stages = [SignalStage(title, symbol, drawing) for title, symbol in steps]
+        self.titles = [stage.heading for stage in self.stages]
+        self.grid = Gtk.Grid(row_spacing=42, row_homogeneous=True)
         self.set_child(self.grid)
-        self.gap = Gtk.Box(can_target=False)
-        self.grid.attach(self.gap, 0, 0, 1, 1)
-        for stage in stages:
-            self.grid.attach(stage, 0, 0, 1, 1)
-        self.horizontal = None
-        self.bounded_cards = None
+        self.gap = Gtk.Box(can_target=False, hexpand=True)
+        self.grid.attach(self.gap, 0, 0, 1, len(self.stages))
+        for index, stage in enumerate(self.stages):
+            stage.set_margin_start(28 if index % 2 == 0 else 6)
+            stage.set_margin_end(28 if index % 2 else 6)
+            self.grid.attach(stage, 0, index, 1, 1)
+        self.horizontal = False
         self.layout_width = None
         self.track = self.pulse = None
         self.active = False
@@ -64,142 +224,38 @@ class SignalPathDiagram(Gtk.Overlay):
             self.add_overlay(self.pulse)
             self.connect("map", SignalPathDiagram.mapped)
             self.connect("unmap", SignalPathDiagram.unmapped)
-        if vertical:
-            self.grid.set_column_homogeneous(False)
-            self.grid.set_column_spacing(4)
-            self.grid.set_row_spacing(24)
-            self.grid.set_row_homogeneous(True)
-
         self.reflow(0)
 
     def set_stage_title(self, index, title):
         heading = self.titles[index]
         if heading.get_label() != title:
             heading.set_label(title)
+            if index == 3:
+                compact = title in ("Direct", "DSP", "SBX")
+                heading.set_hexpand(not compact)
+                heading.set_max_width_chars(8 if compact else 1)
 
-    def set_stage_reading(self, index, text, tooltip=None):
-        for value, part in zip(self.lines[index], (*text.split("\n"), " ")):
-            if value.get_label() != part:
-                value.set_label(part)
+    def set_stage_reading(self, index, detail):
         stage = self.stages[index]
-        tooltip = tooltip or text
-        if stage.get_tooltip_text() != tooltip:
-            stage.set_tooltip_text(tooltip)
+        if stage.container:
+            detail += "\n" + tr("32-bit container")
+        title = stage.heading.get_label()
+        if stage.get_tooltip_text() != detail or stage.accessible_title != title:
+            stage.set_tooltip_text(detail)
+            stage.accessible_title = title
+            stage.update_property([Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.DESCRIPTION],
+                                  [title, detail])
 
-    def reflow(self, width, *, viewport_height=0):
-        if self.vertical:
-            self.reflow_vertical(width)
+    def reflow(self, width):
+        if width == self.layout_width:
             return
-        horizontal = width >= 880
-        bounded_cards = width >= 535
-        track_height = -1
-        if horizontal:
-            track_height = (FULL_TRACK_HEIGHT if viewport_height >= FULL_TRACK_VIEWPORT_HEIGHT
-                            else self.compact_track_height)
-        height_changed = track_height != self.track_height
-        if height_changed:
-            self.track_height = track_height
-            self.gap.set_size_request(-1, track_height)
-        same_layout = horizontal == self.horizontal and bounded_cards == self.bounded_cards
-        if (horizontal and width != self.layout_width) or not same_layout:
-            for index, stage in enumerate(self.stages):
-                chars = 17 if index == 3 else 18
-                if horizontal:
-                    style = stage.get_style_context()
-                    padding, border = style.get_padding(), style.get_border()
-                    icon_width = stage.get_first_child().get_pixel_size()
-                    chrome = padding.left + padding.right + border.left + border.right + icon_width + stage.get_spacing()
-                    slot = (width - 3 * self.grid.get_column_spacing()) // 4
-                for value in (self.titles[index], *self.lines[index]):
-                    label_width = chars if bounded_cards else -1
-                    if horizontal:
-                        context = value.get_pango_context()
-                        metrics = context.get_metrics(None, None)
-                        em = max(metrics.get_approximate_char_width(), metrics.get_approximate_digit_width())
-                        limit = max(1, (slot - chrome) * Pango.SCALE // em)
-                        label_width = min(chars, limit)
-                    if value.get_width_chars() != label_width:
-                        value.set_width_chars(label_width)
-                    maximum = label_width if horizontal else chars
-                    if value.get_max_width_chars() != maximum:
-                        value.set_max_width_chars(maximum)
         self.layout_width = width
-        if same_layout:
-            if height_changed:
-                self.invalidate_geometry()
-            return
-        self.horizontal = horizontal
-        self.bounded_cards = bounded_cards
-        manager = self.grid.get_layout_manager()
-
-        def place(widget, column, row, span, rows):
-            cell = manager.get_layout_child(widget)
-            cell.set_column(column)
-            cell.set_row(row)
-            cell.set_column_span(span)
-            cell.set_row_span(rows)
-
-        if horizontal:
-            place(self.gap, 0, 1, 4, 1)
-        else:
-            place(self.gap, 3, 0, 1, 4)
-        for index, stage in enumerate(self.stages):
-            if horizontal:
-                place(stage, index, 2 * (index % 2), 1, 1)
-                stage.set_valign(Gtk.Align.START if index % 2 else Gtk.Align.END)
-                stage.set_halign(Gtk.Align.CENTER)
+        for stage in self.stages:
+            stage.compact(width < 220)
+            if width < 196:
+                stage.add_css_class("tight")
             else:
-                place(stage, 4 * (index % 2), index, 3, 1)
-                stage.set_valign(Gtk.Align.FILL)
-                stage.set_halign((Gtk.Align.START if index % 2 else Gtk.Align.END)
-                                 if bounded_cards else Gtk.Align.FILL)
-        self.invalidate_geometry()
-
-    def reflow_vertical(self, width):
-        # Stagger the cards across the whole column. The route crosses in
-        # the inter-card spaces, leaving the full readings clear of the track.
-        compact = width < 220
-        if self.horizontal is False and width == self.layout_width:
-            return
-        self.horizontal = False
-        self.bounded_cards = compact
-        self.layout_width = width
-        manager = self.grid.get_layout_manager()
-        cell = manager.get_layout_child(self.gap)
-        cell.set_column(0)
-        cell.set_row(0)
-        cell.set_row_span(len(self.stages))
-        self.gap.set_hexpand(True)
-        self.gap.set_size_request(-1, -1)
-        for index, stage in enumerate(self.stages):
-            cell = manager.get_layout_child(stage)
-            cell.set_column(0)
-            cell.set_row(index)
-            stage.set_margin_start(24 if index % 2 == 0 else 0)
-            stage.set_margin_end(24 if index % 2 else 0)
-            stage.set_hexpand(True)
-            stage.set_halign(Gtk.Align.FILL)
-            stage.set_vexpand(True)
-            stage.set_valign(Gtk.Align.START if index == 0 else
-                             Gtk.Align.END if index == len(self.stages) - 1 else Gtk.Align.CENTER)
-            stage.set_orientation(Gtk.Orientation.VERTICAL if compact else Gtk.Orientation.HORIZONTAL)
-            stage.set_spacing(4)
-            stage.get_first_child().set_pixel_size(22)
-            style = stage.get_style_context()
-            padding, border = style.get_padding(), style.get_border()
-            chrome = 24 + padding.left + padding.right + border.left + border.right
-            if not compact:
-                chrome += 26
-            for value in (self.titles[index], *self.lines[index]):
-                metrics = value.get_pango_context().get_metrics(None, None)
-                em = max(metrics.get_approximate_char_width(), metrics.get_approximate_digit_width())
-                chars = max(1, min(22, (width - chrome) * Pango.SCALE // em))
-                if value.get_width_chars() != chars:
-                    value.set_width_chars(chars)
-                if value.get_max_width_chars() != chars:
-                    value.set_max_width_chars(chars)
-                value.set_wrap(False)
-                value.set_ellipsize(Pango.EllipsizeMode.END)
+                stage.remove_css_class("tight")
         self.invalidate_geometry()
 
     def invalidate_geometry(self):
@@ -267,9 +323,6 @@ class SignalPathDiagram(Gtk.Overlay):
         return GLib.SOURCE_CONTINUE
 
     def draw_track(self, _widget, cr, _width, _height):
-        allocated, corridor = self.gap.compute_bounds(self)
-        if not allocated:
-            return
         nodes, stems, rectangles = [], [], []
         for index, stage in enumerate(self.stages):
             allocated, rect = stage.compute_bounds(self)
@@ -277,46 +330,26 @@ class SignalPathDiagram(Gtk.Overlay):
                 return
             rectangles.append(rect)
             first_side = index % 2 == 0
-            if self.horizontal:
-                x = rect.get_x() + rect.get_width() / 2
-                y = corridor.get_y() + (12 if first_side else corridor.get_height() - 12)
-                edge = rect.get_y() + rect.get_height() if first_side else rect.get_y()
-                nodes.append((x, y))
-                stems.append((x, edge))
-            elif self.vertical:
-                edge = rect.get_x() if first_side else rect.get_x() + rect.get_width()
-                x = edge + (-12 if first_side else 12)
-                y = rect.get_y() + rect.get_height() / 2
-                nodes.append((x, y))
-                stems.append((edge, y))
-            else:
-                x = corridor.get_x() + corridor.get_width() * (.23 if first_side else .77)
-                y = rect.get_y() + rect.get_height() / 2
-                edge = rect.get_x() + rect.get_width() if first_side else rect.get_x()
-                nodes.append((x, y))
-                stems.append((edge, y))
-        node_key = self.horizontal, tuple(nodes)
-        # Every vertical card has the same row height; a resize can still
-        # move the inter-card gaps without moving a marker.
-        if self.vertical:
-            node_key += (tuple((rect.get_y(), rect.get_height()) for rect in rectangles),)
+            edge = rect.get_x() if first_side else rect.get_x() + rect.get_width()
+            x = edge + (-16 if first_side else 16)
+            y = rect.get_y() + rect.get_height() / 2
+            nodes.append((x, y))
+            stems.append((edge, y))
+        node_key = tuple(nodes), tuple((rect.get_y(), rect.get_height()) for rect in rectangles)
         rebuild = self.geometry != node_key
         samples, marker_indexes = [], [0]
         colors = self.get_root().colors
         for index, (start, end) in enumerate(zip(nodes, nodes[1:])):
-            if self.vertical:
-                # The two tangents enter and leave the gap vertically.
-                # Draw and flatten the very same Cairo path for the pulse.
-                cr.move_to(*start)
-                top = rectangles[index].get_y() + rectangles[index].get_height()
-                bottom = rectangles[index + 1].get_y()
-                mid = (top + bottom) / 2
-                cr.line_to(start[0], top)
-                cr.curve_to(start[0], mid, end[0], mid, end[0], bottom)
-                cr.line_to(*end)
-                self.stroke_segment(cr, colors["pulse"], samples if rebuild else None)
-            else:
-                self.draw_segment(cr, start, end, colors["pulse"], samples if rebuild else None)
+            # Flatten the same curve as the track for constant-speed movement.
+            cr.move_to(*start)
+            top = rectangles[index].get_y() + rectangles[index].get_height()
+            bottom = rectangles[index + 1].get_y()
+            mid = (top + bottom) / 2
+            # Keep even the moving 8 px halo clear of the badges in short rows.
+            cr.line_to(start[0], top + 8)
+            cr.curve_to(start[0], mid, end[0], mid, end[0], bottom - 8)
+            cr.line_to(*end)
+            self.stroke_segment(cr, colors["pulse"], samples if rebuild else None)
             if rebuild:
                 marker_indexes.append(len(samples) - 1)
         if rebuild:
@@ -336,33 +369,6 @@ class SignalPathDiagram(Gtk.Overlay):
             cr.set_source_rgb(*colors["pulse"])
             cr.set_line_width(2.5)
             cr.stroke()
-
-    def draw_segment(self, cr, start, end, color, samples):
-        # Work along the main axis, then exchange axes for a compact window.
-        def xy(u, v):
-            return (u, v) if self.horizontal else (v, u)
-
-        a, b = xy(*start)
-        d, e = xy(*end)
-        elbow = a + .63 * (d - a)
-        mid = (elbow + d) / 2
-        cr.move_to(*start)
-        cr.line_to(*xy(elbow, b))
-        cr.curve_to(*xy(mid, b), *xy(mid, e), *end)
-        self.stroke_segment(cr, color, samples)
-
-        # At the midpoint of the cubic the tangent follows this direction.
-        x, y = xy((elbow + 6 * mid + d) / 8, (b + e) / 2)
-        dx, dy = xy((d - elbow) / 2, e - b)
-        length = hypot(dx, dy)
-        if not length:
-            return
-        dx, dy = dx / length, dy / length
-        cr.move_to(x + 8 * dx, y + 8 * dy)
-        cr.line_to(x - 6 * dx - 5 * dy, y - 6 * dy + 5 * dx)
-        cr.line_to(x - 6 * dx + 5 * dy, y - 6 * dy - 5 * dx)
-        cr.close_path()
-        cr.fill()
 
     def stroke_segment(self, cr, color, samples):
         if samples is not None:

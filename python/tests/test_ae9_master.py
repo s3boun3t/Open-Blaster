@@ -19,7 +19,7 @@ def ae9_sample():
     settings = dict(demo.card.settings, output=audio.Setting("Speakers", ("Speakers", "Headphones"), False),
                     master_volume=audio.Setting(218, tuple(range(255)), False),
                     master_switch=audio.Setting(True, (False, True), False))
-    card = replace(demo.card, output="Enceintes", requested_output="Enceintes", settings=settings,
+    card = replace(demo.card, driver="0.14.1-zxr", output="Enceintes", requested_output="Enceintes", settings=settings,
                    pcm=None, pcm_format=None, ae9_running_pcms=frozenset(), ae9_model_confirmed=True,
                    master_writable=True, switch_writable=True)
     target = audio.StreamTarget(30, 130, 121, 7, "ae9", route)
@@ -206,7 +206,7 @@ class Ae9MasterTest(TestCase):
 
     def test_terminal_scope_closes_on_second_send_or_invalidation(self):
         writer = AudioWriter()
-        writer.card_identity = ("ae9", "AE9", 1, self.before.card.pci, None, None, None, "1102:0010", "1102:0071")
+        writer.card_identity = ("ae9", "AE9", 1, self.before.card.pci, None, "0.14.1-zxr", None, "1102:0010", "1102:0071")
         writer.lib = MagicMock()
         writer.lib.ob_pw_check.return_value = writer.lib.ob_pw_bind.return_value = 0
         writer.connection = 1

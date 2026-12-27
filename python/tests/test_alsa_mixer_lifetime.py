@@ -16,6 +16,9 @@ from sbae9kit import ae9, boards, mixer
 
 
 LOAD_INFO = mixer.Mixer._load_info
+VALUE_ALLOC = mixer.snd_ctl_elem_value_malloc
+VALUE_FREE = mixer.snd_ctl_elem_value_free
+VALUE_CLEAR = mixer.snd_ctl_elem_value_clear
 
 
 class MixerLifetimeTest(unittest.TestCase):
@@ -51,6 +54,131 @@ class MixerLifetimeTest(unittest.TestCase):
         with patch.object(mixer, "snd_ctl_elem_value_get_integer", return_value=64):
             self.assertEqual(handle.get(control, channels=True), (64, 64))
         self.clear_info.assert_called_once_with(handle._info)
+
+    def test_binary_read_clears_native_union_and_terminal_write_keeps_payload(self):
+        handle = self.stereo()
+        c = handle.controls["Synthetic"]
+        real_value = mixer._alloc(VALUE_ALLOC)
+        self.addCleanup(VALUE_FREE, real_value)
+        self.enterContext(patch.object(handle, "_val", real_value))
+        self.enterContext(patch.object(mixer, "snd_ctl_elem_value_clear", wraps=VALUE_CLEAR))
+        c.type = self.info["get_type"].return_value = mixer.TYPE_BYTES
+        c.count = self.info["get_count"].return_value = 300
+        # The second kernel response fills only a prefix of the same union.
+        def fill(*_):
+            for i, b in enumerate(payload):
+                mixer.snd_ctl_elem_value_set_byte(real_value, i, b)
+            return 0
+        self.read.side_effect = fill
+        payload = bytes([0xab]) * 300
+        self.assertEqual(handle.get_bytes(c), payload)
+        payload = b"\x01\x02"
+        self.assertEqual(handle.get_bytes(c), payload + bytes(298))
+        c.type = self.info["get_type"].return_value = mixer.TYPE_IEC958
+        c.count = self.info["get_count"].return_value = 1
+        self.assertEqual(handle.get_iec958(c), payload + bytes(22))
+        c.type = self.info["get_type"].return_value = mixer.TYPE_BYTES
+        c.count = self.info["get_count"].return_value = 300
+        payload = bytes(range(150)) * 2
+        expected = b"\xff\x00" + payload[2:]
+        def send(*_):
+            self.assertEqual(ctypes.string_at(mixer.snd_ctl_elem_value_get_bytes(real_value), 300), expected)
+            return 0
+        with (patch.object(mixer, "snd_ctl_card_info_get_id", return_value=b"AE7"),
+              patch.object(mixer, "snd_ctl_card_info_get_card", return_value=2),
+              patch.object(mixer, "snd_ctl_elem_write", side_effect=send) as native):
+            handle.set_bytes(c, b"\xff\x00", write=lambda ctl, val: handle.write_prepared(
+                ctl, val, card=(2, "AE7"), admit=lambda: None))
+            native.assert_called_once()
+            self.assertEqual(mixer.snd_ctl_elem_value_clear.call_count, 4)
+            for bad in (bytes(301),):
+                with self.assertRaises(ValueError):
+                    handle.set_bytes(c, bad)
+            self.read.side_effect = lambda *_: -errno.EIO
+            with self.assertRaises(mixer.AlsaError):
+                handle.set_bytes(c, b"\x02")
+            native.assert_called_once()
+
+    def test_long_tlv_retry_and_identity(self):
+        handle = self.stereo()
+        sizes = []
+
+        def read(_h, _id, buf, size):
+            sizes.append(size)
+            if size < 4096:
+                return -errno.ENOMEM
+            buf[:4] = [0, 4088, 99, 4064]
+            buf[-4:] = [1, 8, (-9000) & 0xffffffff, 100]
+            return 0
+
+        with patch.object(mixer, "snd_ctl_elem_tlv_read", side_effect=read) as tlv:
+            self.assertEqual(handle.db_scale("Synthetic"), (-90.0, 1.0, False))
+            self.assertEqual(sizes, [256, 4096])
+            tlv.side_effect = [-errno.ENOMEM, -errno.ENOMEM]
+            with self.assertRaises(mixer.AlsaNoMemory):
+                handle.db_scale("Synthetic")
+            tlv.side_effect = [-errno.ENOMEM, -errno.ENODEV]
+            with patch.object(mixer, "snd_ctl_card_info", return_value=-errno.ENODEV):
+                with self.assertRaises(mixer.CardLost):
+                    handle.db_scale("Synthetic")
+            self.assertFalse(handle._h)
+
+    def test_long_tlv_refuses_changed_identity(self):
+        handle = self.stereo()
+        self.info["get_numid"].side_effect = [3, 4]
+        with patch.object(mixer, "snd_ctl_elem_tlv_read", return_value=-errno.ENOMEM) as read:
+            with self.assertRaises(mixer.AlsaError) as error:
+                handle.db_scale("Synthetic")
+            self.assertEqual(error.exception.errno, errno.ESTALE)
+            read.assert_called_once()
+
+    def test_driver_tool_names_and_reload_notice(self):
+        for prefixes, expected in ((("ae-", "ae9-"), "ae-"), (("ae-",), "ae-"),
+                                   (("ae9-",), "ae9-"), ((), "ae9-")):
+            def which(name):
+                return "/bin/" + name if name.startswith(prefixes) else None
+
+            for name in ("reload", "hp-profile", "ae7-enable", "ae5-enable"):
+                self.assertEqual(ae9.tool_name(name, which), expected + name)
+                self.assertEqual(ae9.driver_tool(name, which), which(expected + name))
+            for key in ("ae7", "ae5"):
+                command = expected + key + "-enable"
+                self.assertEqual(ae9.enable_command(key, which), "sudo " + command)
+                self.assertEqual(ae9.status_command(key, which), command + " --status")
+                for state, (text, _, reboot) in boards.WAITING[key].items():
+                    line = "sudo " + command if reboot else command + " --status"
+                    self.assertEqual(ae9.waiting_info(key, state, which), (text, line, reboot))
+        self.assertEqual(Path(ae9.reload_notice_path()).name, "ae9-reload")
+        with self.assertRaises(ValueError):
+            ae9.enable_command("ae9")
+
+    def test_binary_access_and_tlv_loss(self):
+        handle = self.stereo()
+        c = handle.controls["Synthetic"]
+        for method, args in ((handle.get_bytes, (c,)), (handle.set_bytes, (c, b"\x01"))):
+            with self.assertRaises(TypeError):
+                method(*args)
+        self.read.assert_not_called()
+        def tlv(_h, _id, buf, _size):
+            buf[:4] = [1, 8, (-9000) & 0xffffffff, 100 | 0x10000]
+            return 0
+        with patch.object(mixer, "snd_ctl_elem_tlv_read", side_effect=tlv) as read:
+            self.assertEqual(handle.db_scale(c), (-90.0, 1.0, True))
+            read.side_effect = None
+            read.return_value = -errno.ENXIO
+            self.assertIsNone(handle.db_scale(c))
+            with patch.object(mixer, "snd_ctl_card_info", return_value=-errno.ENODEV):
+                with self.assertRaises(mixer.CardLost):
+                    handle.db_scale(c)
+                with self.assertRaises(mixer.CardLost):
+                    handle.get_bytes(c)
+            self.assertFalse(handle._h)
+        self.assertEqual(mixer.parse_db_tlv([4, 8, (-6000) & 0xffffffff, 0], 0, 120),
+                         (-60.0, 0.5, False))
+        self.assertEqual(mixer.parse_db_tlv([0, 16, 5, 8, (-6000) & 0xffffffff, 0], 0, 120),
+                         (-60.0, 0.5, True))
+        for malformed in ([1, 12, 0, 100], [1, 7, 0, 100], [2, 8, 0, 0], [0, 16, 1, 8]):
+            self.assertIsNone(mixer.parse_db_tlv(malformed))
 
     def test_application_double_matches_abi_on_readback_and_admission(self):
         native = self.stereo()
@@ -779,6 +907,8 @@ class MixerLifetimeTest(unittest.TestCase):
         self.assertEqual(len(handle.named("Synthetic")), 1)
         for method, args in ((handle.get, ("Synthetic",)), (handle.set, ("Synthetic", 1)),
                              (handle.get_iec958, ("Synthetic",)), (handle.set_iec958, ("Synthetic", b"")),
+                             (handle.get_bytes, ("Synthetic",)), (handle.set_bytes, ("Synthetic", b"")),
+                             (handle.db_scale, ("Synthetic",)),
                              (handle.refresh_info, (3,)), (handle.rescan, ()),
                              (handle.subscribe, ()), (handle.read_events, ())):
             with self.subTest(method=method), self.assertRaises(mixer.AlsaError) as caught:
@@ -910,6 +1040,8 @@ class MixerLifetimeTest(unittest.TestCase):
                                              side_effect=lambda _, resource=name: self.calls.append(("release", resource))))
         for suffix in ("boolean", "integer", "enumerated"):
             stack.enter_context(patch.object(mixer, "snd_ctl_elem_value_get_" + suffix, return_value=0))
+        stack.enter_context(patch.object(mixer, "snd_ctl_elem_value_clear"))
+        stack.enter_context(patch.object(mixer, "snd_ctl_elem_value_set_id"))
         stack.enter_context(patch.object(mixer, "snd_ctl_elem_list", read_list))
         stack.enter_context(patch.object(mixer, "snd_ctl_elem_list_get_count", return_value=1))
         stack.enter_context(patch.object(mixer, "snd_ctl_elem_list_get_used", return_value=1))

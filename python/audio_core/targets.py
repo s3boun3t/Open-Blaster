@@ -1,0 +1,695 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Pure qualification of observed audio targets and read-only capabilities.
+
+Snapshot retains the public type and delegates here. These rules consume
+observations only; transaction admission and fresh readbacks belong to audio.
+"""
+from dataclasses import replace
+
+from i18n import gettext_text as tr
+import rate_preferences as rates
+from sbae9kit import ae9
+from audio_types import PlaybackTarget, route_binding, route_identity, volume_percent
+from audio_math import stereo_balance
+from cards import ae7, ae9 as ae9_card, zxr as zxr_card
+from cards.ae7 import ae7_reported_path, processing_path_block
+from cards.ae9 import ae9_channel_names, ae9_levels_agree, can_ae9_channels
+from cards.zxr import (DIRECT_PORTS, RCA_DIRECT, ZXR_PORTS, ZXR_OUTPUTS, uses_pcm1, zxr_gains,
+                       zxr_processed_output, zxr_rate_driver, zxr_playing_streams)
+from .graph import graph_index, object_serial
+
+PROCESSING_MODES = ("DSP", "SBX", "Direct")
+
+
+def playback_target(snapshot):
+    card, session = snapshot.card, snapshot.session
+    if snapshot.simulated or not card or not card.pci or not session:
+        return None
+    if card.key == "ae9":
+        route = session.ae9_analog_route
+        if (not session.wireplumber_seen or not route or not route_identity(route)
+                or snapshot.ae9_command_blocker(snapshot, "identity")
+                or card.requested_output not in ae9_card.PORTS.values()
+                or not (route.routes or session.ae9_route_levels)):
+            return None
+        if card.requested_output != route.output and not (card.ae9_port_writable and route.routes):
+            return None
+        if card.driver == "0.15.0" and route.name != ae9_card.UPSTREAM_OUTPUT_PORT:
+            return None
+        master = bool(session.ae9_route_levels and card.master_writable and card.switch_writable
+                      and (route.name != ae9_card.UPSTREAM_OUTPUT_PORT or route.hw_volume and route.hw_mute)
+                      and snapshot.ae9_command_blocker(snapshot, "playback") is None
+                      and ae9_levels_agree(snapshot))
+        return PlaybackTarget(card.alsa, card.pci, route, master, master, snapshot.generation, "ae9")
+    if card.key not in ("ae7", "zxr"):
+        return None
+    route = session.playback_route
+    if not route:
+        return None
+    if card.key == "zxr":
+        if not zxr_card.driver_ready(card):
+            return None
+        if card.driver == zxr_card.SEPARATE_PCM_DRIVER and (
+                not route.profile_name or session.zxr_device != (route.device_id, route.device_serial, route.profile)):
+            return None
+        if route.output in DIRECT_PORTS:
+            if not direct_pcm1(snapshot):
+                return None
+        elif snapshot.generation is None:
+            return None
+        levels = zxr_card.playback_controls(card, session)
+    else:
+        levels = ae7.playback_controls(card, session)
+    if levels is None:
+        return None
+    target = PlaybackTarget(card.alsa, card.pci, route, *levels, snapshot.generation, card.key)
+    if card.key == "zxr" and not route_binding(target):
+        return None
+    return target
+
+
+def identified_capture(snapshot, key):
+    source = snapshot.capture_source(key)
+    if not source or snapshot.simulated or not snapshot.card:
+        return None
+    target = source.target
+    if (target.model, target.alsa, target.pci, target.source) != (
+            snapshot.card.key, snapshot.card.alsa, snapshot.card.pci, key):
+        return None
+    return target
+
+
+def capture_meter_target(snapshot, key):
+    """A read-only observation never grants mixer or ALSA write access."""
+    if snapshot.card and snapshot.card.key == "ae9":
+        if not snapshot.simulated and snapshot.ae9_capture_reason(key) is None:
+            return snapshot.capture_source(key).target
+        return None
+    if not snapshot.card or snapshot.card.key != "zxr" or key == "mic":
+        return snapshot.capture_target(key)
+    if not snapshot.session or not zxr_card.driver_ready(snapshot.card):
+        return None
+    if snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER and not snapshot.session.zxr_device:
+        return None
+    target = snapshot.identified_capture(key)
+    source = snapshot.capture_source(key)
+    if (not target or not source
+            or type(snapshot.generation) is not int or snapshot.generation <= 0
+            or type(target.generation) is not int or target.generation != snapshot.generation):
+        return None
+    if key == "what_u_hear":
+        return target if source.stereo_mix and zxr_card.stereo_mix_meter(snapshot.card, source) else None
+    if key not in ("line", "optical"):
+        return None
+    card, session = snapshot.card, snapshot.session
+    binding = target.binding
+    line_mute = card.capture_settings.get("line_mute")
+    # Only follow an existing, externally used 48 kHz DBpro recording.
+    # A meter must not open the PCM by itself or keep it open after the client exits.
+    if (card.driver == zxr_card.SEPARATE_PCM_DRIVER and binding
+            and session.zxr_device == (binding.device_id, binding.serial, binding.profile)
+            and key in card.zxr_capture_running
+            and card.capture_formats.get(key) == ((48000, 2), "S32_LE")
+            and source.state == "running" and source.node_format == (48000, 2, "S32LE")
+            and source.channels == ("FL", "FR") and source.muted is False
+            and target.node_id in session.capture_stereo_nodes
+            and (key != "line" or line_mute and line_mute.value is False)):
+        return target
+
+
+def ae9_observation_ready(snapshot):
+    return bool(snapshot.card and snapshot.card.key == "ae9" and snapshot.session
+                and (snapshot.simulated or snapshot.card.ae9_model_confirmed)
+                and ae9_card.matches_hardware(snapshot.card.pci, snapshot.card.pci_id, snapshot.card.subsystem_id)
+                and type(snapshot.generation) is int and snapshot.generation > 0
+                and ae9_card.active_value(snapshot.card.settings, "card_answering") is True)
+
+
+def ae9_command_blocker(snapshot, previous, family):
+    """Check family preconditions on two observations of the same card."""
+    if (not previous or any(sample.simulated or not sample.ae9_observation_ready()
+                           or not sample.card.mixer_readable or not sample.card.alsa
+                           for sample in (snapshot, previous))):
+        return "identity"
+    card, old_card = snapshot.card, previous.card
+    if not (card.module == old_card.module == ae9.DRIVER):
+        return "module"
+    if card.driver not in ae9_card.CONTROL_DRIVERS or old_card.driver not in ae9_card.CONTROL_DRIVERS:
+        return "identity"
+    identity_fields = ("alsa", "pci", "pci_id", "subsystem_id", "driver",
+                       "module_srcversion", "module_build_id")
+    if snapshot.generation != previous.generation or any(
+            getattr(card, field) != getattr(old_card, field) for field in identity_fields):
+        return "changed"
+    if family == "identity":
+        return None
+
+    if family in ("playback", "route", "processing"):
+        route, old_route = snapshot.session.ae9_analog_route, previous.session.ae9_analog_route
+        if (route != old_route or card.requested_output != old_card.requested_output
+                or snapshot.session.default_output != previous.session.default_output):
+            return "changed"
+        if route is None:
+            return "port"
+        if card.requested_output != route.output:
+            return "transition"
+        if family == "playback":
+            keys = ("master_volume", "master_switch")
+            if any(card.settings.get(key) != old_card.settings.get(key) for key in keys):
+                return "changed"
+            level = ae9_card.master_level(card)
+            if level is None or None in level:
+                return "master-readback"
+        if family == "processing":
+            direct = ae9_card.active_value(card.settings, "direct")
+            if direct != ae9_card.active_value(old_card.settings, "direct"):
+                return "changed"
+            if direct is not False:
+                return "dsp"
+        return None
+
+    if family == "capture":
+        source, old_source = snapshot.ae9_acm_target(), previous.ae9_acm_target()
+        if source != old_source:
+            return "changed"
+        return None if source else "input"
+    if family == "mixer":
+        return "stream-binding"
+    if family == "stream":
+        route = snapshot.session.ae9_analog_route
+        if not snapshot.session.wireplumber_seen or not route:
+            return "port"
+        return None if route.output == card.requested_output else "transition"
+    if family in ("clock", "profile"):
+        return "session-policy"
+    if family == "phantom":
+        return "phantom-consent"
+    if family == "iec958":
+        return "iec958-guard"
+    return "unsupported"
+
+
+def ae9_acm_target(snapshot, key="mic"):
+    source = snapshot.capture_source(key)
+    if key not in ae9_card.CAPTURE_METER_RATES:
+        return None
+    if not source or not snapshot.ae9_observation_ready() or not snapshot.card.mixer_readable:
+        return None
+    card, target = snapshot.card, source.target
+    if ((target.model, target.alsa, target.pci, target.source, target.generation) ==
+            (card.key, card.alsa, card.pci, key, snapshot.generation)
+            and graph_index(target.node_id) and object_serial(target.serial)
+            and target.observation and target.observation[0] is not None):
+        return target
+
+
+def ae9_capture_reason(snapshot, key):
+    source = snapshot.capture_source(key)
+    if key not in ae9_card.CAPTURE_METER_RATES or not source:
+        return tr("Input unavailable")
+    if not snapshot.ae9_acm_target(key):
+        return tr("Not confirmed")
+    if source.muted or key == "mic" and ae9_card.active_value(snapshot.card.capture_settings, "mic_volume") == 0:
+        return tr("Input muted")
+    if source.state == "error":
+        return tr("Error reported by PipeWire")
+    if source.node_format[1] == 1:
+        return tr("Mono source")
+    pcm, fmt = snapshot.card.capture_formats.get(key, (None, None))
+    if (not source.target.channels or pcm and
+            (pcm[1] != len(source.target.channels) or fmt != "S32_LE"
+             or pcm[0] not in ae9_card.CAPTURE_METER_RATES[key])):
+        return tr("Not confirmed")
+    return None
+
+
+def ae9_capture_reader_state(snapshot, target, token):
+    """Check the dedicated reader and PCM after opening; None means still waiting."""
+    key = target.source
+    if target != snapshot.capture_meter_target(key):
+        return False
+    linked = dict(snapshot.session.ae9_capture_readers).get(token)
+    if linked is False or linked and linked != (target.node_id, target.serial):
+        return False
+    if linked is None:
+        return None
+    source = snapshot.capture_source(key)
+    pcm, encoding = snapshot.card.capture_formats.get(key, (None, None))
+    endpoint = f"pcm{ae9_card.CAPTURE_PCMS[key]}c"
+    if source.state != "running" or endpoint not in snapshot.card.ae9_running_pcms or not pcm:
+        return None
+    rate, count, fmt = source.node_format
+    return (pcm[0] in ae9_card.CAPTURE_METER_RATES[key] and pcm[1] == len(target.channels)
+            and encoding == "S32_LE" and count in (None, pcm[1])
+            and rate in (None, pcm[0]) and fmt in (None, "S32_LE", "S32LE"))
+
+
+def ae9_passive_capture_pcm(snapshot, key):
+    """Recognize external PCM use for Connectique, independently of our meter."""
+    source = snapshot.capture_source(key)
+    if not source or not snapshot.ae9_observation_ready() or key not in ae9_card.CAPTURE_PCMS:
+        return None
+    target = source.target
+    expected = snapshot.identified_capture(key) if not snapshot.simulated else target
+    if (target != expected or target.generation != snapshot.generation
+            or not snapshot.simulated and (not target.observation or target.observation[0] is None)
+            or source.muted or source.state != "running"
+            or target.node_id not in snapshot.session.capture_stereo_nodes):
+        return None
+    pcm, encoding = snapshot.card.capture_formats.get(key, (None, None))
+    if (f"pcm{ae9_card.CAPTURE_PCMS[key]}c" in snapshot.card.ae9_running_pcms
+            and ae9_card.stereo_pcm(pcm, encoding, source.node_format)):
+        return target
+
+
+def ae9_playback_monitor(snapshot, *, optical=False):
+    return snapshot.ae9_playback_pcm(optical=optical) if not snapshot.simulated else None
+
+
+def ae9_playback_pcm(snapshot, *, optical=False):
+    """Qualified output PCM and channel map, independent of the source layout."""
+    if not snapshot.ae9_observation_ready():
+        return None
+    card, session = snapshot.card, snapshot.session
+    if optical:
+        monitor = session.ae9_optical_monitor
+        pcm, encoding = card.optical_pcm or (None, None)
+        observed = session.optical_rate, 2, session.optical_format
+        if (not card.ae9_optical_pcm_audio or "pcm4p" not in card.ae9_running_pcms
+                or ae9_card.active_value(card.settings, "optical") is False):
+            return None
+    else:
+        monitor = session.monitor
+        pcm, encoding = card.pcm, card.pcm_format
+        observed = session.node_rate, session.channels, session.node_format
+        if "pcm0p" not in card.ae9_running_pcms:
+            return None
+    if not monitor or monitor.pci != card.pci:
+        return None
+    rate, count, format_name = observed
+    if monitor.channels == ae9_card.STEREO_CHANNELS:
+        valid = ae9_card.stereo_pcm(pcm, encoding, observed, optical=optical)
+    else:
+        valid = (not optical and monitor.channels == ae9_card.SURROUND_CHANNELS
+                 and type(rate) is int and rate > 0 and count == 6 and pcm == (rate, 6)
+                 and encoding == "S32_LE" and format_name in ("S32LE", "S32_LE"))
+    if valid:
+        return replace(monitor, generation=snapshot.generation, rate=rate)
+
+
+def capture_target(snapshot, key):
+    target = snapshot.identified_capture(key)
+    if not target:
+        return None
+    if snapshot.card.key == "ae9":
+        binding = target.binding
+        if (binding and snapshot.ae9_acm_target(key) == target and snapshot.generation is not None
+                and not snapshot.ae9_command_blocker(snapshot, "identity") and snapshot.session.ae9_device
+                and snapshot.session.ae9_device[:3] == (binding.device_id, binding.serial, binding.profile)):
+            return target
+        return None
+    if snapshot.card.key == "ae7" and key in ae7.BOUND_CAPTURE_SOURCES:
+        return target
+    if (snapshot.card.key == "zxr" and key in zxr_card.BOUND_CAPTURE_SOURCES and target.binding
+            and zxr_card.driver_ready(snapshot.card)
+            and snapshot.generation is not None and snapshot.generation == target.generation):
+        binding = target.binding
+        if snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER and (
+                snapshot.session.zxr_device != (binding.device_id, binding.serial, binding.profile)):
+            return None
+        return target
+    return None
+
+
+def optical_target(snapshot):
+    if (not snapshot or snapshot.simulated or not snapshot.session or not snapshot.card
+            or snapshot.card.key != "zxr" or not snapshot.card.mixer_readable or snapshot.generation is None
+            or not zxr_card.driver_ready(snapshot.card)):
+        return None
+    path = snapshot.session.optical_path
+    if path and (snapshot.card.pci, snapshot.card.alsa) == (path.pci, path.alsa):
+        if (snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER
+                and snapshot.session.zxr_device != (*path.device, path.profile)):
+            return None
+        return replace(path, generation=snapshot.generation)
+
+
+def optical_level(snapshot):
+    if snapshot and snapshot.session and snapshot.session.optical_levels:
+        level = snapshot.session.optical_levels
+        muted = level.mute or level.soft_mute
+        if snapshot.card and snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER:
+            switch = snapshot.card.settings.get("optical")
+            if switch and switch.value is False:
+                muted = True
+            elif not muted and (not switch or switch.value is not True):
+                muted = None
+        return volume_percent(level.software), muted
+
+
+def optical_destination(snapshot):
+    path = optical_target(snapshot)
+    if not path or not path.analog_route or not snapshot.session.wireplumber_seen:
+        return None
+    if path.optical and path.default == path.optical[2]:
+        return "analogique"
+    if path.default == path.analog[2] and snapshot.playback_target():
+        return "optique"
+
+
+def optical_return_ports(snapshot):
+    """Offer a destination, never an analog write target, while PCM 4 is default."""
+    if optical_destination(snapshot) != "analogique":
+        return ()
+    route = snapshot.session.optical_path.analog_route
+    card = snapshot.card
+    if not route_identity(route) or not zxr_processed_output(card) or card.requested_output != route.output:
+        return ()
+    setting = card.settings["output"]
+    return tuple(r.output for r in route.routes if r.output in ZXR_PORTS and
+                 (r.output == route.output or setting.writable and ZXR_PORTS[r.output] in setting.choices))
+
+
+def optical_rca_target(snapshot):
+    path = optical_target(snapshot)
+    if (path and optical_destination(snapshot) == "analogique" and route_identity(path.analog_route)
+            and snapshot.session.zxr_device == (*path.device, path.profile)
+            and zxr_processed_output(snapshot.card)
+            and snapshot.card.requested_output == path.analog_route.output
+            and RCA_DIRECT in path.analog_route.alternate_outputs
+            and "Direct Stereo" in snapshot.card.settings["output"].choices):
+        return path
+
+
+def optical_active(session):
+    return bool(session and session.optical_path and session.optical_path.pcm and session.optical_running
+                and any(app.running and session.optical_node in app.sink_nodes for app in session.applications))
+
+
+def application_stream(snapshot, target):
+    if (target is None or snapshot.simulated or not snapshot.session or not snapshot.card
+            or snapshot.card.key not in ("ae7", "zxr", "ae9") or snapshot.card.key != target.model or snapshot.generation is None
+            or target.generation != snapshot.generation):
+        return None
+    if target.model == "zxr":
+        route = snapshot.session.playback_route
+        if (not zxr_card.driver_ready(snapshot.card) or snapshot.session.channels == 6
+                or route and "output:analog-surround-51" in route.profile_name):
+            return None
+        if snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER and not snapshot.session.zxr_device:
+            return None
+    if target.capture:
+        source = snapshot.capture_target(target.capture.source)
+        if target.model != "ae9" or not source or replace(source, generation=None) != target.capture:
+            return None
+        matches = [app for app in snapshot.session.capture_apps if app.target == target]
+        return matches[0] if len(matches) == 1 else None
+    if target.model == "ae9" and (snapshot.ae9_command_blocker(snapshot, "stream")
+            or target.ae9_route != snapshot.session.ae9_analog_route or not route_identity(target.ae9_route)):
+        return None
+    entries = [entry for entry in snapshot.session.applications if entry.target == target]
+    if len(entries) == 1 and not entries[0].system_sound:
+        return entries[0]
+
+
+def application_level(snapshot, target):
+    entry = application_stream(snapshot, target)
+    if entry:
+        return entry.volumes, entry.muted, entry.channels
+
+
+def capture_level(snapshot, key):
+    if snapshot.card and snapshot.card.key == "zxr" and key == "mic":
+        return zxr_card.microphone_level(snapshot.card)
+    source = snapshot.capture_source(key)
+    if source and (source.gains or source.muted is not None):
+        return volume_percent(source.gains), source.muted
+
+
+def capture_balance(snapshot, key):
+    if snapshot.card and snapshot.card.key == "zxr" and key == "mic":
+        return stereo_balance(zxr_gains(snapshot.card.mic_channels, zxr_card.MIC_MAX))
+    source = snapshot.capture_source(key)
+    if source and source.channels == ("FL", "FR"):
+        return stereo_balance(source.gains)
+
+
+def capture_session_controls(snapshot, key, operation="volume"):
+    target = snapshot.capture_target(key)
+    if not target or target.generation is None or target.generation != snapshot.generation or not target.binding:
+        return False
+    if target.model == "zxr":
+        return (snapshot.card.mic_switch_writable if operation == "mute" else
+                snapshot.card.mic_writable and bool(snapshot.card.mic_channels))
+    source = snapshot.capture_source(key)
+    if operation == "mute":
+        return source.muted is not None
+    if operation == "balance":
+        return capture_balance(snapshot, key) is not None
+    return bool(source.gains) and (target.model == "ae9" or source.muted is not None)
+
+
+def capture_mixer_level(snapshot, target):
+    if (not target or not target.binding or target.generation is None
+            or target.generation != snapshot.generation or snapshot.capture_target(target.source) != target):
+        return None
+    source = snapshot.capture_source(target.source)
+    return source.gains or (), source.muted, source.channels
+
+
+def direct_pcm1(snapshot):
+    card, session = snapshot.card, snapshot.session
+    route = session.playback_route if session else None
+    return bool(card and card.key == "zxr" and route and route.output in DIRECT_PORTS
+                and session.default_output == "analogique" and session.analog_node == route.node_id
+                and zxr_card.direct_stereo(card, session) and requested_processing(card) == "Direct")
+
+
+def rca_direct(snapshot):
+    return direct_pcm1(snapshot) and snapshot.session.playback_route.output == RCA_DIRECT
+
+
+def playback_gains(snapshot):
+    if uses_pcm1(snapshot):
+        return snapshot.session.stereo_gains if direct_pcm1(snapshot) else None
+    if snapshot.card and snapshot.card.key == "zxr" and not snapshot.simulated:
+        return zxr_gains(snapshot.card.master_channels, zxr_card.MASTER_MAX)
+    if snapshot.card and snapshot.card.key == "ae9":
+        levels = snapshot.session.ae9_route_levels if snapshot.session else None
+        if levels and ae9_session_level(snapshot):
+            return levels[0]
+        return None
+    return snapshot.session.stereo_gains if snapshot.session else None
+
+
+def playback_level(snapshot):
+    if uses_pcm1(snapshot):
+        if not direct_pcm1(snapshot):
+            return None
+        level = snapshot.session.volume
+        if level and snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER:
+            # The software mixer does not report the independent hardware pin mute.
+            if snapshot.card.master_enabled is False:
+                return level[0], True
+            if snapshot.card.master_enabled is None and not level[1]:
+                return level[0], None
+        return level
+    if snapshot.card and snapshot.card.key == "zxr" and not snapshot.simulated:
+        return zxr_card.master_level(snapshot.card)
+    if snapshot.card and snapshot.card.key == "ae9":
+        if ae9_session_level(snapshot):
+            return snapshot.session.volume
+        return ae9_card.master_level(snapshot.card)
+    return snapshot.session.volume if snapshot.session else None
+
+
+def ae9_session_level(snapshot):
+    session = snapshot.session
+    return bool(session and session.ae9_route_levels and session.ae9_analog_route
+                and session.ae9_analog_route.output == snapshot.card.requested_output
+                and ae9_levels_agree(snapshot))
+
+
+def playback_balance(snapshot):
+    gains = playback_gains(snapshot)
+    # The front pair is present in both qualified Mint layouts. In surround,
+    # balance acts on this pair without changing the four remaining channels.
+    return stereo_balance(gains[:2]) if gains and len(gains) >= 2 else None
+
+
+def processing_mode(card):
+    path = card.processing if card else None
+    if card and card.key == "ae9" and path == "DSP":
+        master = ae9_card.active_value(card.settings, "sbx_master")
+        return "SBX" if master is True else "DSP" if master is False else None
+    return "SBX" if path == "DSP · SBX actif" else path
+
+
+def ae9_processing_selection(card):
+    """Requested processing, including the independent SBX master."""
+    mode = requested_processing(card)
+    if mode == "DSP":
+        master = ae9_card.active_value(card.settings, "sbx_master")
+        return "SBX" if master is True else "DSP" if master is False else None
+    return mode
+
+
+def requested_processing(card):
+    if not card:
+        return None
+    if card.key == "ae9":
+        return ae9_card.requested_processing(card)
+    if card.key == "zxr":
+        output = card.settings.get("output")
+        if output and output.value in (*ZXR_PORTS.values(), "Direct Stereo"):
+            return zxr_card.requested_processing(output.value, card.settings.get("sbx_master"))
+    # Preserve the legacy Direct switch fallback when no ZxR output is recognized.
+    return ae7.requested_processing(card)
+
+
+def zxr_rate_ready(snapshot):
+    card, session = snapshot.card, snapshot.session
+    target = snapshot.playback_target()
+    if not target or not zxr_rate_driver(card) or not card.mixer_readable:
+        return False
+    route = target.route
+    mode = requested_processing(card)
+    return bool(route.output == card.requested_output == ZXR_OUTPUTS.get(route.name)
+                and card.requested_output in ZXR_PORTS and graph_index(route.profile)
+                and playable_now(card, session.channels, mode)
+                and ((not session.playback_active and not card.pcm)
+                     or (session.playback_active and card.pcm and card.pcm_started
+                         and card.pcm_format == "S32_LE" and card.pcm[0] in rates.ZXR_DIRECT
+                         and session.node_rate == card.pcm[0] and zxr_playing_streams(snapshot))))
+
+
+def rate_card_key(card):
+    if not card or not card.pci or not card.pci_id or not card.subsystem_id:
+        return None
+    # A numeric lower bound alone cannot qualify a different build family.
+    ae7_clock = (card.key == "ae7" and card.module in (None, ae9.DRIVER)
+                 and card.driver in ("0.13.1", "0.14.0", "0.14.0-zxr", "0.14.1", "0.14.1-zxr"))
+    if ae7_clock or zxr_rate_driver(card) or (card.key == "ae9" and card.ae9_rates and card.ae9_model_confirmed):
+        return f"{card.key}:{card.pci}:{card.pci_id}:{card.subsystem_id}"
+    return None
+
+
+def rate_choices(card, channels=None):
+    if not rate_card_key(card):
+        return ()
+    if card.key == "ae9":
+        return playable_now(card, channels or (card.pcm[1] if card.pcm else 2), requested_processing(card))
+    return tuple(sorted(set(playable_now(card, 2, "DSP")) | set(playable_now(card, 2, "Direct"))))
+
+
+def playable_now(card, channels, mode):
+    """SBC tables, restricted to controls exposed by the loaded driver."""
+    if card and card.key == "ae9":
+        return ae9_card.playable_now(card, channels, mode)
+    if card and card.key == "zxr":
+        return zxr_card.playable_now(card, channels, mode)
+    if card and card.key == "ae7" and mode in PROCESSING_MODES:
+        return ae7.playable_now(card, channels, mode)
+    return ()
+
+
+def dsp_waiting_rate(card):
+    mode = requested_processing(card)
+    if card and card.key == "ae9":
+        if (mode == "DSP" and processing_mode(card) is None and card.pcm_confirmed
+                and card.pcm and card.pcm_endpoint == "pcm0p"):
+            rate, channels = card.pcm
+            compatible = playable_now(card, channels, mode)
+            if compatible and rate not in compatible:
+                # The driver may defer the DSP path until PCM 0 reopens.
+                return rate
+        return None
+    if (card and card.pcm and mode in ("DSP", "SBX") and processing_mode(card) == "Direct"
+            and processing_path_block(card, mode)):
+        return card.pcm[0]
+    return None
+
+
+def treatment_display(card):
+    if card and card.key == "ae9":
+        mode = ae9_processing_selection(card)
+        if mode and mode == processing_mode(card):
+            return mode
+        if mode:
+            return tr("{mode} requested").format(mode=mode) + tr(" · effective path unconfirmed")
+        return tr("Processing unconfirmed")
+    path = (ae7_reported_path(card) if card.key == "ae7" else card.processing) if card else None
+    if path == "DSP · SBX actif":
+        return "SBX"
+    if path == "DSP · état SBX inconnu":
+        return tr("DSP · SBX state unknown")
+    if path:
+        return path
+    if card and card.key == "zxr" and (mode := requested_processing(card)):
+        return tr("{mode} requested").format(mode=mode) + tr(" · effective path unconfirmed")
+    switch = card.settings.get("direct") if card else None
+    if switch and switch.value:
+        return tr("Direct requested · effective path unconfirmed")
+    return tr("Processing unconfirmed")
+
+
+def zxr_processing_clock_block(snapshot):
+    if snapshot.card and snapshot.card.key == "zxr" and snapshot.session:
+        if snapshot.card.requested_output == "Enceintes":
+            return zxr_card.processed_clock_block(snapshot.card, snapshot.session)
+
+
+def ae9_format_ready(snapshot):
+    card, session = snapshot.card, snapshot.session
+    if (snapshot.ae9_command_blocker(snapshot, "route") or not card.ae9_rates
+            or not session.wireplumber_seen or not card.pcm_confirmed
+            or not playable_now(card, session.channels, requested_processing(card))):
+        return False
+    route = session.ae9_analog_route
+    if session.channels != (6 if route.profile_name in ae9_card.ACP_SURROUND else 2):
+        return False
+    return (not card.pcm and not session.playback_active) or bool(snapshot.ae9_playback_pcm())
+
+
+def test_layout(snapshot):
+    target = snapshot.playback_target()
+    if (not target or target.model != "ae9" or not target.volume or not target.route.profile_confirmed
+            or len(snapshot.session.ae9_defaults) != 3 or len(snapshot.session.ae9_defaults[0]) != 1
+            or len(snapshot.session.configured_sinks) > 1
+            or snapshot.ae9_command_blocker(snapshot, "playback")
+            or snapshot.session.default_output != "analogique" or not snapshot.session.ae9_route_levels
+            or snapshot.session.ae9_route_levels[1] or not snapshot.card.pcm_confirmed):
+        return ()
+    route = target.route
+    layout = (ae9_card.SURROUND_CHANNELS if route.profile_name in ae9_card.ACP_SURROUND else
+              ae9_card.STEREO_CHANNELS if route.profile_name in ae9_card.ACP_STEREO else ())
+    if not layout or layout != snapshot.session.ae9_route_levels[2]:
+        return ()
+    if snapshot.card.pcm and snapshot.card.pcm[1] != len(layout):
+        return ()
+    if route.output == "Casque" and (len(layout) != 2 or
+            ae9_card.active_value(snapshot.card.settings, "line_virtual") is not False):
+        return ()
+    return layout
+
+
+def testable_channels(snapshot):
+    layout = test_layout(snapshot)
+    if not layout:
+        return ()
+    if snapshot.card.requested_output == "Casque" or ae9_card.active_value(snapshot.card.settings, "direct") is True:
+        return layout
+    config = ae9_card.active_value(snapshot.card.settings, "speakers")
+    return tuple(ch for ch in layout if ch in ae9_card.LAYOUTS.get(config, ()))
+
+
+def can_test_channels(snapshot):
+    return bool(testable_channels(snapshot))
+
+
+def can_balance(snapshot, target):
+    session = snapshot.session if snapshot else None
+    if target and target.model == "ae9" and not can_ae9_channels(snapshot, target):
+        return False
+    return bool(target and target.volume and route_binding(target) and session
+                and playback_balance(snapshot) is not None)

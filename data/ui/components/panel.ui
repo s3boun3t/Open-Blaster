@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<interface>
+  <template class="ObPanel" parent="GtkBox">
+    <property name="orientation">vertical</property>
+    <property name="spacing">10</property>
+    <style>
+      <class name="ob-card"/>
+      <class name="overview-panel"/>
+    </style>
+    <child>
+      <object class="GtkLabel" id="heading">
+        <property name="xalign">0</property>
+        <property name="wrap">true</property>
+        <property name="wrap-mode">word-char</property>
+        <style>
+          <class name="ob-heading"/>
+        </style>
+      </object>
+    </child>
+  </template>
+</interface>

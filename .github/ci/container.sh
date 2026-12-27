@@ -9,9 +9,10 @@ if [[ "$1" != compile ]]; then
     # The digest comes from the compile job output, independently of the archive.
     archive="$RUNNER_TEMP/runtime.tar.gz"
     [[ "${RUNTIME_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]
-    printf '%s  %s\n' "$RUNTIME_SHA256" "$archive" | sha256sum --strict -c -
+    TIMEFORMAT='CI timing: %3R seconds'
+    time (printf '%s  %s\n' "$RUNTIME_SHA256" "$archive" | sha256sum --strict -c -)
     bundle=$(mktemp -d "$RUNNER_TEMP/runtime.XXXXXXXX")
-    tar -xzf "$archive" -C "$bundle" --no-same-owner --same-permissions
+    time tar -xzf "$archive" -C "$bundle" --no-same-owner --same-permissions
     mounts+=(--mount "type=bind,source=$bundle,target=/runtime,readonly"
              --mount "type=bind,source=$bundle/test-root,target=/app,readonly")
 fi

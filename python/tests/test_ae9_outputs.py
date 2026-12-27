@@ -318,6 +318,98 @@ class Ae9OutputsTest(TestCase):
         params["Route"][0]["device"] = 3
         self.assertIsNone(read())
 
+    def test_upstream_analog_port_requires_confirmed_output_and_profile(self):
+        profile = audio.ae9_card.ACP_STEREO[0]
+        sink = audio.Node(21, {"device.id": 20, "object.serial": 121, "card.profile.device": 0,
+                               "api.alsa.pcm.device": 0, "api.alsa.path": "hw:AE9,0"}, {})
+        params = {
+            "Route": [{"direction": "Output", "available": "unknown", "device": 0,
+                       "index": 2, "name": "analog-output"}],
+            "EnumRoute": [{"index": 2, "direction": "Output", "name": "analog-output",
+                           "available": "unknown", "profiles": [1], "devices": [0]}],
+            "EnumProfile": [{"index": 1, "name": profile, "available": "yes"}],
+        }
+
+        def read(output=None):
+            return audio.ae9_mint_analog_route(sink, (20, 1, 120, profile, ()), {"params": params},
+                                              upstream_output=output)
+
+        self.assertIsNone(read())
+        self.assertEqual(read("Enceintes").output, "Enceintes")
+        route = read("Casque")
+        self.assertEqual((route.output, route.name, route.active_index), ("Casque", "analog-output", 2))
+        self.assertEqual(route.routes, ())
+        params["Route"].append(dict(params["Route"][0]))
+        self.assertIsNone(read("Casque"))
+        params["Route"].pop()
+        params["EnumProfile"].append(dict(params["EnumProfile"][0]))
+        self.assertIsNone(read("Casque"))
+
+    def test_upstream_switch_is_one_prepared_alsa_write_on_the_same_port(self):
+        route = replace(self.stereo, name="analog-output", routes=())
+        before = with_route(replace(self.before, card=replace(self.before.card, driver="0.15.0")),
+                            route, "Enceintes")
+        after = with_route(before, replace(route, output="Casque", alternate_profile=None,
+                                           alternate_profile_name=None), "Casque")
+        target = before.playback_target()
+        self.assertTrue(target.volume)
+        device = SimpleNamespace(key="ae9", id="AE9", index=1)
+        handle, reader = MagicMock(), MagicMock()
+        control = audio.mixer.Control(10, "Head Unit Output", audio.mixer.TYPE_ENUMERATED,
+                                      items=["Speakers", "Headphones"])
+        handle.controls = {control.name: control}
+        handle.get.return_value = 0
+        handle.set.side_effect = lambda _ctl, _value, *, write: write("handle", "element")
+        basis = audio.ae9_switch_basis(before)
+        with (patch.object(audio, "alsa_target_card", return_value=device),
+              patch.object(audio.mixer, "Mixer", side_effect=[handle, reader]),
+              patch.object(audio, "observe", side_effect=[before, before, after])):
+            self.assertEqual(audio.change_setting(target, setting="output", value="Casque",
+                                                  mint_expected=basis), (after, None))
+        self.writer.bound.assert_called_once_with(7, 21, 121, 20, 120, ae9_scope="acm_output")
+        self.writer.write_alsa_bound.assert_called_once()
+        handle.set.assert_called_once()
+        self.assertEqual(handle.set.call_args.args, (control, "Headphones"))
+        self.writer.enqueue.assert_not_called()
+        self.writer.reset_mock()
+        for invalid in (replace(before, card=replace(before.card, driver="0.15.1")),
+                        replace(before, card=replace(before.card, module="snd_hda_codec_ca0132")),
+                        replace(before, session=replace(before.session, ae9_analog_route=None))):
+            with patch.object(audio, "observe", return_value=invalid):
+                self.assertTrue(audio.change_setting(target, setting="output", value="Casque",
+                                                     mint_expected=basis)[1])
+        self.writer.bound.assert_not_called()
+        self.writer.write_alsa_bound.assert_not_called()
+        self.assertFalse(audio.choices_for(with_route(before, replace(route, profile_name="pro-audio"),
+                                                       "Enceintes"), "output"))
+
+    def test_upstream_terminal_output_scope_checks_version_descriptor_and_value(self):
+        writer = AudioWriter()
+        writer.card_identity = writer.ae9_card = ("ae9", "AE9", 1, self.before.card.pci,
+                                                 None, "0.15.0", None, "1102:0010", "1102:0071")
+        writer.generation = writer.bound_generation = 7
+        writer.ae9_scope = "acm_output"
+        card = SimpleNamespace(key="ae9", id="AE9", index=1)
+        handle, reader = MagicMock(), MagicMock()
+        control = audio.mixer.Control(10, "Head Unit Output", audio.mixer.TYPE_ENUMERATED,
+                                      items=["Speakers", "Headphones"])
+        reader.get.return_value = 0
+        def write(ctl, element, *, card, admit):
+            admit()
+            return 0
+        handle.write_prepared.side_effect = write
+        self.assertEqual(writer.commit_ae9_acm(handle, reader, control, card, 0, None, None), 0)
+        for wrong in (replace(control, inactive=True), replace(control, writable=False),
+                      replace(control, items=["Headphones", "Speakers"]), replace(control, count=2)):
+            with self.assertRaises(WriteRefused):
+                writer.commit_ae9_acm(handle, reader, wrong, card, 0, None, None)
+        reader.get.return_value = 1
+        with self.assertRaises(WriteRefused):
+            writer.commit_ae9_acm(handle, reader, control, card, 0, None, None)
+        writer.card_identity = writer.ae9_card = (*writer.ae9_card[:5], "0.14.1-zxr", *writer.ae9_card[6:])
+        with self.assertRaises(WriteRefused):
+            writer.require_writable_card("acm_output")
+
     def test_output_same_idempotent_and_convergence_after_event(self):
         self.assertEqual(self.apply("output", "Enceintes", [self.before]), (self.before, None))
         self.writer.bound.assert_not_called()
@@ -469,7 +561,7 @@ class Ae9OutputsTest(TestCase):
     def test_acm_terminal_admission_checks_descriptor_scope_and_generation(self):
         writer = AudioWriter()
         writer.card_identity = writer.ae9_card = ("ae9", "AE9", 1, self.before.card.pci,
-                                                 None, None, None, "1102:0010", "1102:0071")
+                                                 None, "0.14.1-zxr", None, "1102:0010", "1102:0071")
         writer.generation = writer.bound_generation = 7
         writer.ae9_scope = "acm_auto"
         card = SimpleNamespace(key="ae9", id="AE9", index=1)

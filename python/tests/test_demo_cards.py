@@ -17,6 +17,21 @@ from test_widget_lifetime import descendants, settle
 
 
 class DemoSnapshotTest(unittest.TestCase):
+    def test_equal_snapshots_are_distinct_and_never_share_mutable_settings(self):
+        self.assertEqual(audio.demo(), audio.demo("ae9"))
+        for key in ("zxr", "ae7", "ae9"):
+            with self.subTest(model=key):
+                first, second = audio.demo(key), audio.demo(key)
+                self.assertIs(type(first), audio.Snapshot)
+                self.assertEqual(first, second)
+                self.assertIsNot(first, second)
+                self.assertIsNot(first.card.settings, second.card.settings)
+                self.assertIsNot(first.card.capture_settings, second.card.capture_settings)
+                self.assertIsNot(first.session.inputs, second.session.inputs)
+                first.card.settings.clear()
+                self.assertEqual(second, audio.demo(key))
+                self.assertNotEqual(first, second)
+
     def test_reads_model_specific_observations_without_admitting_targets(self):
         for key in ("zxr", "ae7", "ae9"):
             with self.subTest(model=key):
@@ -76,6 +91,34 @@ class DemoCardTest(unittest.TestCase):
         unavailable = window.capture_display(window.snapshot)[4]
         labels = [w.get_label() for w in descendants(window.panels[2]) if isinstance(w, Gtk.Label)]
         self.assertEqual(labels.count(unavailable), 1)
+
+    def test_settings_recovers_missing_simulated_card(self):
+        with ExitStack() as stack:
+            for owner, method in ((audio, "observe"), (audio, "command"), (audio.mixer, "Mixer"),
+                                  (RecordingMeter, "start"), (Overview, "read_preferences"),
+                                  (Overview, "save_preference")):
+                stack.enter_context(patch.object(owner, method, side_effect=AssertionError(method)))
+            window = Overview(self.app, True, (1460, 900))
+            stack.callback(window.close)
+            window.present()
+            absent = audio.Snapshot(None, "Unsupported card", simulated=True)
+            window.render(absent, force=True)
+            window.show_page("settings")
+            menu = self.selector(window)
+            self.assertIsNotNone(menu)
+            self.assertEqual(menu.get_child().get_first_child().get_label(), i18n.gettext_text("Not identified"))
+            self.choose(menu, audio.DEMO_CARDS["ae7"])
+            self.assertEqual(window.snapshot.card.key, "ae7")
+            self.assertIs(self.selector(window), menu)
+            window.render(absent)
+            self.assertIs(self.selector(window), menu)
+            self.assertEqual(menu.get_child().get_first_child().get_label(), i18n.gettext_text("Not identified"))
+            self.choose(menu, audio.DEMO_CARDS["zxr"])
+            self.assertEqual(window.snapshot.card.key, "zxr")
+            self.assertIsNone(window.ready_target)
+            self.assertIsNone(window.worker)
+            self.assertFalse(window.scale.get_sensitive())
+            self.assertEqual(window.preferences, {})
 
     def test_selects_all_cards_in_settings_and_updates_every_page_without_io(self):
         labels = {"ae9": "Sound Blaster AE-9", "ae7": "Sound Blaster AE-7", "zxr": "Sound Blaster ZxR"}

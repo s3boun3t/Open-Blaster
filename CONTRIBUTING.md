@@ -14,7 +14,7 @@ Build and test the Meson release stage using BUILD.md. Run the separate distribu
 
 ### Ask a question or report a bug
 
-Use [Open Blaster’s GitHub Issues](https://github.com/s3boun3t/OpenBlaster/issues) to contact the maintainer with usage questions and bug reports. Search existing issues first. For a vulnerability or possible exposure of private data, use the private reporting channel after it is enabled. See [Security](SECURITY.md).
+Use [Open Blaster’s GitHub Issues](https://github.com/s3boun3t/Open-Blaster/issues) to contact the maintainer with usage questions and bug reports. Search existing issues first. For a vulnerability or possible exposure of private data, use the private reporting channel after it is enabled. See [Security](SECURITY.md).
 
 For a bug report, include the following details.
 
@@ -35,7 +35,7 @@ Construisez et testez le stage release Meson selon BUILD.md. Exécutez la suite 
 
 ### Poser une question ou signaler un bug
 
-Utilisez [GitHub Issues pour Open Blaster](https://github.com/s3boun3t/OpenBlaster/issues) pour poser vos questions d’utilisation ou signaler un bug au mainteneur. Consultez d’abord les tickets existants. Pour une vulnérabilité ou une possible exposition de données privées, utilisez le canal privé dès son activation. Voir [Sécurité](SECURITY.md#français).
+Utilisez [GitHub Issues pour Open Blaster](https://github.com/s3boun3t/Open-Blaster/issues) pour poser vos questions d’utilisation ou signaler un bug au mainteneur. Consultez d’abord les tickets existants. Pour une vulnérabilité ou une possible exposition de données privées, utilisez le canal privé dès son activation. Voir [Sécurité](SECURITY.md#français).
 
 Pour un bug, indiquez les éléments suivants.
 

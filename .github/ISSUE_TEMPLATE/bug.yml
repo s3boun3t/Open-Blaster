@@ -4,9 +4,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Search existing issues first. For vulnerabilities or possible private-data exposure, follow the [security policy](https://github.com/s3boun3t/OpenBlaster/security/policy) and avoid public issues. Redact personal paths, usernames, track titles and identifiers in logs or screenshots.
+        Search existing issues first. For vulnerabilities or possible private-data exposure, follow the [security policy](https://github.com/s3boun3t/Open-Blaster/security/policy) and avoid public issues. Redact personal paths, usernames, track titles and identifiers in logs or screenshots.
 
-        Consultez les tickets existants. Pour une vulnérabilité ou une possible exposition de données privées, suivez la [politique de sécurité](https://github.com/s3boun3t/OpenBlaster/security/policy) et évitez les tickets publics. Masquez les chemins personnels, noms d’utilisateur, titres et identifiants dans les journaux ou captures.
+        Consultez les tickets existants. Pour une vulnérabilité ou une possible exposition de données privées, suivez la [politique de sécurité](https://github.com/s3boun3t/Open-Blaster/security/policy) et évitez les tickets publics. Masquez les chemins personnels, noms d’utilisateur, titres et identifiants dans les journaux ou captures.
   - type: textarea
     id: problem
     attributes:

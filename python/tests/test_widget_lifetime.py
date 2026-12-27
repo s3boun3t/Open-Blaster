@@ -169,3 +169,209 @@ class WidgetLifetimeTest(unittest.TestCase):
                 if retained:
                     self.assertIs(window.connector_panel if page == "overview" else window.path_panel, retained)
                     self.assertEqual(retained.get_parent(), window.grid if page == "overview" else window.identity)
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_closed_overview_releases_window_and_owned_widgets(self):
+        app = Gtk.Application(application_id="org.openblaster.TestClosedOverview",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+
+        def close_page(model, page):
+            window = Overview(app, True, (1360, 930))
+            window.present()
+            settle()
+            window.show_page("settings")
+            window.select_demo_card(model)
+            window.show_page("overview")
+            window.show_page(page)
+            settle()
+            refs = [window.weak_ref(), window.shell.weak_ref(), window.footer.weak_ref(),
+                    window.grid.weak_ref(), window.nav_buttons["overview"].weak_ref(),
+                    window.connector_panel.weak_ref(), *(panel.weak_ref() for panel in window.panels)]
+            wrapper = weakref.ref(window)
+            window.close()
+            self.assertFalse(app.get_windows())
+            self.assertTrue(window.audio_writer.closing.is_set())
+            return wrapper, refs
+
+        from ui.navigation import NAV_PAGES
+        for model in ("ae7", "ae9", "zxr"):
+            for page in NAV_PAGES.values():
+                with self.subTest(model=model, page=page):
+                    collecting = gc.isenabled()
+                    gc.disable()
+                    try:
+                        wrapper, refs = close_page(model, page)
+                        context = GLib.MainContext.default()
+                        while context.pending():
+                            context.iteration(False)
+                        # A closed window must not depend on a future cyclic-GC pass.
+                        self.assertIsNone(wrapper())
+                        self.assertIsNone(refs[0]())
+                    finally:
+                        if collecting:
+                            gc.enable()
+                        settle()
+                    self.assertTrue(all(ref() is None for ref in refs))
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_unpresented_overview_and_direct_destroy_release_resources(self):
+        app = Gtk.Application(application_id="org.openblaster.TestUnpresentedOverview",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+
+        def close_window(present, method):
+            window = Overview(app, True, (1360, 930))
+            if present:
+                window.present()
+                settle()
+            ref = weakref.ref(window)
+            try:
+                if method == "native-destroy":
+                    Gtk.Window.destroy(window)
+                else:
+                    getattr(window, method)()
+                self.assertFalse(app.get_windows())
+                self.assertTrue(window.audio_writer.closing.is_set())
+            finally:
+                if window in app.get_windows():
+                    Gtk.Window.destroy(window)
+            return ref
+
+        for present, method in ((False, "close"), (False, "destroy"), (True, "destroy"),
+                                (False, "native-destroy"), (True, "native-destroy")):
+            with self.subTest(present=present, method=method):
+                reference = close_window(present, method)
+                settle()
+                self.assertIsNone(reference())
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_close_drains_worker_without_retaining_window_in_completed_future(self):
+        from threading import Event
+        from unittest.mock import patch
+
+        app = Gtk.Application(application_id="org.openblaster.TestClosedWorker",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        entered, release = Event(), Event()
+
+        def observation(**_):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test observation was not released")
+            return audio.demo()
+
+        def close_running():
+            window = Overview(app, False, (1360, 930))
+            worker, pending = window.worker, window.pending
+            self.assertTrue(entered.wait(3))
+            window.present()
+            settle()
+            writer = window.audio_writer
+            ref = weakref.ref(window)
+            try:
+                window.close()
+                self.assertFalse(app.get_windows())
+                self.assertTrue(writer.closing.is_set())
+                self.assertFalse(pending.done())
+            finally:
+                release.set()
+                worker.shutdown(wait=True)
+            self.assertIsNotNone(pending.result())
+            return ref, pending
+
+        with patch.object(audio, "refresh_ae9_output", observation):
+            ref, pending = close_running()
+            settle()
+            self.assertTrue(pending.done())
+            self.assertIsNone(ref())
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_closed_pcm_reader_does_not_keep_overview_alive(self):
+        from unittest.mock import patch
+        import sys
+        import time
+
+        app = Gtk.Application(application_id="org.openblaster.TestClosedReader",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+
+        def close_reader():
+            window = Overview(app, True, (1360, 930))
+            window.present()
+            settle()
+            meter = window.playback_meter
+            target = audio.PlaybackMonitor("fixture", 123, "fixture", 1)
+            # Actual Gio child/pipe, but no PipeWire or audio device is touched.
+            with patch("recording_meter.meter_arguments", return_value=[
+                    sys.executable, "-B", "-c",
+                    "import sys,time; sys.stdout.buffer.write(b'\\x00\\x10\\x00\\x08'*2048);"
+                    "sys.stdout.buffer.flush(); time.sleep(20)"]):
+                meter.start(target)
+            process = meter.process
+            self.assertIsNotNone(process)
+            context = GLib.MainContext.default()
+            deadline = time.monotonic() + 2
+            initial_data = meter.last_data
+            while meter.last_data == initial_data and time.monotonic() < deadline:
+                while context.pending():
+                    context.iteration(False)
+                time.sleep(.005)
+            self.assertNotEqual(meter.last_data, initial_data)
+            reference = weakref.ref(window)
+            window.close()
+            self.assertIsNone(meter.process)
+            self.assertEqual(meter.watchdog, 0)
+            self.assertEqual(meter.retry_timer, 0)
+            process.wait(None)
+            return reference, meter
+
+        ref, meter = close_reader()
+        settle()
+        self.assertIsNone(meter.target)
+        self.assertIsNone(ref())
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_failed_initialization_releases_partially_created_window(self):
+        from unittest.mock import patch
+
+        app = Gtk.Application(application_id="org.openblaster.TestFailedOverview",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        try:
+            with patch("ui.frame.install_frame", side_effect=RuntimeError("test frame failure")):
+                with self.assertRaisesRegex(RuntimeError, "test frame failure"):
+                    Overview(app, True, (1360, 930))
+            settle()
+            self.assertFalse(app.get_windows())
+        finally:
+            for window in app.get_windows():
+                Gtk.Window.destroy(window)
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_close_cancels_pending_confirmation_and_releases_window(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        app = Gtk.Application(application_id="org.openblaster.TestClosedConfirmation",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+
+        def close_dialog():
+            window = Overview(app, True, (1360, 930))
+            window.present()
+            settle()
+            target = SimpleNamespace(route=SimpleNamespace(output="Casque"))
+            with patch.object(window, "queue_request") as queued:
+                window.confirm_ae9_action(target, "Confirmation simulée", setting="line_virtual", value=True)
+                settle()
+                ref = weakref.ref(window)
+                window.close()
+                settle()
+                queued.assert_not_called()
+            return ref
+
+        ref = close_dialog()
+        settle()
+        self.assertFalse(app.get_windows())
+        self.assertIsNone(ref())

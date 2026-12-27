@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from expected_text import localized
 import audio
+from audio_observer import AudioObserver
 from audio_writer import AudioWriter
 from overview import main
 from test_session_defaults import analog, card, defaults, device, entry, mic, settings, snapshot
@@ -31,6 +32,40 @@ def link():
 
 
 class GraphObservationTest(unittest.TestCase):
+    def test_pending_or_expired_monitor_disarms_cached_session(self):
+        observer = AudioObserver()
+        for waiting, retry in ((1, 0), (None, 2)):
+            with self.subTest(waiting=waiting, retry=retry):
+                observer.session = snapshot.session
+                observer.session_key = (card, snapshot.card.pci, 1, None)
+                observer.graph.waiting_since = waiting
+                observer.graph.retry = retry
+                with (patch.object(observer.graph, "poll", return_value=None),
+                      patch("audio_observer.time.monotonic", return_value=1)):
+                    result = observer.observe_session(card, snapshot.card.pci, {}, audio.decode_session,
+                                                      lambda: self.fail("unexpected second inventory"))
+                self.assertIsNone(result)
+                self.assertIsNone(observer.session)
+                self.assertIsNone(observer.session_key)
+
+    def test_route_identity_requires_confirmed_bounded_ids_and_serials(self):
+        route = audio.PlaybackRoute(0, 1, "test", 1, "Enceintes", True, True,
+                                    device_id=2**31 - 1, device_serial=2**64 - 1,
+                                    profile_device=0, active_index=1,
+                                    profile_confirmed=True)
+        target = audio.PlaybackTarget("AE7", "0000:01:00.0", route, True, True, 1)
+        self.assertTrue(audio.route_identity(route))
+        self.assertTrue(audio.route_binding(target))
+        self.assertFalse(audio.route_binding(replace(target, generation=None)))
+        for name, value in (("profile_confirmed", False), ("node_id", -1),
+                            ("device_id", 2**31), ("profile_device", True),
+                            ("active_index", None), ("serial", 0),
+                            ("device_serial", 2**64)):
+            with self.subTest(field=name, value=value):
+                invalid = replace(route, **{name: value})
+                self.assertFalse(audio.route_identity(invalid))
+                self.assertFalse(audio.route_binding(replace(target, route=invalid)))
+
     def test_demo_report_is_json_without_internal_monitor_state(self):
         output = StringIO()
         with (patch("sys.argv", ["open-blaster", "--demo", "--releve"]),

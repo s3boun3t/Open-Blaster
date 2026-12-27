@@ -36,7 +36,8 @@ See THIRD_PARTY_NOTICES.md for the integrated Kit, adaptations and artwork.
     write(docs / "changelog.Debian.gz", gzip.compress(changelog.encode(), mtime=0))
 
     version_info = subprocess.check_output(
-        ["readelf", "--version-info", str(app / "python/pipewire_writer.so")], text=True)
+        ["readelf", "--version-info", str(app / "python/pipewire_writer.so")],
+        text=True, env=dict(os.environ, LC_ALL="C"))
     versions = re.findall(r"Name: GLIBC_(\d+(?:\.\d+)+)", version_info)
     if not versions:
         raise ValueError("The Debian build requires a native glibc toolchain")

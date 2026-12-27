@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Open Blaster Creative catalogue. Derived from the adapted Kit 0.4.2 detector."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import re
 
@@ -10,6 +10,8 @@ from sbae9kit.boards import AE, CA0132, CARD_MODEL, CREATIVE, DRIVER, Model, _he
 ROOT = "/"
 MODELS = {
     **kit.MODELS,
+    # Kit support describes the driver; Open Blaster has not qualified AE-5.
+    "ae5": replace(kit.MODELS["ae5"], supported=False),
     # 0010 is shared and cannot identify the model.
     "zxr": Model(key="zxr", short="ZxR", name="Sound Blaster ZxR", card_id="ZxR",
                  node_prefix="zxr", subsys=(0x0033,), supported=True, provisional=True,
@@ -26,7 +28,9 @@ class Card(kit.Card):
 
 def confirmed(card):
     """A raw Kit card lacks the local cross-checks, even for the AE family."""
-    return isinstance(card, Card) and card.driver == AE and card.model.supported and not card.identity_conflict
+    return (isinstance(card, Card) and card.driver == AE
+            and MODELS.get(card.key) == card.model and card.model.supported
+            and not card.identity_conflict)
 
 
 def model_by_card_id(card_id):

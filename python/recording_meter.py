@@ -102,6 +102,7 @@ def meter_arguments(target, capture_token=None):
 class RecordingMeter:
     def __init__(self, changed):
         self.changed = changed
+        self.closed = False
         self.reducer = load_reducer(Path(__file__).with_name("pipewire_writer.so"))
         self.surround_reducer = load_surround_reducer(Path(__file__).with_name("pipewire_writer.so"))
         self.process = None
@@ -139,11 +140,19 @@ class RecordingMeter:
 
     def follow(self, target):
         """Keep observing a qualified playback target until it changes or pauses."""
+        if self.closed:
+            return
         if target != self.requested:
             self.stop()
             self.requested = target
             if target:
                 self.start(target)
+
+    def close(self):
+        """Stop the reader and release its presentation, even while reaping."""
+        self.closed = True
+        self.changed = lambda: None
+        self.stop()
 
     def interrupted(self, message):
         self.stop_process(message)
@@ -151,9 +160,12 @@ class RecordingMeter:
             delay = self.retry_delay
             self.retry_delay = min(delay * 2, 15)
             LOG.debug("Mesure de sortie interrompue · nouvelle tentative dans %s s.", delay)
-            self.retry_timer = GLib.timeout_add(delay * 1000, self.retry)
+            timer = GLib.timeout_add(delay * 1000, lambda: self.retry(timer))
+            self.retry_timer = timer
 
-    def retry(self):
+    def retry(self, timer):
+        if timer != self.retry_timer:
+            return GLib.SOURCE_REMOVE
         self.retry_timer = 0
         if self.requested and not self.process:
             self.start(self.requested)
@@ -170,12 +182,9 @@ class RecordingMeter:
             GLib.source_remove(self.watchdog)
             self.watchdog = 0
         if process:
+            self.retiring = process
             process.force_exit()
-            if capture_token:
-                self.retiring = process
-                process.wait_async(None, self.capture_reaped)
-            else:
-                process.wait_async(None, None)
+            process.wait_async(None, self.reader_reaped)
         self.levels = None
         self.new_trace_segment = True
         self.buffer = b""
@@ -186,10 +195,19 @@ class RecordingMeter:
         self.message = message
         self.changed()
 
-    def capture_reaped(self, process, result):
-        process.wait_finish(result)
-        if self.retiring is process:
-            self.retiring = None
+    def reader_reaped(self, process, result):
+        try:
+            process.wait_finish(result)
+        except GLib.Error:
+            LOG.exception("Fin du lecteur de mesure non confirmée.")
+            return
+        if self.retiring is not process:
+            return
+        self.retiring = None
+        # Only follow() grants a continuing playback request. Capture must
+        # qualify its source again on the next observation.
+        if self.requested and not self.closed and not self.retry_timer:
+            self.start(self.requested)
 
     def confirm_capture(self, state):
         if state is True:
@@ -204,6 +222,8 @@ class RecordingMeter:
         self.changed()
 
     def start(self, target):
+        if self.closed:
+            return
         if self.process:
             self.stop_process(tr("Measurement stopped"))
         if self.retiring:
@@ -226,12 +246,16 @@ class RecordingMeter:
         self.buffer = b""
         self.window = [0] * len(target.channels)
         self.sample_time = self.last_data = GLib.get_monotonic_time()
-        self.watchdog = GLib.timeout_add(500, self.check_samples)
+        process = self.process
+        self.watchdog = GLib.timeout_add(500, lambda: self.check_samples(process))
         self.message = tr("Waiting for signal")
         self.changed()
-        self.read(self.process)
+        if process is self.process:
+            self.read(process)
 
-    def check_samples(self):
+    def check_samples(self, process=None):
+        if not self.process or process is not None and process is not self.process:
+            return GLib.SOURCE_REMOVE
         if GLib.get_monotonic_time() - self.last_data < 3_000_000:
             return GLib.SOURCE_CONTINUE
         self.watchdog = 0

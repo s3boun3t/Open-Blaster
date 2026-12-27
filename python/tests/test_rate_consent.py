@@ -218,9 +218,9 @@ class PersistentConsentTest(unittest.TestCase):
                             session=replace(forced.session, graph_rate=96000, node_rate=96000)))
         menu = find("audio-control-speakers")
         self.assertTrue(menu.is_sensitive())
-        options = {w.get_child().get_label(): w.is_sensitive()
-                   for w in test_rate_transitions.descendants(menu.get_popover())
-                   if isinstance(w, Gtk.Button) and w.has_css_class("audio-option")}
+        options = {w.get_name().removeprefix("audio-control-speakers-"): w.is_sensitive()
+                   for w in test_rate_transitions.descendants(menu)
+                   if isinstance(w, Gtk.Button) and w.get_name().startswith("audio-control-speakers-")}
         self.assertEqual(options, {"2.0": True, "2.1": True, "5.1": False})
         self.assertTrue(any(localized("profil à six canaux confirmé", "confirmed six-channel profile") in w.get_label()
                             for w in test_rate_transitions.descendants(view.grid) if isinstance(w, Gtk.Label)))

@@ -15,6 +15,7 @@ import select
 import subprocess
 import time
 
+from pipewire_native import GraphReader, PENDING, FRESH_TIMEOUT
 from sbae9kit import mixer
 
 LOG = logging.getLogger("open_blaster.observer")
@@ -140,14 +141,20 @@ def relevant(obj):
 
 
 class GraphMonitor:
-    """Consume pw-dump's JSON arrays; complete objects replace their prior versions.
+    """Follow the graph on a private Core, or through pw-dump when refused.
 
-    Metadata updates are deltas, and deletions can be empty arrays. Merge
-    explicit subject-zero assignments; obtain a new inventory for ambiguous
-    deletions, replacement or malformed records.
+    The direct reader returns complete changed objects and the live ids.
+
+    With pw-dump, complete objects replace their prior versions. Metadata
+    updates are deltas, and deletions can be empty arrays. Merge explicit
+    subject-zero assignments; obtain a new inventory for ambiguous deletions,
+    replacement or malformed records.
     """
 
     def __init__(self):
+        self.reader = None
+        self.refused = False
+        self.waiting_since = None
         self.process = None
         self.endpoint = None
         self.buffer = bytearray()
@@ -157,9 +164,13 @@ class GraphMonitor:
 
     def close(self):
         process, self.process = self.process, None
+        reader, self.reader = self.reader, None
+        self.waiting_since = None
         self.objects = None
         self.buffer.clear()
         self.endpoint = None
+        if reader:
+            reader.close()
         if process:
             try:
                 # pw-dump may be blocked writing a burst into a full pipe.
@@ -178,20 +189,37 @@ class GraphMonitor:
 
     def start(self, environment, endpoint, now):
         self.close()
+        self.endpoint = endpoint
+        self.deadline = now + GRAPH_RECONCILE
+        # A refusal selects pw-dump until its next renewal, then tries again.
+        refused, self.refused = self.refused, False
+        if not refused:
+            try:
+                self.reader = GraphReader(environment)
+                return
+            except (OSError, ValueError) as error:
+                LOG.debug("Direct PipeWire monitor unavailable: %s", error)
         self.process = subprocess.Popen(
             ["pw-dump", "--monitor", "--no-colors"], env=environment,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         os.set_blocking(self.process.stdout.fileno(), False)
-        self.endpoint = endpoint
-        self.deadline = now + GRAPH_RECONCILE
+
+    @staticmethod
+    def readable(fd, wait=0):
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        return bool(poll.poll(round(wait * 1000)))
 
     def pending(self, now):
-        if self.process is None:
-            return now >= self.retry
         try:
+            if self.reader:
+                return (now >= self.deadline or self.waiting_since is not None
+                        or self.readable(self.reader.fd))
+            if self.process is None:
+                return now >= self.retry
             return (now >= self.deadline or self.process.poll() is not None
-                    or bool(select.select([self.process.stdout], [], [], 0)[0]))
+                    or self.readable(self.process.stdout))
         except (OSError, ValueError):
             return True
 
@@ -258,9 +286,39 @@ class GraphMonitor:
             self.revision += 1
         return True
 
-    def drain(self, wait=0):
+    def update(self, wait, now):
+        """Merge a complete view from the direct reader, if there is one."""
+        changes = self.reader.read(wait)
+        if changes is PENDING:
+            if self.waiting_since is None:
+                self.waiting_since = now
+            elif now - self.waiting_since >= FRESH_TIMEOUT:
+                raise TimeoutError(errno.ETIMEDOUT, "Incomplete PipeWire barrier")
+            return
+        if changes is None:
+            return
+        self.waiting_since = None
+        rows, live = changes
+        previous = self.objects
+        objects = {ident: previous[ident] for ident in live if ident in previous} if previous else {}
+        changed = previous is None or len(objects) != len(previous)
+        for obj in rows:
+            ident = obj["id"]
+            if not relevant(obj):
+                changed = objects.pop(ident, None) is not None or changed
+            elif objects.get(ident) != obj:
+                objects[ident] = obj
+                changed = True
+        self.objects = objects
+        if changed:
+            self.revision += 1
+
+    def drain(self, wait=0, now=None):
+        if self.reader:
+            self.update(wait, time.monotonic() if now is None else now)
+            return
         fd = self.process.stdout.fileno()
-        if wait and not select.select([fd], [], [], wait)[0]:
+        if wait and not self.readable(fd, wait):
             return
         total = 0
         while total < GRAPH_LIMIT:
@@ -284,7 +342,7 @@ class GraphMonitor:
         if total >= GRAPH_LIMIT:
             raise ValueError("PipeWire monitor backlog exceeds bound")
 
-    def poll(self, environment, now):
+    def poll(self, environment, now, *, wait_for_view=False):
         directory = environment.get("PIPEWIRE_RUNTIME_DIR") or environment.get("XDG_RUNTIME_DIR")
         remote = environment.get("PIPEWIRE_REMOTE", "pipewire-0")
         try:
@@ -297,20 +355,42 @@ class GraphMonitor:
             self.close()
             self.retry = now + .4
             return None
-        if now < self.retry and not self.process:
+        if now < self.retry and not self.process and not self.reader:
             return None
         try:
-            if not self.process or endpoint != self.endpoint or now >= self.deadline:
+            if self.reader and endpoint == self.endpoint:
+                if now >= self.deadline and self.waiting_since is None:
+                    self.reader.reconcile()
+                    self.deadline = now + GRAPH_RECONCILE
+            elif not self.process or endpoint != self.endpoint or now >= self.deadline:
                 self.start(environment, endpoint, now)
-            self.drain(.25 if self.objects is None else 0)
-            if self.process.poll() is not None:
+            self.drain(.25 if self.objects is None else 0, now)
+            if wait_for_view and self.waiting_since is not None:
+                # The worker must distinguish a barrier in flight from a lost
+                # session. Wait only for the remainder of this same barrier.
+                deadline = self.waiting_since + FRESH_TIMEOUT
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    self.update(remaining, now)
+                if self.waiting_since is not None or time.monotonic() >= deadline:
+                    raise TimeoutError(errno.ETIMEDOUT, "Incomplete PipeWire barrier")
+                details = path.stat()
+                if (path, details.st_dev, details.st_ino) != self.endpoint:
+                    raise OSError(errno.ESTALE, "PipeWire endpoint replaced during barrier")
+            if self.process and self.process.poll() is not None:
                 raise OSError("PipeWire monitor exited")
         except (OSError, ValueError) as error:
+            if self.reader:
+                self.refused = (self.objects is None or isinstance(error, (PermissionError, ValueError))
+                                or error.errno in (errno.EACCES, errno.EPERM, errno.ENOTSUP,
+                                                   errno.EPROTO, errno.EOVERFLOW))
             LOG.debug("PipeWire monitor renewal: %s", error)
             self.close()
             self.retry = now + .4
             return None
-        return None if self.objects is None or self.buffer.strip() else tuple(self.objects.values())
+        if self.waiting_since is not None or self.objects is None or self.buffer.strip():
+            return None
+        return tuple(self.objects.values())
 
 
 class AudioObserver:
@@ -375,13 +455,18 @@ class AudioObserver:
         elif self.mixer and self.mixer.failed:
             self.drop_mixer()
 
-    def observe_session(self, card, pci, environment, decoder, fallback):
-        objects = self.graph.poll(environment, time.monotonic())
+    def observe_session(self, card, pci, environment, decoder, fallback, *, upstream_output=None):
+        now = time.monotonic()
+        objects = self.graph.poll(environment, now, wait_for_view=True)
         if objects is None:
             self.session_key = None
+            self.session = None
+            if self.graph.waiting_since is not None or now < self.graph.retry:
+                return None
             return fallback()
-        key = card, pci, self.graph.revision
+        # The generic ACP port can stay unchanged during an ACM switch.
+        key = card, pci, self.graph.revision, upstream_output
         if key != self.session_key:
-            self.session = decoder(objects, card, pci)
+            self.session = decoder(objects, card, pci, upstream_output=upstream_output)
             self.session_key = key
         return self.session

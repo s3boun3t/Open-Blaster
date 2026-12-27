@@ -14,11 +14,12 @@ configure_file(output: 'compile-config.json',
   command: [py, proof, 'configuration'], capture: true)
 subdir('python')
 subdir('po')
+subdir('data/ui')
 
 # Reconcile the manifest on every invocation, writing only changed files.
 prepare = ['-I', '-B', files('packaging/meson_stage.py'), meson.project_build_root()]
 stage = custom_target('stage',
-  output: 'stage.json', depends: [native_proof, catalog_proof],
+  output: 'stage.json', depends: [native_proof, catalog_proof, ui_product],
   command: [py, prepare, 'stage'], build_by_default: true, build_always_stale: true)
 test_root = custom_target('test-root',
   output: 'test-root.json', depends: stage,

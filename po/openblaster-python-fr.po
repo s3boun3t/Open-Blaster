@@ -18,6 +18,14 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n > 1);\n"
 
+#: python/ui/text.py
+msgid "ACM Direct headphones"
+msgstr "Casque ACM Direct"
+
+#: python/overview.py
+msgid "Both Direct outputs share the same software volume. Check the level before switching."
+msgstr "Les deux sorties Direct partagent le même volume logiciel. Vérifiez le niveau avant de basculer."
+
 #: python/overview.py:107 python/audio.py:3219 python/audio.py:3226
 msgid "Headphones"
 msgstr "Casque"
@@ -5142,3 +5150,106 @@ msgstr "Préréglage 10 · clarté améliorée"
 #: python/overview.py
 msgid "Preset DM-1 - Improve vocal and clarity"
 msgstr "Préréglage DM-1 · voix et clarté améliorées"
+
+#: python/ui/playback.py
+msgid "ALSA playback switch is off"
+msgstr "Sortie matérielle coupée (ALSA)"
+
+#: python/ui/playback.py
+msgid "ALSA playback switch unconfirmed"
+msgstr "Sourdine matérielle ALSA non confirmée"
+
+#: python/ui/playback.py
+msgid "Profile changes are managed in Cinnamon."
+msgstr "Les changements de profil se font dans Cinnamon."
+
+#: python/ui/connections.py
+msgid "ACM applied gain"
+msgstr "Gain ACM appliqué"
+
+#: python/ui/connections.py
+msgid "Low"
+msgstr "Faible"
+
+#: python/ui/diagnostic.py
+msgid "Capture node format"
+msgstr "Format du nœud de capture"
+
+#: python/ui/diagnostic.py
+msgid "Forced quantum"
+msgstr "Quantum forcé"
+
+#: python/ui/diagnostic.py
+msgid "Nominal quantum"
+msgstr "Quantum nominal"
+
+#: python/overview.py
+msgid "ZxR controls unavailable · driver or DMA state unconfirmed"
+msgstr "Commandes ZxR indisponibles · pilote ou état DMA non confirmé"
+
+#: python/ui/diagnostic.py
+msgid "Observed"
+msgstr "Observé"
+
+#: python/ui/text.py
+msgid "PCM 0 active"
+msgstr "PCM 0 actif"
+
+#: python/ui/text.py
+msgid "PCM 0 idle"
+msgstr "PCM 0 au repos"
+
+#: python/ui/text.py
+msgid "PCM 0 unconfirmed"
+msgstr "PCM 0 non confirmé"
+
+#: python/ui/text.py
+msgid "SBX enabled"
+msgstr "SBX activé"
+
+#: python/ui/text.py
+msgid "SBX disabled"
+msgstr "SBX désactivé"
+
+#: python/audio_core/processing.py
+msgid "SBX enabled · Playback continued"
+msgstr "SBX activé · Lecture maintenue"
+
+#: python/audio_core/processing.py
+msgid "SBX disabled · Playback continued"
+msgstr "SBX désactivé · Lecture maintenue"
+
+#: python/ui/text.py
+msgid "SBX state unknown"
+msgstr "État de SBX inconnu"
+
+#: python/commands.py
+msgid "Switch canceled: the request expired before dispatch."
+msgstr "Bascule annulée : la demande a expiré avant son envoi."
+
+msgid "{bits} b"
+msgstr "{bits} b"
+
+msgid "32-bit container"
+msgstr "Conteneur 32 bits"
+
+msgid "Multiple applications"
+msgstr "Plusieurs applications"
+
+msgid "Level meter"
+msgstr "Vumètre"
+
+msgid "Connection undetermined"
+msgstr "Branchement indéterminé"
+
+msgid "Active audio stream · Connection undetermined"
+msgstr "Flux audio actif · Branchement indéterminé"
+
+msgid "No active stream"
+msgstr "Aucun flux actif"
+
+msgid "ACM headphones · Active audio stream · Connection undetermined"
+msgstr "Casque ACM · Flux audio actif · Branchement indéterminé"
+
+msgid "ACM headphones · Connection undetermined"
+msgstr "Casque ACM · Branchement indéterminé"
