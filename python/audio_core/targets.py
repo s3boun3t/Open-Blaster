@@ -11,7 +11,7 @@ import rate_preferences as rates
 from sbae9kit import ae9
 from audio_types import PlaybackTarget, route_binding, route_identity, volume_percent
 from audio_math import stereo_balance
-from cards import ae7, ae9 as ae9_card, zxr as zxr_card
+from cards import ae7, ae9 as ae9_card, common, zxr as zxr_card
 from cards.ae7 import ae7_reported_path, processing_path_block
 from cards.ae9 import ae9_channel_names, ae9_levels_agree, can_ae9_channels
 from cards.zxr import (DIRECT_PORTS, RCA_DIRECT, ZXR_PORTS, ZXR_OUTPUTS, uses_pcm1, zxr_gains,
@@ -34,7 +34,7 @@ def playback_target(snapshot):
             return None
         if card.requested_output != route.output and not (card.ae9_port_writable and route.routes):
             return None
-        if card.driver == "0.15.0" and route.name != ae9_card.UPSTREAM_OUTPUT_PORT:
+        if ae9_card.single_port_driver(card.driver) and route.name != ae9_card.UPSTREAM_OUTPUT_PORT:
             return None
         master = bool(session.ae9_route_levels and card.master_writable and card.switch_writable
                       and (route.name != ae9_card.UPSTREAM_OUTPUT_PORT or route.hw_volume and route.hw_mute)
@@ -49,7 +49,7 @@ def playback_target(snapshot):
     if card.key == "zxr":
         if not zxr_card.driver_ready(card):
             return None
-        if card.driver == zxr_card.SEPARATE_PCM_DRIVER and (
+        if zxr_card.separate_pcms(card) and (
                 not route.profile_name or session.zxr_device != (route.device_id, route.device_serial, route.profile)):
             return None
         if route.output in DIRECT_PORTS:
@@ -89,7 +89,7 @@ def capture_meter_target(snapshot, key):
         return snapshot.capture_target(key)
     if not snapshot.session or not zxr_card.driver_ready(snapshot.card):
         return None
-    if snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER and not snapshot.session.zxr_device:
+    if zxr_card.separate_pcms(snapshot.card) and not snapshot.session.zxr_device:
         return None
     target = snapshot.identified_capture(key)
     source = snapshot.capture_source(key)
@@ -106,7 +106,7 @@ def capture_meter_target(snapshot, key):
     line_mute = card.capture_settings.get("line_mute")
     # Only follow an existing, externally used 48 kHz DBpro recording.
     # A meter must not open the PCM by itself or keep it open after the client exits.
-    if (card.driver == zxr_card.SEPARATE_PCM_DRIVER and binding
+    if (zxr_card.separate_pcms(card) and binding
             and session.zxr_device == (binding.device_id, binding.serial, binding.profile)
             and key in card.zxr_capture_running
             and card.capture_formats.get(key) == ((48000, 2), "S32_LE")
@@ -134,7 +134,7 @@ def ae9_command_blocker(snapshot, previous, family):
     card, old_card = snapshot.card, previous.card
     if not (card.module == old_card.module == ae9.DRIVER):
         return "module"
-    if card.driver not in ae9_card.CONTROL_DRIVERS or old_card.driver not in ae9_card.CONTROL_DRIVERS:
+    if not ae9_card.controls_supported(card.driver) or not ae9_card.controls_supported(old_card.driver):
         return "identity"
     identity_fields = ("alsa", "pci", "pci_id", "subsystem_id", "driver",
                        "module_srcversion", "module_build_id")
@@ -314,7 +314,7 @@ def capture_target(snapshot, key):
             and zxr_card.driver_ready(snapshot.card)
             and snapshot.generation is not None and snapshot.generation == target.generation):
         binding = target.binding
-        if snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER and (
+        if zxr_card.separate_pcms(snapshot.card) and (
                 snapshot.session.zxr_device != (binding.device_id, binding.serial, binding.profile)):
             return None
         return target
@@ -328,7 +328,7 @@ def optical_target(snapshot):
         return None
     path = snapshot.session.optical_path
     if path and (snapshot.card.pci, snapshot.card.alsa) == (path.pci, path.alsa):
-        if (snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER
+        if (zxr_card.separate_pcms(snapshot.card)
                 and snapshot.session.zxr_device != (*path.device, path.profile)):
             return None
         return replace(path, generation=snapshot.generation)
@@ -338,7 +338,7 @@ def optical_level(snapshot):
     if snapshot and snapshot.session and snapshot.session.optical_levels:
         level = snapshot.session.optical_levels
         muted = level.mute or level.soft_mute
-        if snapshot.card and snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER:
+        if snapshot.card and zxr_card.separate_pcms(snapshot.card):
             switch = snapshot.card.settings.get("optical")
             if switch and switch.value is False:
                 muted = True
@@ -382,7 +382,8 @@ def optical_rca_target(snapshot):
 
 
 def optical_active(session):
-    return bool(session and session.optical_path and session.optical_path.pcm and session.optical_running
+    return bool(session and session.optical_path and (session.optical_path.pcm or session.optical_path.passthrough)
+                and session.optical_running
                 and any(app.running and session.optical_node in app.sink_nodes for app in session.applications))
 
 
@@ -396,7 +397,7 @@ def application_stream(snapshot, target):
         if (not zxr_card.driver_ready(snapshot.card) or snapshot.session.channels == 6
                 or route and "output:analog-surround-51" in route.profile_name):
             return None
-        if snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER and not snapshot.session.zxr_device:
+        if zxr_card.separate_pcms(snapshot.card) and not snapshot.session.zxr_device:
             return None
     if target.capture:
         source = snapshot.capture_target(target.capture.source)
@@ -487,7 +488,7 @@ def playback_level(snapshot):
         if not direct_pcm1(snapshot):
             return None
         level = snapshot.session.volume
-        if level and snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER:
+        if level and zxr_card.separate_pcms(snapshot.card):
             # The software mixer does not report the independent hardware pin mute.
             if snapshot.card.master_enabled is False:
                 return level[0], True
@@ -566,9 +567,8 @@ def zxr_rate_ready(snapshot):
 def rate_card_key(card):
     if not card or not card.pci or not card.pci_id or not card.subsystem_id:
         return None
-    # A numeric lower bound alone cannot qualify a different build family.
     ae7_clock = (card.key == "ae7" and card.module in (None, ae9.DRIVER)
-                 and card.driver in ("0.13.1", "0.14.0", "0.14.0-zxr", "0.14.1", "0.14.1-zxr"))
+                 and (0, 13, 1) <= common.driver_version(card.driver) < (1,))
     if ae7_clock or zxr_rate_driver(card) or (card.key == "ae9" and card.ae9_rates and card.ae9_model_confirmed):
         return f"{card.key}:{card.pci}:{card.pci_id}:{card.subsystem_id}"
     return None

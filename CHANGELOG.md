@@ -4,13 +4,47 @@
 
 ## English
 
+### 0.2.0-alpha.2
+
+- **Creative drivers.** Open Blaster accepts 3xHelix 0.15.1 and the 0.15.1-zxr1 fork on AE-7 and AE-9. AE-7 rate settings accept stable 0.x releases from 0.13.1. On standard AE-9, releases from 0.15.0 use the single ACP port and ALSA output readback.
+- **ZxR.** The 3xHelix 0.15.1 driver does not yet support this card. For drivers with separate PCM devices, Open Blaster requires at least 0.15.0-zxr5 and shows the minimum in the status bar when the driver is too old. Card identity, DMA state, ALSA controls and routing still require confirmation. This restores S/PDIF volume and metering on the newer fork when stereo PCM 4 playback is confirmed.
+- **DBpro optical output.** In Playback, the Analog and S/PDIF buttons on the left select the default output after confirmation. The diagram follows the active stream even when the player stays connected to the other output. The Encoder page shows the confirmed optical stream’s codec and rate. PCM volume and metering remain disabled during AC-3 passthrough on PCM 5.
+- **SbAe9-Kit 0.9.0.** Updated the card catalog and AE-7 speaker references.
+- **Validation.** Isolated tests on Mint 27 cover both drivers in simulation. Hardware validation remains partial, particularly for the 0.15.1-zxr1 fork and passthrough.
+
 ### 0.2.0-alpha.1
+
+#### User-facing changes
 
 - **ZxR Direct.** Switch between RCA speakers and ACM headphones on PCM 1 when the driver and installed ACP profile expose both ports. The output shares one software volume. On ZxR5, a blue halo shows an active route when jack detection is uncertain. Green also requires reliable detection.
 - **Playback and recording.** Redesigned signal paths show application icons, formats and the active route. The ZxR display separates PCM activity from SBX status and confirms successful SBX changes in green. Speaker calibration adapts to narrow windows.
 - **Reliability.** Pending switches are cancelled if their target changes. Meter readers no longer overlap during rapid switches. Closing a window releases its observers. The equalizer handles card removal.
 - **Drivers and audio.** Updated to SbAe9-Kit 0.8.3. Standard AE-9 output selection checks ALSA readback with driver 0.15.0. ZxR5 adds checks for Direct and processed routes and clearer 4.0/4.1 indications. A compatible dedicated driver and its profiles are installed separately.
-- **Internals.** GTK4 templates and separate audio and command modules simplify maintenance. Channel test signals and read-only PipeWire inventory now use C. The application retains a `pw-dump` fallback and recovers from interrupted graph updates. Debian packaging works in French locales.
+
+#### Architecture and audio commands
+
+- **Audio modules.** The `audio_core` modules separate ALSA readback, PipeWire graph decoding and target checks from operations on levels, routes, rates, effects and profiles. Gain and balance calculations and simulations for all three cards now have dedicated modules. Between releases, `audio.py` went from 5,864 to 1,205 lines while retaining the public `Snapshot` interface.
+- **Command queue.** `CommandController` coalesces successive level requests, serializes writes and handles late results. A single executor and one `AudioWriter` run commands. GTK handles gestures, confirmations and rendering. Comparing 21 queue scenarios before and after the extraction reproduced the same sequence of 1,291 events.
+- **GTK4 interface.** Meson compiles XML templates for the window frame, navigation, playback bar and shared panel. Python pages reuse these components and retain dynamic bindings, translations and model-specific rules.
+
+#### Synchronization and safeguards
+
+- **PipeWire inventory.** A read-only C client tracks the graph and can obtain a fresh route before a command. Python decodes the data and decides whether to allow writes. The application uses `pw-dump` when native access is restricted or no compatible writer is connected to the same socket.
+- **Reconnection.** An incomplete response suspends graph publication. The reader waits up to three seconds before closing a stalled connection and starting a full inventory. Routine reconciliation preserves the session, balance and clock ownership.
+- **ZxR switching.** A target change invalidates a pending confirmation or queued request. After a command, two separate observations must agree before the route is confirmed. On return to PCM 0, the application also checks the SBX master, speaker layout and clock. An interruption stops the sequence without automatic retries or rollback.
+- **Kit and ALSA.** The SbAe9-Kit upgrade from 0.7.2 through 0.8.1 and 0.8.2 to 0.8.3 clears residual IEC958 data. If a TLV read buffer is too small, the mixer rechecks control identity and permissions before retrying with 4 KiB. The Kit looks for driver tools with the `ae-` prefix first, then `ae9-`.
+
+#### Memory and native processing
+
+- **Window cleanup.** Weak references and repeatable cleanup release observers, readers and GLib callbacks, including during interrupted initialization. In the dedicated window test, PSS growth after warm-up fell from about 24 MiB to 64 KiB per 30 open/close cycles. All 300 windows in the extended run were released within their own cycle without forcing garbage collection.
+- **Meters.** A replacement reader waits for the previous one to exit without blocking GTK. Results from stale routes are discarded. A test with a 350 ms shutdown delay confirmed that only one reader remained active. Capture continues to use `pw-record`.
+- **Speaker tests.** The native module generates per-channel tones in C with strict floating-point arithmetic. Python retains route and cancellation checks. All 288,060 blocks compared with the reference during integration matched bit for bit.
+
+#### Build and validation
+
+- The Debian builder now reads `readelf` output in a fixed locale to identify dependencies on French systems. CI checks its test plan against Meson and offers an optional run on the Ubuntu development image.
+- On Mint 27, the GTK4 suite grew from 547 to 649 tests per configuration. All four English/French and Noto Sans/DejaVu Sans combinations passed, along with four private PipeWire benches and ten distribution tests. The French catalog contains 1,182 messages.
+- [GitHub Actions run 34](https://github.com/s3boun3t/Open-Blaster/actions/runs/52051909516) passed for commit `52cc8ff`, including package and source distribution checks. The `dependency-review` and `compatibility` jobs did not run on this push. The memory figures above cover window lifetime. Performance and memory measurements for the latest PipeWire reader fixes are still pending.
 
 Hardware coverage remains partial on ZxR, AE-7 and standard AE-9. Ubuntu desktop and hardware checks remain open. See [installation](README.md#install-or-try) and [compatibility](README.md#compatibility).
 
@@ -68,13 +102,47 @@ This version includes the changes from the unpublished alpha.2, as well as the s
 
 ## Français
 
+### 0.2.0-alpha.2
+
+- **Pilotes Creative.** Sur AE-7 et AE-9, Open Blaster accepte le pilote 0.15.1 de 3xHelix et le fork 0.15.1-zxr1. Sur AE-7, les réglages de fréquence acceptent les versions stables 0.x à partir de 0.13.1. Sur AE-9 standard, les versions à partir de 0.15.0 utilisent le port ACP unique et la relecture ALSA de la sortie.
+- **ZxR.** Le pilote 0.15.1 de 3xHelix ne prend pas encore en charge cette carte. Pour les pilotes à PCM séparés, Open Blaster exige au minimum 0.15.0-zxr5 et affiche ce seuil dans le bandeau si la version est trop ancienne. La carte, l’état DMA, les contrôles ALSA et la route restent à confirmer. Cette correction rétablit l’accès au volume et au vumètre S/PDIF sur le fork récent lorsque le flux stéréo est confirmé sur PCM 4.
+- **Sortie optique DBpro.** Dans Lecture, les boutons Analogique et S/PDIF du bandeau gauche sélectionnent la sortie par défaut après confirmation. Le schéma suit le flux actif même si le lecteur reste lié à l’autre sortie. La page Encodeur indique le codec et la fréquence du flux optique confirmé. En passthrough AC-3 sur PCM 5, le volume et le vumètre PCM restent désactivés.
+- **SbAe9-Kit 0.9.0.** Mise à jour du catalogue des cartes et des références d’enceintes AE-7.
+- **Validation.** Les tests isolés sur Mint 27 couvrent les deux pilotes en simulation. La validation matérielle reste partielle, notamment pour le fork 0.15.1-zxr1 et le passthrough.
+
 ### 0.2.0-alpha.1
+
+#### Nouveautés et corrections
 
 - **ZxR en Direct.** Basculez entre enceintes RCA et casque ACM sur PCM 1 lorsque le pilote et le profil ACP installé exposent les deux ports. Le volume logiciel est commun. Sur ZxR5, un halo bleu signale une route active si le branchement est incertain. Le vert exige aussi une détection fiable.
 - **Lecture et enregistrement.** Les nouveaux chemins du signal indiquent les applications, les formats et la route active. Sur ZxR, l’affichage distingue l’activité PCM de l’état SBX et confirme en vert les bascules SBX réussies. Le calibrage des enceintes s’adapte aux fenêtres étroites.
 - **Fiabilité.** Les bascules en attente sont annulées si leur cible change. Les lecteurs des vumètres ne se chevauchent plus lors de changements rapides. La fermeture de la fenêtre libère ses observateurs. L’égaliseur gère la disparition de la carte.
 - **Pilotes et audio.** Passage à SbAe9-Kit 0.8.3. Sur AE-9 standard avec le pilote 0.15.0, l’application vérifie la sortie sélectionnée par relecture ALSA. Sur ZxR5, elle contrôle les routes Direct et traitées et précise les indications 4.0 et 4.1. Le pilote dédié compatible et ses profils s’installent séparément.
-- **Maintenance.** Les modèles GTK4 et la séparation des modules audio et de commande facilitent les évolutions. Le signal de test des enceintes et l’inventaire PipeWire en lecture seule passent en C. L’application conserve le secours `pw-dump` et reprend le suivi après interruption du graphe. La construction Debian fonctionne en environnement francophone.
+
+#### Architecture et commandes audio
+
+- **Séparation du moteur audio.** Les modules de `audio_core` distinguent la lecture ALSA, le décodage du graphe PipeWire, la vérification des cibles et les opérations sur les niveaux, les routes, les fréquences, les effets et les profils. Les calculs de gain et de balance et les simulations des trois cartes sont isolés. Entre les deux versions, `audio.py` passe de 5 864 à 1 205 lignes et conserve l’interface publique de `Snapshot`.
+- **File de commandes.** `CommandController` regroupe les demandes de niveau successives, sérialise les écritures et traite les résultats tardifs. Un seul exécutant et un seul `AudioWriter` assurent les commandes. GTK gère les gestes, les confirmations et l’affichage. La comparaison avant et après extraction a reproduit la même séquence de 1 291 événements sur 21 scénarios.
+- **Interface GTK4.** Meson compile les modèles XML du cadre, de la navigation, de la barre de lecture et du panneau partagé. Les pages Python réutilisent ces composants et conservent les liaisons dynamiques, les traductions et les règles propres à chaque carte.
+
+#### Synchronisation et protections
+
+- **Inventaire PipeWire.** Un client C en lecture seule suit le graphe et permet de relire la route avant une commande. Python garde le décodage et la décision d’autoriser l’écriture. L’application utilise `pw-dump` si l’accès natif est restreint ou si aucune connexion d’écriture compatible n’est ouverte sur le même socket.
+- **Reconnexion.** Une réponse incomplète suspend la publication du graphe. Le lecteur attend jusqu’à trois secondes avant de fermer une connexion bloquée et de repartir d’un inventaire complet. Une réconciliation normale conserve la session, la balance et la maîtrise de l’horloge.
+- **Bascules ZxR.** Un changement de cible pendant une confirmation ou en file invalide la demande. Après la commande, deux observations distinctes doivent concorder pour confirmer la route. Au retour sur PCM 0, l’application vérifie aussi le maître SBX, la disposition des enceintes et l’horloge. Une interruption arrête la séquence sans réessai ni restauration automatique.
+- **Kit et ALSA.** La migration de SbAe9-Kit 0.7.2 à 0.8.3 via 0.8.1 et 0.8.2 corrige les données résiduelles IEC958. Si le tampon de lecture TLV est trop petit, le mixeur revérifie l’identité et les droits du contrôle avant un second essai avec 4 Kio. Le Kit cherche les outils du pilote sous les préfixes `ae-` puis `ae9-`.
+
+#### Mémoire et calcul natif
+
+- **Fermeture des fenêtres.** Des références faibles et un nettoyage qui supporte plusieurs appels libèrent les observateurs, les lecteurs et les rappels GLib, y compris si l’initialisation est interrompue. Sur le banc consacré à ce correctif, la hausse de mémoire PSS après chauffe est passée d’environ 24 Mio à 64 Kio par série de 30 ouvertures et fermetures. Les 300 fenêtres du test prolongé ont été libérées dans leur cycle, sans forcer le ramasse-miettes.
+- **Vumètres.** Le remplacement d’un lecteur attend la fin du précédent sans bloquer GTK. Les résultats d’une ancienne route sont écartés. Le test avec une fermeture retardée de 350 ms a confirmé qu’un seul lecteur restait actif. La capture conserve `pw-record`.
+- **Test des enceintes.** Le module natif génère le signal de chaque canal en C avec une arithmétique flottante stricte. Python conserve le contrôle de la route et de l’annulation. Les 288 060 blocs comparés à la référence lors de l’intégration étaient identiques bit à bit.
+
+#### Compilation et validation
+
+- Le constructeur Debian lit désormais la sortie de `readelf` dans une langue fixe pour identifier les dépendances même sur un poste francophone. La CI compare son plan de tests à celui de Meson et propose un essai facultatif sur l’image de développement Ubuntu.
+- Sous Mint 27, la suite GTK4 passe de 547 à 649 tests par configuration. Les quatre combinaisons français/anglais et Noto Sans/DejaVu Sans ont réussi, ainsi que les quatre bancs PipeWire privés et les dix tests de distribution. Le catalogue français contient 1 182 messages.
+- [GitHub Actions nº 34](https://github.com/s3boun3t/Open-Blaster/actions/runs/52051909516) a validé le commit `52cc8ff`, y compris le paquet et la distribution source. Les tâches `dependency-review` et `compatibility` n’ont pas été exécutées sur ce push. Les mesures de mémoire ci-dessus concernent le cycle de vie des fenêtres. Les performances et la mémoire du lecteur PipeWire après ses derniers correctifs restent à mesurer.
 
 La validation matérielle reste partielle sur ZxR, AE-7 et AE-9 standard. Le bureau et le matériel sous Ubuntu restent à qualifier. Voir [installation](README.fr.md#installer-ou-essayer) et [compatibilité](README.fr.md#compatibilité).
 

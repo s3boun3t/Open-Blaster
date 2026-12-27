@@ -1,6 +1,19 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""ALSA definitions shared by the AE-7 and ZxR."""
-from sbae9kit import mixer
+"""Shared Creative driver and ALSA definitions."""
+import re
+
+from sbae9kit import ae9, mixer
+
+
+def driver_version(version):
+    """Recognize stable Creative releases and their ZxR revisions."""
+    if not isinstance(version, str) or len(version) > 64:
+        return ()
+    match = re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-zxr([0-9]*))?", version)
+    if not match:
+        return ()
+    return (*ae9.version_tuple(version), int(match[1] or 0))
+
 
 # Control names and wpctl volume convention from SbAe9-SBC 0.25.0.
 SBX = "SBX Switch"

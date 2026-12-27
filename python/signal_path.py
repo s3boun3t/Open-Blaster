@@ -176,7 +176,8 @@ class SignalStage(Gtk.Grid):
         bits = sample_bits(encoding)
         self.badges.set_visible(True)
         self.badge(self.rate, rate_text(rate) if rate else "? kHz", f"rate-{rate}")
-        self.badge(self.bits, tr("{bits} b").format(bits=bits or "?"), f"bits-{bits}")
+        detail = encoding if encoding in ("AC-3", "IEC958") else tr("{bits} b").format(bits=bits or "?")
+        self.badge(self.bits, detail, f"bits-{bits}")
         self.container = bits == 32
 
 

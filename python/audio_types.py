@@ -248,6 +248,7 @@ class OpticalPath:
     pcm: bool
     pcm_format: str | None
     generation: int | None = None
+    passthrough: str | None = None
 
 
 @dataclass(frozen=True)

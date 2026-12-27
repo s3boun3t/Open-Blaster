@@ -13,9 +13,15 @@ from .common import EQ_BAND_KEYS, EQ_GAINS
 PCI_IDS = ("1102:0010", "1102:0012")
 SUBSYSTEM_ID = "1102:0071"
 MODEL_NAME = "Sound Blaster AE-9"
-# Dedicated driver builds whose AE-9 PCM parameters and control descriptors
-# are covered by the application. Unknown versions still fail closed.
-CONTROL_DRIVERS = frozenset(("0.14.1-zxr", "0.15.0"))
+# Both driver families use a single ACP port from 0.15 onwards.
+def single_port_driver(version):
+    return common.driver_version(version) >= (0, 15, 0)
+
+
+def controls_supported(version):
+    return version == "0.14.1-zxr" or single_port_driver(version)
+
+
 UPSTREAM_OUTPUT_PORT = "analog-output"
 CAPTURE_PCMS = {**common.CAPTURE_PCMS, "optical": 1, "line": 3}
 # creative_ae9_pcm.c: analog ACM mic and independent rear RCA ADC.
@@ -447,7 +453,7 @@ def choices_for(snapshot, key, target, *, format_ready):
         return setting.choices
     if key == "output" and card.ae9_port_writable:
         if route.name == UPSTREAM_OUTPUT_PORT:
-            if card.driver == "0.15.0" and route.profile_name in ACP_STEREO and target.volume:
+            if single_port_driver(card.driver) and route.profile_name in ACP_STEREO and target.volume:
                 return tuple(PORTS.values())
             return ()
         return tuple(port.output for port in route.routes)

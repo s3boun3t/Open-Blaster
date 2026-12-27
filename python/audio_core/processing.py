@@ -230,7 +230,7 @@ def change_zxr_processing(target, mode, report, *, before=None,
                 if (before.card.pcm != pcm or before.card.pcm_started != started
                         or zxr_playing_streams(before) != streams or not before.session.playback_active):
                     return before, tr("SBX master read back · PCM or stream continuity unconfirmed.")
-                if (before.card.driver == zxr_card.SEPARATE_PCM_DRIVER and started
+                if (zxr_card.separate_pcms(before.card) and started
                         and before.card.pcm_confirmed and before.card.pcm_endpoint == "pcm0p"
                         and requested_processing(before.card) == mode):
                     return before, PlaybackContinued(

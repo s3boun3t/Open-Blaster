@@ -125,7 +125,7 @@ def zxr_acm_jack_presence(card):
         return None
     # ZxR5 can keep the read-only bit high even with the ACM unplugged.
     # This observation must not change the separate command preconditions.
-    if card.driver == zxr_card.SEPARATE_PCM_DRIVER:
+    if zxr_card.separate_pcms(card):
         return None
     jack = card.settings.get("jack_headphones")
     # Un faux peut encore provenir du cache initial du pilote.
@@ -197,7 +197,7 @@ def zxr5_playback(snapshot, switching):
 
 
 def zxr_connection_text(card):
-    if card and card.driver == zxr_card.SEPARATE_PCM_DRIVER:
+    if card and zxr_card.separate_pcms(card):
         return tr("Connection undetermined")
     return display_text(JACK_PRESENCE_TEXT[zxr_acm_jack_presence(card)])
 
@@ -207,7 +207,7 @@ def connector_states(self, model, snapshot=None):
         return self.ae9_connector_states()
     snapshot = snapshot or self.snapshot
     card, session = snapshot.card, snapshot.session
-    zxr5 = model == "zxr" and card.driver == zxr_card.SEPARATE_PCM_DRIVER
+    zxr5 = model == "zxr" and zxr_card.separate_pcms(card)
     if zxr5:
         output, analog_used = zxr5_playback(snapshot, self.switching)
     else:
@@ -357,7 +357,7 @@ def draw_connector_marker(self, cr, x, y, value, color):
 
 def connector_diagnostics(self, snapshot, *, display_text):
     if snapshot.card.key == "zxr":
-        if snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER:
+        if zxr_card.separate_pcms(snapshot.card):
             output, used = zxr5_playback(snapshot, self.switching)
             if output in ("Casque", zxr_card.ACM_DIRECT) and used:
                 return tr("ACM headphones · Active audio stream · Connection undetermined")
@@ -564,11 +564,11 @@ def render_connections(self, card, *, gtk, panel, label, artwork, capped_width, 
     def update():
         nonlocal last_driver
         snapshot = self.snapshot
-        if model == "ae9" or (model == "zxr" and snapshot.card and snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER):
+        if model == "ae9" or (model == "zxr" and snapshot.card and zxr_card.separate_pcms(snapshot.card)):
             snapshot = self.deferred_snapshot or snapshot
         if self.page != "overview" or not snapshot.card or snapshot.card.key != model:
             return
-        zxr5 = model == "zxr" and snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER
+        zxr5 = model == "zxr" and zxr_card.separate_pcms(snapshot.card)
         if model == "ae9":
             now = self.ae9_connector_states(snapshot)
         elif zxr5:

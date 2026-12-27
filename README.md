@@ -4,7 +4,7 @@
 
 Open Blaster is a free and open-source audio manager for Creative Sound Blaster cards on Linux. It builds on the proven logic of [SbAe9-SBC](https://github.com/3xHelix/SbAe9-SBC) and [SbAe9-Kit](https://github.com/3xHelix/SbAe9-Kit), with a native GTK4 interface and adaptations for the Linux desktop.
 
-**0.2.0-alpha.1** · [Downloads](#install-or-try) · [What’s new](CHANGELOG.md#english)
+**0.2.0-alpha.2** · [Downloads](#install-or-try) · [What’s new](CHANGELOG.md#english)
 
 ## Project vision
 
@@ -20,7 +20,7 @@ Open Blaster is a free and open-source audio manager for Creative Sound Blaster 
 - Recording: input selection, levels, meters and microphone effects according to card capabilities.
 - Mixer: volume and mute for applications and confirmed routes. Identified system notification sounds are not shown as playback applications.
 - Equalizer, SBX effects, Scout Mode and optical encoder according to the driver and active mode. Unavailable controls are disabled.
-- Diagnostics, hardware-free demo mode, English and French interface, light and dark themes. See [what is new in 0.2.0-alpha.1](CHANGELOG.md#english).
+- Diagnostics, hardware-free demo mode, English and French interface, light and dark themes. See [what is new in 0.2.0-alpha.2](CHANGELOG.md#english).
 
 ## Screenshots
 
@@ -41,17 +41,19 @@ Linux Mint 27 Cinnamon is the reference desktop. Ubuntu 26.04 LTS is also target
 | **Sound Blaster AE-9** | **Partial hardware validation.** The analog master and mute of the standard AE-9 0071 were exercised on Cinnamon in qualified stereo and 5.1 profiles. During alpha.3 stabilization, headphone/speaker changes, bidirectional volume synchronization and the three processing modes at 48 kHz were also exercised on the M6E hardware witness. | The analog monitor and PCM 0 and PCM 3 capture paths were observed on hardware. Other paths and states have isolated test coverage within their tested scope. | Commands require a qualified identity and route. Other settings, multichannel listening and transitions still need further hardware validation. AE-9PE is outside this scope. |
 | **Other models** | No control support for this alpha. | No qualification. | See the [roadmap](ROADMAP.md). |
 
-References include **0.15.0-zxr5** on ZxR, **0.15.0** on standard AE-9 and **0.13.1** on AE-7. In ZxR Direct mode, ACM headphones and RCA speakers share the software volume. Switching requires an ACP profile exposing both ports. A blue halo indicates an active route with uncertain jack detection. A compatible Sound Core3D driver, the actual ALSA controls and a matching PipeWire/WirePlumber route determine what is available. The driver is installed separately. The native Linux CA0132 driver is outside the supported scope. Historical hardware checks do not constitute full qualification of this candidate. On the AE-9, DSP and SBX require a compatible 48 or 96 kHz PCM. A 44.1 kHz PCM previously opened in Direct mode may need to close and reopen before processing can be confirmed. No clock change is made without a separately confirmed request.
+Open Blaster accepts 3xHelix 0.15.1 and the 0.15.1-zxr1 fork on AE-7 and AE-9. The ZxR requires a driver with ZxR support, which 3xHelix 0.15.1 does not yet provide. For ZxR drivers with separate PCM devices, the minimum is 0.15.0-zxr5. The status bar shows the required version if the driver is too old.
+
+In ZxR Direct mode, ACM headphones and RCA speakers share the software volume. Switching requires an ACP profile exposing both ports. A blue halo indicates an active route with uncertain jack detection. A compatible Sound Core3D driver, the actual ALSA controls and a matching PipeWire/WirePlumber route determine what is available. The driver is installed separately. The native Linux CA0132 driver is outside the supported scope. Historical hardware checks do not constitute full qualification of this candidate. On the AE-9, DSP and SBX require a compatible 48 or 96 kHz PCM. A 44.1 kHz PCM previously opened in Direct mode may need to close and reopen before processing can be confirmed. No clock change is made without a separately confirmed request.
 
 ## Install or try
 
-[open-blaster_0.2.0~alpha.1_amd64.deb](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.1/open-blaster_0.2.0~alpha.1_amd64.deb) · [SHA256SUMS](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.1/SHA256SUMS)
+[open-blaster_0.2.0.alpha.2_amd64.deb](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.2/open-blaster_0.2.0.alpha.2_amd64.deb) · [SHA256SUMS](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.2/SHA256SUMS)
 
 Once published, download both files into the same folder. On a compatible amd64 system, verify the package checksum before installing.
 
 ```sh
-grep -F "  open-blaster_0.2.0~alpha.1_amd64.deb" SHA256SUMS | sha256sum --check &&
-  sudo apt install ./open-blaster_0.2.0~alpha.1_amd64.deb
+grep -F "  open-blaster_0.2.0.alpha.2_amd64.deb" SHA256SUMS | sha256sum --check &&
+  sudo apt install ./open-blaster_0.2.0.alpha.2_amd64.deb
 open-blaster --version
 open-blaster --demo
 ```

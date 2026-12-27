@@ -374,7 +374,7 @@ def observe_card(card, pci, *, read_control, read_settings, master_control, pcm_
         pass
     ae9_rates = ()
     surround = False
-    ae9_controls_confirmed = ae9_model_confirmed and driver in ae9_card.CONTROL_DRIVERS
+    ae9_controls_confirmed = ae9_model_confirmed and ae9_card.controls_supported(driver)
     if card.key == "ae9" and ae9_controls_confirmed:
         ae9_rates = ae9_card.pcm_rates(module_attribute(bound_module, "parameters/pcm_rates"))
         surround = module_attribute(bound_module, "parameters/surround") == "1"

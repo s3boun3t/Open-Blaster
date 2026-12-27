@@ -377,7 +377,7 @@ def capture_choices(snapshot, key):
         return ()
     if snapshot.card.key == "ae9":
         if (key in ae9_card.CAPTURE_WRITES and not setting.inactive
-                and snapshot.card.driver in ae9_card.CONTROL_DRIVERS
+                and ae9_card.controls_supported(snapshot.card.driver)
                 and setting.choices == ae9_card.CAPTURE_WRITES[key]):
             if key in ae9_card.VOICE_CHOICES:
                 return ae9_voice_choices(snapshot, key)
@@ -752,7 +752,7 @@ def observe_audio():
         if observer:
             observer.drop_mixer()
         return Snapshot(None, "Identité de la carte Creative non confirmée.", observe_session())
-    upstream_output = (state.requested_output if state.key == "ae9" and state.driver == "0.15.0"
+    upstream_output = (state.requested_output if state.key == "ae9" and ae9_card.single_port_driver(state.driver)
                        and state.module == ae9.DRIVER and state.ae9_model_confirmed and state.ae9_port_writable
                        and ae9_card.active_value(state.settings, "card_answering") is True
                        and ae9_card.matches_hardware(state.pci, state.pci_id, state.subsystem_id) else None)

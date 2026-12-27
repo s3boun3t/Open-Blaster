@@ -112,6 +112,8 @@ def render_overview_playback(self, snapshot, *, panel, display_text, selected_ou
     def format_summary(snap):
         if optical:
             path = snap.session.optical_path
+            if path and path.passthrough:
+                return f"PCM 5 · {rate_text(snap.session.optical_rate)} · {path.passthrough}"
             if path and path.pcm_format and snap.session.optical_rate:
                 return f"PCM 4 · {rate_text(snap.session.optical_rate)} · {path.pcm_format}"
             if snap.ae9_playback_pcm(optical=True):

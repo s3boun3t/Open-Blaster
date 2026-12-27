@@ -127,7 +127,8 @@ class DefaultMetadataTest(unittest.TestCase):
             with self.subTest(version=version):
                 sample = replace(snapshot, card=replace(snapshot.card, driver=version))
                 self.assertIsNone(audio.playback_rate_plan(sample, Preference(96000)))
-        for version in ("0.13.1", "0.14.0", "0.14.0-zxr", "0.14.1", "0.14.1-zxr"):
+        for version in ("0.13.1", "0.14.0", "0.14.0-zxr", "0.14.1", "0.14.1-zxr",
+                        "0.15.1", "0.15.1-zxr1", "0.15.2"):
             sample = replace(snapshot, card=replace(snapshot.card, driver=version))
             self.assertIsNotNone(audio.playback_rate_plan(sample, Preference(96000)))
         with patch.object(audio.ae9, "module_version", return_value="0.14.1"):

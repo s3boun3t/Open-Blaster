@@ -346,8 +346,17 @@ class Ae9OutputsTest(TestCase):
         self.assertIsNone(read("Casque"))
 
     def test_upstream_switch_is_one_prepared_alsa_write_on_the_same_port(self):
+        self.check_switch_is_one_prepared_alsa_write_on_the_same_port("0.15.0")
+
+    def test_upstream_0151_switch_is_one_prepared_alsa_write_on_the_same_port(self):
+        self.check_switch_is_one_prepared_alsa_write_on_the_same_port("0.15.1")
+
+    def test_zxr_fork_switch_on_ae9(self):
+        self.check_switch_is_one_prepared_alsa_write_on_the_same_port("0.15.1-zxr1")
+
+    def check_switch_is_one_prepared_alsa_write_on_the_same_port(self, version):
         route = replace(self.stereo, name="analog-output", routes=())
-        before = with_route(replace(self.before, card=replace(self.before.card, driver="0.15.0")),
+        before = with_route(replace(self.before, card=replace(self.before.card, driver=version)),
                             route, "Enceintes")
         after = with_route(before, replace(route, output="Casque", alternate_profile=None,
                                            alternate_profile_name=None), "Casque")
@@ -372,7 +381,7 @@ class Ae9OutputsTest(TestCase):
         self.assertEqual(handle.set.call_args.args, (control, "Headphones"))
         self.writer.enqueue.assert_not_called()
         self.writer.reset_mock()
-        for invalid in (replace(before, card=replace(before.card, driver="0.15.1")),
+        for invalid in (replace(before, card=replace(before.card, driver="0.15.2")),
                         replace(before, card=replace(before.card, module="snd_hda_codec_ca0132")),
                         replace(before, session=replace(before.session, ae9_analog_route=None))):
             with patch.object(audio, "observe", return_value=invalid):
@@ -384,9 +393,18 @@ class Ae9OutputsTest(TestCase):
                                                        "Enceintes"), "output"))
 
     def test_upstream_terminal_output_scope_checks_version_descriptor_and_value(self):
+        self.check_terminal_output_scope_checks_version_descriptor_and_value("0.15.0")
+
+    def test_upstream_0151_terminal_output_scope_checks_version_descriptor_and_value(self):
+        self.check_terminal_output_scope_checks_version_descriptor_and_value("0.15.1")
+
+    def test_zxr_fork_terminal_output_on_ae9(self):
+        self.check_terminal_output_scope_checks_version_descriptor_and_value("0.15.1-zxr1")
+
+    def check_terminal_output_scope_checks_version_descriptor_and_value(self, version):
         writer = AudioWriter()
         writer.card_identity = writer.ae9_card = ("ae9", "AE9", 1, self.before.card.pci,
-                                                 None, "0.15.0", None, "1102:0010", "1102:0071")
+                                                 None, version, None, "1102:0010", "1102:0071")
         writer.generation = writer.bound_generation = 7
         writer.ae9_scope = "acm_output"
         card = SimpleNamespace(key="ae9", id="AE9", index=1)

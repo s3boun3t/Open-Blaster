@@ -163,12 +163,24 @@ def alsa_hardware_path(props):
                             r"front:(?:CARD=)?([^,]+)(?:,(?:DEV=)?([0-9]+))?", path, re.I)
 
 
+def zxr_optical_alias(props):
+    # Unlike hw:, the alias names the card but does not bind a fixed PCM.
+    return props.get("api.alsa.path") == "iec958_zxr:ZxR"
+
+
 def alsa_identity_matches(node, device, card, pci):
     props = node.props
     card_id = card.id.casefold()
     if any(source.get(key) not in (None, "") and str(source[key]).casefold() != card_id
            for source, key in ((props, "api.alsa.card.id"), (device, "api.alsa.card.id"),
                                (device, "alsa.id"))):
+        return False
+    alias = zxr_optical_alias(props)
+    if alias and (card.key != "zxr" or card.id != "ZxR"
+                  or props.get("media.class") != "Audio/Sink"
+                  or props.get("api.alsa.pcm.stream") != "playback"
+                  or props.get("device.profile.name", "optical_out") != "optical_out"
+                  or node.name != f"alsa_output.pci-{pci.replace(':', '_')}.optical_out"):
         return False
     for source in (props, device):
         driver = str(source.get("alsa.driver_name", "")).replace("-", "_").casefold()
@@ -184,18 +196,18 @@ def alsa_identity_matches(node, device, card, pci):
         path = alsa_hardware_path(source)
         if path and path[1].casefold() not in (card_id, str(card.index)):
             return False
-        if not path and source.get("api.alsa.path") not in (None, ""):
+        if not path and source.get("api.alsa.path") not in (None, "") and not (source is props and alias):
             return False
 
     number = alsa_pcm_number(node)
-    if number is None:
+    if number is None or (alias and number not in ("", "4", "5")):
         return False
     parent_number = alsa_pcm_from_props(device)
-    if parent_number is None or (number and parent_number and number != parent_number):
+    if parent_number is None or (parent_number and (number or alias) and number != parent_number):
         return False
     direction = {"Audio/Sink": "p", "Audio/Source": "c"}.get(props.get("media.class"))
     stream = {"p": "playback", "c": "capture"}.get(direction)
-    if stream and (not number or any(
+    if stream and ((not number and not alias) or any(
             source.get("api.alsa.pcm.stream") not in (None, "", stream) for source in (props, device))):
         return False
     if props.get("alsa.id") not in (None, "") and str(props["alsa.id"]).casefold() != card_id:
@@ -313,6 +325,9 @@ def playback_applications(nodes, links, sinks, analog, route, topology=None, *, 
         destination = " / ".join(sorted(sinks[key].title for key in ids)) or "Destination non confirmée"
         serial = node.props.get("object.serial")
         volumes, muted, channels = mixer_levels(node_mixer_props(node))
+        if digital and digital.passthrough and digital.optical and digital.optical[0] in ids:
+            # PipeWire can retain the previous stereo mixer properties.
+            volumes, muted, channels = (), None, ()
         target = None
         if (analog and route and route.profile_confirmed and object_serial(serial)
                 and graph_index(node.id) and object_serial(route.serial)
@@ -659,13 +674,24 @@ def observe_optical(card, pci, analog, optical, devices, default, sinks, *, pcm_
     route = routed[0] if routed else None
     digital = optical[0] if optical else None
     pcm = False
-    pcm_format = levels = None
+    pcm_format = levels = passthrough = None
     if digital:
         if digital.props.get("device.profile.name", "optical_out") != "optical_out":
             return None, None
         hardware = pcm_format_at(card, "pcm4p")
-        pcm = zxr_card.optical_pcm(digital, negotiated_format(digital), hardware,
-                                   pcm_format_at(card, "pcm5p") == (None, None, True))
+        encoded = pcm_format_at(card, "pcm5p")
+        negotiated = negotiated_format(digital)
+        closed = (None, None, True)
+        pcm = (alsa_pcm_number(digital) != "5"
+               and zxr_card.optical_pcm(digital, negotiated, hardware, encoded == closed))
+        # The ACP node survives ALSA reopenings. Only the live format and
+        # hardware state distinguish IEC958 playback from a stereo PCM.
+        if (zxr_optical_alias(digital.props) and digital.info.get("state") == "running"
+                and hardware == closed and encoded[2] and encoded[0] == (negotiated[0], 2)
+                and re.search(r"^state:\s*RUNNING\s*$", pcm_status_at(card, "pcm5p"), re.M)):
+            fmt = digital.info["params"]["Format"][0]
+            if fmt.get("mediaSubtype") == "iec958":
+                passthrough = "AC-3" if fmt.get("iec958Codec") == "AC3" else "IEC958"
         if pcm and digital.info.get("state") == "running":
             pcm = bool(re.search(r"^state:\s*RUNNING\s*$", pcm_status_at(card, "pcm4p"), re.M))
         if pcm:
@@ -673,7 +699,8 @@ def observe_optical(card, pci, analog, optical, devices, default, sinks, *, pcm_
             props = node_mixer_props(digital)
             levels = zxr_card.optical_levels(digital, props, *mixer_levels(props))
     return OpticalPath(pci, card.id, (parent, serial), index, matches[0]["index"], identity(source), route,
-                       identity(digital) if digital else None, default.name if default else "", pcm, pcm_format), levels
+                       identity(digital) if digital else None, default.name if default else "", pcm, pcm_format,
+                       passthrough=passthrough), levels
 
 
 def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical, test_token, upstream_output=None):
@@ -830,14 +857,24 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
     if optical_pcm is None:
         optical_nodes = [n for n in owned if n.id in sinks and ae9.output_kind(n.props) == "optical_out"]
     elif pcm_directory(card, f"pcm{optical_pcm}p").is_dir():
-        optical_nodes = [n for n in owned if n.id in sinks and alsa_pcm_number(n) == str(optical_pcm)]
+        optical_nodes = [n for n in owned if n.id in sinks and (
+            alsa_pcm_number(n) == str(optical_pcm) or zxr_optical_alias(n.props))]
     else:
         optical_nodes = []
     optical = optical_nodes[0] if len(optical_nodes) == 1 else None
     path, soft = (observe_optical(card, pci, analog, optical_nodes, devices, default_sink, sinks)
                   if card.key == "zxr" else (None, None))
+    if optical and zxr_optical_alias(optical.props) and not path:
+        optical = None
     optical_rate, _, optical_format = negotiated_format(optical)
-    optical_gains, optical_muted, _ = mixer_levels(node_mixer_props(optical)) if optical else ((), None, ())
+    if path and path.passthrough:
+        optical_format = path.passthrough
+    optical_silent = False
+    if soft:
+        optical_silent = soft.mute or soft.soft_mute or not any(soft.software + soft.advertised)
+    elif optical and not (path and path.passthrough):
+        optical_gains, optical_muted, _ = mixer_levels(node_mixer_props(optical))
+        optical_silent = optical_muted is True or bool(optical_gains and not any(optical_gains))
     default_output = ("analogique" if sink and sink is default_sink else
                       "optique" if optical and optical is default_sink
                       else None)
@@ -942,8 +979,7 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
         rca_mute_available=rca_mute_available,
         analog_pcm=alsa_pcm_number(sink) if sink and card.key == "zxr" else None,
         optical_running=bool(optical and optical.info.get("state") == "running"),
-        optical_silent=(soft.mute or soft.soft_mute or not any(soft.software + soft.advertised) if soft else
-                        optical_muted is True or bool(optical_gains and not any(optical_gains))),
+        optical_silent=optical_silent,
         capture_apps=(tuple(ae9_capture_apps(inputs, nodes, capture_clients, links, topology,
                                             writable=card.key == "ae9"))
                       if card.key in ("ae9", "zxr") else ()),

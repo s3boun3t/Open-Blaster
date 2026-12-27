@@ -68,6 +68,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets/runtime"
 H = Gtk.Orientation.HORIZONTAL
 V = Gtk.Orientation.VERTICAL
+PATH_OUTPUTS = {"analog": "analogique", "optical": "optique"}
 CAPTURE_LABELS = {"mic": "Microphone", "what_u_hear": "What U Hear",
                   "line": "Entrée ligne RCA", "optical": "Entrée optique"}
 SCOUT_MODIFIERS = {
@@ -833,6 +834,8 @@ class Overview(Gtk.ApplicationWindow):
             return
         card, session = snapshot.card, snapshot.session
         busy = self.command_busy()
+        if self.path_buttons:
+            self.sync_path_buttons(snapshot, busy)
         target = None if busy else self.ready_target
         active_output, output_choices, direct, live_target = ui_footer.sync_footer(
             self, snapshot, busy, target, selected_output=selected_output, processing_view=ProcessingView)
@@ -874,7 +877,11 @@ class Overview(Gtk.ApplicationWindow):
         elif snapshot.simulated:
             status = "Simulation"
         elif card and card.key == "zxr" and not audio.zxr_card.driver_ready(card):
-            status = tr("ZxR controls unavailable · driver or DMA state unconfirmed")
+            if not audio.zxr_card.meets_minimum_driver(card):
+                status = tr("ZxR driver required · {version} or newer").format(
+                    version=audio.zxr_card.MINIMUM_SEPARATE_PCM_DRIVER)
+            else:
+                status = tr("ZxR controls unavailable · driver or DMA state unconfirmed")
         elif direct:
             status = f"{display_text(selected_output(snapshot))} · PCM 1"
         elif card and card.key == "ae7" and snapshot.generation is None:
@@ -1564,6 +1571,9 @@ class Overview(Gtk.ApplicationWindow):
         return ui_mixer.mixer_capture_layout(self, snapshot, normalized, capture_labels=CAPTURE_LABELS)
 
     def refresh_existing_view(self, previous, snapshot):
+        if (self.page == "encoder" and previous.card and snapshot.card
+                and previous.card.key == snapshot.card.key == "zxr"):
+            return previous.card.name == snapshot.card.name
         before, now = self.view_snapshot(previous), self.view_snapshot(snapshot)
         mic_volume_changed = (self.page == "recording" and self.same_ae9(previous, snapshot)
                               and ("mic_volume" in previous.card.capture_settings) !=
@@ -1903,7 +1913,7 @@ class Overview(Gtk.ApplicationWindow):
                     monitor = snapshot.ae9_playback_monitor(optical=True)
         if (self.page in ("overview", "playback", "mixer") and not self.switching and path
                 and path == self.ready_optical and path.optical):
-            if audio.optical_active(session):
+            if path.pcm and audio.optical_active(session):
                 monitor = audio.PlaybackMonitor(path.pci, path.optical[1], "optical_out", path.profile, path.generation)
             # Pinned analog playback can outlive a default change. Monitoring grants no control.
             route = path.analog_route
@@ -1926,7 +1936,9 @@ class Overview(Gtk.ApplicationWindow):
             snapshot = self.deferred_snapshot or self.snapshot
             disabled = (snapshot and snapshot.card and snapshot.card.key in ("ae9", "zxr")
                         and ae9_card.active_value(snapshot.card.settings, "optical") is False)
+            path = snapshot.session.optical_path if snapshot and snapshot.session else None
             message = (tr("Optical output disabled") if disabled else meter.message if meter.requested else
+                       f"{path.passthrough} · {tr('Measurement unavailable')}" if path and path.passthrough else
                        tr("Measurement unavailable") if snapshot and snapshot.ae9_playback_pcm(optical=True) else
                        tr("No confirmed optical PCM stream"))
             if self.optical_caption and self.optical_caption.get_label() != message:
@@ -2679,7 +2691,6 @@ class Overview(Gtk.ApplicationWindow):
         for key, title in (("analog", tr("Analog")), ("optical", "S/PDIF")):
             button = Gtk.Button(label=title)
             button.add_css_class("playback-button")
-            button.set_tooltip_text(tr("Show the {path} signal path and keep the current output.").format(path=title))
             button.update_state([Gtk.AccessibleState.PRESSED], [int(Gtk.AccessibleTristate.FALSE)])
             self.ui_callbacks.connect(button, "clicked", self.select_signal_path, key)
             self.path_buttons[key] = button
@@ -2710,6 +2721,9 @@ class Overview(Gtk.ApplicationWindow):
 
         def update(snap):
             nonlocal output_kind
+            if self.zxr_output_selector(snap):
+                # A pinned stream can keep playing on the non-default sink.
+                self.path_view = "optical" if self.overview_routes(snap)[0] else "analog"
             optical = self.path_view == "optical"
             session, card = snap.session, snap.card
             sink = (session.optical_sink if optical else session.analog_sink) if session else None
@@ -2756,6 +2770,10 @@ class Overview(Gtk.ApplicationWindow):
             if optical and pcm_rate:
                 pcm = tr("PCM 4 · {rate}\nStereo · {format}").format(
                     rate=rate_text(pcm_rate), format=pcm_encoding or tr("Unknown format"))
+            elif optical and session and session.optical_path and session.optical_path.passthrough:
+                pcm_rate = session.optical_rate
+                pcm_encoding = session.optical_path.passthrough
+                pcm = f"PCM 5 · {rate_text(pcm_rate)}\n{pcm_encoding}"
             if card and card.pcm and not optical:
                 pcm_rate, channels = card.pcm
                 pcm_encoding = card.pcm_format
@@ -2817,13 +2835,6 @@ class Overview(Gtk.ApplicationWindow):
             if comparison.get_label() != text:
                 comparison.set_label(text)
                 comparison.set_tooltip_text(text or None)
-            for key, button in self.path_buttons.items():
-                selected = key == self.path_view
-                if button.has_css_class("capture-selected") != selected:
-                    (button.add_css_class if selected else button.remove_css_class)("capture-selected")
-                    button.update_state([Gtk.AccessibleState.PRESSED], [
-                        int(Gtk.AccessibleTristate.TRUE if selected else Gtk.AccessibleTristate.FALSE),
-                    ])
             self.update_signal_activity(snap)
 
         self.path_update = update
@@ -2928,9 +2939,39 @@ class Overview(Gtk.ApplicationWindow):
             self.path_status.set_tooltip_text(
                 tr("Signal measured in PipeWire, before the converter.") if status == tr("Signal measured") else status)
 
-    def select_signal_path(self, _button, key):
+    @staticmethod
+    def zxr_output_selector(snapshot):
+        return bool(snapshot and not snapshot.simulated and snapshot.card and snapshot.card.key == "zxr")
+
+    def sync_path_buttons(self, snapshot, busy):
+        routing = self.zxr_output_selector(snapshot)
+        default = snapshot.session.default_output if snapshot.session else None
+        destination = audio.optical_destination(snapshot) if routing and self.ready_optical and not busy else None
+        for key, button in self.path_buttons.items():
+            output = PATH_OUTPUTS[key]
+            selected = default == output if routing else self.path_view == key
+            button.set_sensitive(not routing or selected or destination == output)
+            if routing:
+                hint = tr("Default output") if selected else (
+                    tr("Select S/PDIF") if key == "optical" else tr("Return to analog"))
+            else:
+                hint = tr("Show the {path} signal path and keep the current output.").format(path=button.get_label())
+            if button.get_tooltip_text() != hint:
+                button.set_tooltip_text(hint)
+            if button.has_css_class("capture-selected") != selected:
+                (button.add_css_class if selected else button.remove_css_class)("capture-selected")
+                button.update_state([Gtk.AccessibleState.PRESSED], [
+                    int(Gtk.AccessibleTristate.TRUE if selected else Gtk.AccessibleTristate.FALSE),
+                ])
+
+    def select_signal_path(self, button, key):
+        if self.zxr_output_selector(self.snapshot):
+            if audio.optical_destination(self.snapshot) == PATH_OUTPUTS[key]:
+                self.confirm_default(button)
+            return
         if self.path_view != key and self.path_update:
             self.path_view = key
+            self.sync_path_buttons(self.snapshot, self.command_busy())
             self.sync_playback_meter()
             self.path_update(self.snapshot)
 
@@ -3437,6 +3478,8 @@ class Overview(Gtk.ApplicationWindow):
         from ui.components.panel import ObPanel
 
         card, session = snapshot.card, snapshot.session
+        if card and card.key == "zxr":
+            return self.render_zxr_encoder(card)
         encoder = ObPanel(display_text("Encodage temps réel"))
         encoder.append(stat("Format", "Dolby Digital / DTS"))
         encoder.append(label(tr("Encoding control is not integrated for AE-7.") if card and card.key == "ae7"
@@ -3451,6 +3494,53 @@ class Overview(Gtk.ApplicationWindow):
         support.append(stat("Carte", card.name if card else tr("Not identified")))
         support.append(stat("DTS Neo:PC", tr("Unavailable")))
         return encoder, route, signal, support
+
+    def render_zxr_encoder(self, card):
+        from ui.components.panel import ObPanel
+
+        def stream_format(snap):
+            session = snap.session
+            if session and session.optical_sink and not session.optical_running:
+                return tr("No streams playing")
+            if not audio.optical_active(session):
+                return tr("Not observed")
+            codec = session.optical_path.passthrough
+            name = "Dolby Digital (AC-3)" if codec == "AC-3" else codec or "PCM"
+            return f"{name} · {rate_text(session.optical_rate)}" if session.optical_rate else name
+
+        def encoded_stream(snap):
+            if not audio.optical_active(snap.session):
+                return tr("Not observed")
+            return tr("Passthrough") if snap.session.optical_path.passthrough else tr("None · stereo PCM")
+
+        def source(snap):
+            session = snap.session
+            if not audio.optical_active(session):
+                return tr("No stream identified")
+            return " / ".join(sorted({app.title for app in session.applications
+                                      if app.running and session.optical_node in app.sink_nodes}))
+
+        def destination(snap):
+            if not snap.session or not snap.session.optical_sink:
+                return tr("No confirmed route")
+            if not audio.optical_active(snap.session):
+                return tr("S/PDIF optical output")
+            return "S/PDIF · PCM 5" if snap.session.optical_path.passthrough else "S/PDIF · PCM 4"
+
+        playback = ObPanel(tr("S/PDIF playback"))
+        playback.append(self.live_stat("Format et fréquence", stream_format))
+        playback.append(self.live_stat(tr("Encoded stream"), encoded_stream))
+        route = ObPanel(display_text("Conditions de sortie"))
+        route.append(self.live_stat(tr("Optical output"), lambda snap:
+            snap.session.optical_sink if snap.session and snap.session.optical_sink else tr("No confirmed route")))
+        signal = ObPanel(display_text("Chemin du signal"))
+        signal.append(self.live_stat(tr("Source"), source))
+        signal.append(self.live_stat("Destination", destination))
+        support = ObPanel(display_text("Prise en charge"))
+        support.append(stat("Carte", card.name))
+        support.append(stat("Encodage temps réel", tr("Not integrated in Open Blaster")))
+        support.append(stat("DTS Neo:PC", tr("Unavailable")))
+        return playback, route, signal, support
 
     def read_preferences(self):
         return preferences.read_preferences(self.preferences_file, themes=THEMES,

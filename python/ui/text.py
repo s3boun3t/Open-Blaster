@@ -158,7 +158,7 @@ class ZxrPcm0View:
 def zxr_pcm0_view(snapshot):
     """Report independent observations. Neither the route nor SBX proves DSP execution."""
     card, session = snapshot.card, snapshot.session
-    if (not card or card.key != "zxr" or card.driver != audio.zxr_card.SEPARATE_PCM_DRIVER
+    if (not card or card.key != "zxr" or not audio.zxr_card.separate_pcms(card)
             or card.processing or audio.uses_pcm1(snapshot) or audio.requested_processing(card) == "Direct"):
         return None
     route = session.playback_route if session else None

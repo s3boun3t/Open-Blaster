@@ -1,6 +1,6 @@
 # Code repris de SbAe9-SBC
 
-Les quatre modules embarqués reposent sur le Kit 0.8.3.
+Les quatre modules embarqués reposent sur le Kit 0.9.0.
 Les sections antérieures conservent la provenance des versions historiques.
 
 À l’origine, `__init__.py` et `mixer.py` provenaient de la copie installée de
@@ -324,4 +324,15 @@ Le second ENOMEM remonte au demandeur. La perte confirmée ferme le handle.
 | __init__.py | `e4acd4bf877c775bbabc8b02f1caeaff12bcf7b291e884453cde73c21dc1efee` | `e4acd4bf877c775bbabc8b02f1caeaff12bcf7b291e884453cde73c21dc1efee` |
 | ae9.py | `7d6b55f7c287e2ae3323de7469fc2c54cabb9abed887b08bf56463ec31f7d5aa` | `fb0188e58e88466ffab4d862b51c4b465f37d0027c90e25007c57441803200be` |
 | boards.py | `17ff541f9c4a77085a80cc9b0ac592272acf004ed97a8afa1f4a890a54ac25ca` | `17ff541f9c4a77085a80cc9b0ac592272acf004ed97a8afa1f4a890a54ac25ca` |
+| mixer.py | `bf26b7c14c57ad77b3409adbe92e752302eb1ec0fa16c0900c22a8823cfb64b6` | `00b653ce5b916a2a73aa421a747b8ec2dd25b2682fb3939f933747d52f5b89d7` |
+
+## 27 décembre 2026 · Kit 0.9.0
+
+Base GPL-2.0-only [v0.9.0](https://github.com/3xHelix/SbAe9-Kit/commit/b2a9c5bad0f1dcec287e9ce524310cd1f618fdd8). Seuls `__init__.py` et `boards.py` évoluent en amont. Le catalogue précise les codes des enceintes AE-7 et les capacités AE-5. Open Blaster maintient l’exclusion de l’AE-5 dans `kit_boards.py`. Les adaptations locales de `ae9.py` et `mixer.py` sont conservées.
+
+| Module | SHA-256 amont 0.9.0 | SHA-256 intégré |
+| --- | --- | --- |
+| __init__.py | `31e2d11b5e4456de276bb7545d2728356f755bfea9b493b45ccab388908d5eec` | `31e2d11b5e4456de276bb7545d2728356f755bfea9b493b45ccab388908d5eec` |
+| boards.py | `5ebf8bf784ea57f93b79f0287a0c0d89f66892b48ce823b64624e35d3100901b` | `5ebf8bf784ea57f93b79f0287a0c0d89f66892b48ce823b64624e35d3100901b` |
+| ae9.py | `7d6b55f7c287e2ae3323de7469fc2c54cabb9abed887b08bf56463ec31f7d5aa` | `fb0188e58e88466ffab4d862b51c4b465f37d0027c90e25007c57441803200be` |
 | mixer.py | `bf26b7c14c57ad77b3409adbe92e752302eb1ec0fa16c0900c22a8823cfb64b6` | `00b653ce5b916a2a73aa421a747b8ec2dd25b2682fb3939f933747d52f5b89d7` |

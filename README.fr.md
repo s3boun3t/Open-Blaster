@@ -4,7 +4,7 @@
 
 Open Blaster est un gestionnaire audio libre pour les cartes Creative Sound Blaster sous Linux. Il reprend la logique éprouvée de [SbAe9-SBC](https://github.com/3xHelix/SbAe9-SBC) et de [SbAe9-Kit](https://github.com/3xHelix/SbAe9-Kit), avec une interface GTK4 native et des adaptations pour le bureau Linux.
 
-**0.2.0-alpha.1** · [Téléchargements](#installer-ou-essayer) · [Nouveautés](CHANGELOG.md#français)
+**0.2.0-alpha.2** · [Téléchargements](#installer-ou-essayer) · [Nouveautés](CHANGELOG.md#français)
 
 ## Notre vision
 
@@ -20,7 +20,7 @@ Open Blaster est un gestionnaire audio libre pour les cartes Creative Sound Blas
 - Enregistrement : sélection des entrées, niveaux, vumètres et effets microphone selon les capacités de la carte.
 - Mélangeur : volumes et sourdines des applications et des trajets confirmés. Les sons système identifiés comme notifications ne sont pas affichés comme applications de lecture.
 - Égaliseur, effets SBX, Scout Mode et encodeur optique selon le pilote et le mode actif. Les réglages non disponibles sont désarmés.
-- Diagnostic, mode démonstration sans accès au matériel, interface française et anglaise, thèmes clair et sombre. Voir les [nouveautés de la version 0.2.0-alpha.1](CHANGELOG.md#français).
+- Diagnostic, mode démonstration sans accès au matériel, interface française et anglaise, thèmes clair et sombre. Voir les [nouveautés de la version 0.2.0-alpha.2](CHANGELOG.md#français).
 
 ## Captures d’écran
 
@@ -41,17 +41,19 @@ Linux Mint 27 Cinnamon est le bureau de référence. Ubuntu 26.04 LTS est égale
 | **Sound Blaster AE-9** | **Validation partielle.** Sur l’AE-9 standard 0071, le maître analogique et la sourdine ont été essayés sur Cinnamon dans les profils stéréo et 5.1 qualifiés. La stabilisation alpha.3 a aussi exercé les bascules casque/enceintes, la synchronisation du volume dans les deux sens et les trois modes à 48 kHz sur le témoin matériel M6E. | Les chemins de capture PCM 0 et PCM 3 et le moniteur analogique ont fait l’objet d’observations sur la carte. Les autres trajets et états sont couverts par des tests isolés selon leur périmètre. | Les commandes exigent une identité et un trajet qualifiés. La validation matérielle des autres réglages, du multicanal à l’écoute et des transitions reste à poursuivre. L’AE-9PE est hors périmètre. |
 | **Autres modèles** | Aucune commande prise en charge pour cette alpha. | Aucune qualification. | Voir la [feuille de route](ROADMAP.md#français). |
 
-Les références incluent le pilote **0.15.0-zxr5** sur ZxR, **0.15.0** sur AE-9 standard et **0.13.1** sur AE-7. En Direct sur ZxR, le casque ACM et les enceintes RCA partagent le volume logiciel. Leur sélection exige un profil ACP exposant les deux ports. Un halo bleu indique une route active sans certitude sur le branchement. Un pilote Sound Core3D compatible, les contrôles ALSA exposés et une route PipeWire/WirePlumber concordante déterminent les fonctions disponibles. Le pilote s’installe séparément. Le pilote Linux natif CA0132 est hors périmètre. Les essais matériels historiques ne constituent pas une qualification complète de ce candidat. Sur l’AE-9, DSP et SBX nécessitent un PCM compatible à 48 ou 96 kHz. Un PCM ouvert à 44,1 kHz en Direct peut devoir être libéré et rouvert avant confirmation du traitement. Toute modification d’horloge exige une demande confirmée séparément.
+Sur AE-7 et AE-9, Open Blaster accepte le pilote 0.15.1 de 3xHelix et le fork 0.15.1-zxr1. La ZxR exige un pilote qui prend en charge cette carte. La version 0.15.1 de 3xHelix ne la prend pas encore en charge. Pour les pilotes ZxR à PCM séparés, le minimum est 0.15.0-zxr5. Le bandeau indique le seuil requis si le pilote est trop ancien.
+
+En Direct sur ZxR, le casque ACM et les enceintes RCA partagent le volume logiciel. Leur sélection exige un profil ACP exposant les deux ports. Un halo bleu indique une route active sans certitude sur le branchement. Un pilote Sound Core3D compatible, les contrôles ALSA exposés et une route PipeWire/WirePlumber concordante déterminent les fonctions disponibles. Le pilote s’installe séparément. Le pilote Linux natif CA0132 est hors périmètre. Les essais matériels historiques ne constituent pas une qualification complète de ce candidat. Sur l’AE-9, DSP et SBX nécessitent un PCM compatible à 48 ou 96 kHz. Un PCM ouvert à 44,1 kHz en Direct peut devoir être libéré et rouvert avant confirmation du traitement. Toute modification d’horloge exige une demande confirmée séparément.
 
 ## Installer ou essayer
 
-[open-blaster_0.2.0~alpha.1_amd64.deb](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.1/open-blaster_0.2.0~alpha.1_amd64.deb) · [SHA256SUMS](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.1/SHA256SUMS)
+[open-blaster_0.2.0.alpha.2_amd64.deb](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.2/open-blaster_0.2.0.alpha.2_amd64.deb) · [SHA256SUMS](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.2/SHA256SUMS)
 
 Après publication, téléchargez les deux fichiers dans le même dossier. Sur un système compatible amd64, vérifiez l’empreinte du paquet avant de l’installer.
 
 ```sh
-grep -F "  open-blaster_0.2.0~alpha.1_amd64.deb" SHA256SUMS | sha256sum --check &&
-  sudo apt install ./open-blaster_0.2.0~alpha.1_amd64.deb
+grep -F "  open-blaster_0.2.0.alpha.2_amd64.deb" SHA256SUMS | sha256sum --check &&
+  sudo apt install ./open-blaster_0.2.0.alpha.2_amd64.deb
 open-blaster --version
 open-blaster --demo
 ```

@@ -156,8 +156,8 @@ class AudioWriter:
     def require_writable_card(self, scope=None):
         if scope:
             if (self.card_identity and len(self.card_identity) == 9 and self.card_identity[0] == "ae9"
-                    and self.card_identity[5] in ae9_card.CONTROL_DRIVERS
-                    and (scope != "acm_output" or self.card_identity[5] == "0.15.0")
+                    and ae9_card.controls_supported(self.card_identity[5])
+                    and (scope != "acm_output" or ae9_card.single_port_driver(self.card_identity[5]))
                     and self.card_identity[-2] in ("1102:0010", "1102:0012")
                     and self.card_identity[-1] == "1102:0071"
                     and scope in ("master", "stream", "output", "acm_output", *ae9_card.ACM_SWITCHES, *ae9_card.FORMAT_CHOICES, *ae9_card.CAPTURE_WRITES,
@@ -337,7 +337,7 @@ class AudioWriter:
             if (self.closing.is_set() or self.generation != self.bound_generation
                     or self.card_identity != self.ae9_card
                     or (card.key, card.id, card.index) != self.ae9_card[:3]
-                    or self.ae9_scope == "acm_output" and self.ae9_card[5] != "0.15.0"
+                    or self.ae9_scope == "acm_output" and not ae9_card.single_port_driver(self.ae9_card[5])
                     or not ae9_card.scalar_descriptor(
                         "output" if self.ae9_scope == "acm_output" else self.ae9_scope, control)):
                 raise WriteRefused(tr("ALSA write refused."))

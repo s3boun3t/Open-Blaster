@@ -12,7 +12,8 @@ from .common import EQ_CONTROLS, EQ_GAINS, EQ_BAND_KEYS
 
 # Control names based on SbAe9-SBC 0.25.0, adapted for the ZxR.
 DRIVER_ALIAS = "sb_zxr"
-SEPARATE_PCM_DRIVER = "0.15.0-zxr5"
+MINIMUM_SEPARATE_PCM_VERSION = (0, 15, 0, 5)
+MINIMUM_SEPARATE_PCM_DRIVER = "{}.{}.{}-zxr{}".format(*MINIMUM_SEPARATE_PCM_VERSION)
 OUTPUT_SELECT = "Output Select"
 DIRECT_OUTPUT = "Direct Output"
 LINE_MUTE = ("Rear RCA In Mute Switch", mixer.TYPE_BOOLEAN)
@@ -117,12 +118,22 @@ def integer_readback(key, control, value, *, stored):
     return value, tuple(range(minimum, maximum + 1))
 
 
+def separate_pcms(card):
+    """Use the modern safety checks even for unqualified builds of this generation."""
+    match = re.match(r"(\d+)\.(\d+)\.", card.driver or "")
+    return bool(match and tuple(map(int, match.groups())) >= MINIMUM_SEPARATE_PCM_VERSION[:2])
+
+
+def meets_minimum_driver(card):
+    # The ZxR build number only orders builds of the same upstream release.
+    return common.driver_version(card.driver) >= MINIMUM_SEPARATE_PCM_VERSION
+
+
 def driver_ready(card):
-    """The 0.15 integration requires a usable PCI DMA binding."""
-    if not card.driver or not card.driver.startswith("0.15."):
+    if not separate_pcms(card):
         return True
     answering = card.settings.get("card_answering")
-    return bool(card.driver == SEPARATE_PCM_DRIVER
+    return bool(meets_minimum_driver(card)
                 and card.module == "snd_hda_codec_creative_ae9"
                 and card.module_srcversion and card.pci and card.pci_id == "1102:0012"
                 and card.subsystem_id in ("1102:0033", "1102:0010")
@@ -133,7 +144,7 @@ def driver_ready(card):
 
 def zxr_rate_driver(card):
     return (card and card.key == "zxr" and card.module == "snd_hda_codec_creative_ae9"
-            and card.driver in ("0.14.1-zxr", SEPARATE_PCM_DRIVER) and card.module_srcversion
+            and (card.driver == "0.14.1-zxr" or separate_pcms(card)) and card.module_srcversion
             and driver_ready(card)
             and card.pci_id == "1102:0012" and card.subsystem_id in ("1102:0033", "1102:0010"))
 
@@ -180,9 +191,9 @@ def direct_stereo(card: CardState, session: Session):
     route = session.playback_route
     if not route or DIRECT_PORTS.get(route.output) != card.requested_output:
         return False
-    if route.output == ACM_DIRECT and card.driver != SEPARATE_PCM_DRIVER:
+    if route.output == ACM_DIRECT and not separate_pcms(card):
         return False
-    if card.driver == SEPARATE_PCM_DRIVER and card.pcm:
+    if separate_pcms(card) and card.pcm:
         encoding = {"S16_LE": "S16LE", "S32_LE": "S32LE"}.get(card.pcm_format)
         if not encoding or session.node_format != encoding or session.node_rate != card.pcm[0]:
             return False
@@ -198,7 +209,7 @@ def playback_controls(card: CardState, session: Session):
     if route.output in DIRECT_PORTS:
         volume = bool(session.volume and session.stereo_gains)
         mute = volume and session.rca_mute_available and not route.hw_mute
-        if card.driver == SEPARATE_PCM_DRIVER:
+        if separate_pcms(card):
             mute = mute and card.master_enabled is True
         return volume, mute
     if (not route.profile_confirmed or "output:analog-surround-51" in route.profile_name
@@ -206,7 +217,7 @@ def playback_controls(card: CardState, session: Session):
             or (card.pcm and (card.pcm_endpoint != "pcm0p" or card.pcm[1] != 2))):
         return None
     processed = zxr_processed_output(card)
-    if card.driver == SEPARATE_PCM_DRIVER and not processed:
+    if separate_pcms(card) and not processed:
         return None
     if route.profile_name and processed and card.requested_output != route.output:
         return None
@@ -432,7 +443,7 @@ def processing_choices(snapshot, outputs, *, direct_pcm1):
         if zxr_speaker_direct(card):
             if RCA_DIRECT in outputs:
                 modes.append("Direct")
-        elif card.driver != SEPARATE_PCM_DRIVER and (output.value != "Headphones" or (
+        elif not separate_pcms(card) and (output.value != "Headphones" or (
                 direct_port and direct_port.writable and "Headphones" in direct_port.choices)):
             modes.append("Direct")
     return tuple(modes)
@@ -599,7 +610,7 @@ def choices_for(snapshot, key, target, *, direct_pcm1, processing_choices):
                 return ()
             processed = tuple(port for port in ZXR_PORTS if port in route.alternate_outputs
                               and not processed_clock_block(card, session, output=port))
-            if card.driver != SEPARATE_PCM_DRIVER:
+            if not separate_pcms(card):
                 return processed
             jack = card.settings.get("jack_headphones")
             port = card.settings.get("direct_output")

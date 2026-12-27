@@ -480,12 +480,7 @@ def render_playback_formats(self, snapshot, *, panel, stat, pcm_text):
     optical_mode = box(V, 8)
     mirror = box(V, 8)
     if card and card.key == "zxr":
-        destination = audio.optical_destination(snapshot)
-        button = Gtk.Button(label=tr("Return to analog") if self.optical_default() else tr("Select S/PDIF"))
-        self.ui_callbacks.connect(button, "clicked", self.confirm_default)
-        optical_mode.append(button)
-        self.capture_widgets.append((button, lambda snap: bool(self.ready_optical and audio.optical_destination(snap))))
-        if not destination:
+        if not audio.optical_destination(snapshot):
             reason = (tr("WirePlumber not detected") if session and not session.wireplumber_seen
                       else tr("PCM 0 analog port missing or ambiguous") if self.optical_default()
                       and session.optical_path and not session.optical_path.analog_route

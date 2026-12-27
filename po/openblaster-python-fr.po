@@ -2798,6 +2798,18 @@ msgstr "Aucune route confirmée"
 msgid "Encoded stream"
 msgstr "Flux encodé"
 
+#: python/overview.py
+msgid "Passthrough"
+msgstr "Transmission directe (passthrough)"
+
+#: python/overview.py
+msgid "None · stereo PCM"
+msgstr "Aucun · PCM stéréo"
+
+#: python/overview.py
+msgid "Not integrated in Open Blaster"
+msgstr "Non intégré à Open Blaster"
+
 #: python/overview.py:5882
 msgid "No output"
 msgstr "Aucune émission"
@@ -5182,6 +5194,11 @@ msgstr "Quantum forcé"
 #: python/ui/diagnostic.py
 msgid "Nominal quantum"
 msgstr "Quantum nominal"
+
+#: python/overview.py
+#, python-brace-format
+msgid "ZxR driver required · {version} or newer"
+msgstr "Pilote ZxR requis · {version} ou plus récent"
 
 #: python/overview.py
 msgid "ZxR controls unavailable · driver or DMA state unconfirmed"

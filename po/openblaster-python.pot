@@ -2749,6 +2749,18 @@ msgstr ""
 msgid "Encoded stream"
 msgstr ""
 
+#: python/overview.py
+msgid "Passthrough"
+msgstr ""
+
+#: python/overview.py
+msgid "None · stereo PCM"
+msgstr ""
+
+#: python/overview.py
+msgid "Not integrated in Open Blaster"
+msgstr ""
+
 #: python/overview.py:5882
 msgid "No output"
 msgstr ""
@@ -4944,6 +4956,11 @@ msgstr ""
 
 #: python/ui/diagnostic.py
 msgid "Nominal quantum"
+msgstr ""
+
+#: python/overview.py
+#, python-brace-format
+msgid "ZxR driver required · {version} or newer"
 msgstr ""
 
 #: python/overview.py

@@ -65,7 +65,7 @@ def level_readback(snapshot, target, key):
         if key in ("volume", "mute") and target == optical_target(snapshot) and target.pcm:
             if key == "mute" and snapshot.session.zxr_device != (*target.device, target.profile):
                 return None
-            if key == "mute" and snapshot.card.driver == zxr_card.SEPARATE_PCM_DRIVER:
+            if key == "mute" and zxr_card.separate_pcms(snapshot.card):
                 switch = snapshot.card.settings.get("optical")
                 if not switch or switch.value is not True:
                     return None

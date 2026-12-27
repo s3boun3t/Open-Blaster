@@ -209,7 +209,8 @@ class ZxrObservationTest(unittest.TestCase):
         from sbae9kit import boards as upstream
         self.assertIs(audio.boards, boards)
         self.assertIs(audio.ae7.boards, boards)
-        self.assertEqual(len(boards.MODELS["ae7"].features), 24)
+        self.assertEqual(len(boards.MODELS["ae7"].features), 25)
+        self.assertEqual(boards.MODELS["ae7"].features["speaker_codes"], "ae9")
         self.assertNotIn("zxr", upstream.MODELS)
         self.assertIs(audio.ae9.find_cards, upstream.find_cards)
         self.assertIs(audio.ae9.MODELS, upstream.MODELS)
@@ -898,7 +899,14 @@ class ZxrObservationTest(unittest.TestCase):
         self.values["Card Answering"] = False
         self.assertIsNone(self.observed().session.ae9_analog_route)
         self.values["Card Answering"] = True
-        (module / "version").write_text("0.15.99\n")
+        for version in ("0.15.1", "0.15.1-zxr1", "0.15.99"):
+            with self.subTest(version=version):
+                (module / "version").write_text(version)
+                snapshot = self.observed()
+                self.assertIn(44100, snapshot.card.ae9_rates)
+                self.assertEqual(snapshot.session.ae9_analog_route.output, "Casque")
+                self.assertTrue(snapshot.playback_target().volume)
+        (module / "version").write_text("0.15.1-unknown")
         snapshot = self.observed()
         self.assertFalse(snapshot.card.ae9_rates)
         self.assertIsNone(snapshot.session.ae9_analog_route)
@@ -2646,6 +2654,23 @@ class ZxrObservationTest(unittest.TestCase):
         audio.CURRENT.get().enqueue.assert_not_called()
         self.handle.set.assert_not_called()
 
+    def test_zxr_optical_accepts_newer_drivers_with_confirmed_capabilities(self):
+        self.optical_fixture(default=True)
+        dma, module = self.zxr5_identity()
+        self.control("Optical Out Playback Switch", mixer.TYPE_BOOLEAN, True)
+        for version in ("0.15.0-zxr6", "0.15.1-zxr1", "0.15.10-zxr2", "0.16.0"):
+            with self.subTest(version=version):
+                (module / "version").write_text(version)
+                snap = self.observed()
+                target = audio.optical_target(snap)
+                self.assertIsNotNone(target)
+                self.assertTrue(target.pcm)
+                self.assertIsNotNone(audio.level_readback(snap, target, "volume"))
+                self.assertTrue(audio.zxr_card.zxr_rate_driver(snap.card))
+        (module / "version").write_text("0.15.1")
+        dma.unlink()
+        self.assertIsNone(audio.optical_target(self.observed()))
+
     def test_zxr5_optical_software_mute_cannot_clear_a_hardware_switch(self):
         self.optical_fixture(default=True)
         self.zxr5_identity()
@@ -3870,6 +3895,244 @@ class ZxrObservationTest(unittest.TestCase):
                 item["info"]["params"] = deepcopy(self.graph[4]["info"]["params"])
                 item["info"]["props"]["application.name"] = "Firefox"
 
+    def dbpro_alias(self):
+        self.optical_stream()
+        sink = next(n["info"] for n in self.graph if n["id"] == 25)
+        plex = next(n["info"] for n in self.graph if n["id"] == 40)
+        plex["props"]["application.name"] = "Plex"
+        self.default["name"] = "alsa_output.pci-0000_07_00.0.optical_out"
+        sink["props"].update({"api.alsa.path": "iec958_zxr:ZxR", "device.profile.name": "optical_out",
+                              "node.name": self.default["name"], "node.pause-on-idle": True,
+                              "node.description": "Sound Blaster ZxR Optical Output"})
+        return sink, plex
+
+    def test_dbpro_alias_stereo_and_legacy_path(self):
+        sink, _ = self.dbpro_alias()
+        for path in ("iec958_zxr:ZxR", "hw:ZxR,4"):
+            with self.subTest(path=path):
+                sink["props"]["api.alsa.path"] = path
+                snap = self.observed()
+                self.assertEqual(snap.session.default_output, "optique")
+                self.assertTrue(audio.optical_target(snap).pcm)
+                self.assertTrue(audio.optical_active(snap.session))
+                self.assertIsNotNone(audio.optical_level(snap))
+                app, = snap.session.applications
+                self.assertEqual((app.title, app.destination), ("Plex", "Sound Blaster ZxR Optical Output"))
+                self.assertIsNotNone(app.target)
+
+    def dbpro_ac3(self):
+        sink, plex = self.dbpro_alias()
+        sink["props"]["api.alsa.pcm.device"] = 5
+        for info in (sink, plex):
+            info["params"]["Format"] = [dict(mediaSubtype="iec958", iec958Codec="AC3", rate=48000)]
+        self.pcm(4, "p", state="closed")
+        self.pcm(5, "p", "format: S16_LE\nchannels: 2\nrate: 48000\n", state="RUNNING")
+        return sink, plex
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_dbpro_encoder_follows_dolby_pause_resume_and_stereo(self):
+        sink, plex = self.dbpro_ac3()
+        self.zxr5_identity()
+        app = Gtk.Application(application_id="org.openblaster.TestEncoder", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1360, 900))
+        self.addCleanup(window.close)
+        window.show_page("encoder")
+
+        def readings():
+            window.render(self.observed())
+            return {w.get_label() for panel in window.panels for w in descendants(panel)
+                    if isinstance(w, Gtk.Label)}
+
+        active = readings()
+        panels = window.panels
+        self.assertIn("Dolby Digital (AC-3) · 48 kHz", active)
+        self.assertIn(localized("Transmission directe (passthrough)", "Passthrough"), active)
+        self.assertIn("Plex", active)
+        self.assertIn("S/PDIF · PCM 5", active)
+        self.assertNotIn(localized("Aucune émission", "No output"), active)
+        self.default["name"] = "fixture-21"
+        self.assertEqual(readings(), active)
+        plex["state"] = "idle"
+        paused = readings()
+        self.assertNotIn("Plex", paused)
+        self.assertNotIn("S/PDIF · PCM 5", paused)
+        self.assertIn(localized("Sortie optique S/PDIF", "S/PDIF optical output"), paused)
+        self.assertIn("Sound Blaster ZxR Optical Output", paused)
+        self.assertFalse(any("AC-3" in text for text in paused))
+        sink["state"] = "idle"
+        self.assertIn(localized("Aucun flux en lecture", "No streams playing"), readings())
+        sink["state"] = "running"
+        plex["state"] = "running"
+        self.assertEqual(readings(), active)
+        for item in self.graph:
+            if item["type"] == "Link":
+                item["info"]["input-node-id"] = 21
+        elsewhere = readings()
+        self.assertNotIn("Plex", elsewhere)
+        self.assertFalse(any("AC-3" in text for text in elsewhere))
+        for item in self.graph:
+            if item["type"] == "Link":
+                item["info"]["input-node-id"] = 25
+        self.pcm(5, "p", state="closed")
+        self.pcm(4, "p", "format: S32_LE\nchannels: 2\nrate: 48000\n", state="RUNNING")
+        sink["props"]["api.alsa.pcm.device"] = 4
+        for info in (sink, plex):
+            info["params"]["Format"] = [dict(mediaSubtype="raw", rate=48000, channels=2, format="S32LE")]
+        stereo = readings()
+        self.assertIn("S/PDIF · PCM 4", stereo)
+        self.assertIn(localized("Aucun · PCM stéréo", "None · stereo PCM"), stereo)
+        self.assertIn("Plex", stereo)
+        self.assertFalse(any("AC-3" in text for text in stereo))
+        self.assertIs(window.panels, panels)
+        self.handle.set.assert_not_called()
+        audio.CURRENT.get().enqueue.assert_not_called()
+
+    def test_dbpro_alias_ac3_pause_resume(self):
+        sink, plex = self.dbpro_ac3()
+        self.default["name"] = "fixture-21"
+        for paused in (False, True, False):
+            sink["state"] = plex["state"] = "idle" if paused else "running"
+            for item in self.graph:
+                if item["type"] == "Link":
+                    item["info"]["state"] = "paused" if paused else "active"
+            snap = self.observed()
+            self.assertEqual(snap.session.optical_node, 25)
+            self.assertEqual(snap.session.default_output, "analogique")
+            self.assertFalse(audio.optical_target(snap).pcm)
+            self.assertIsNone(audio.optical_level(snap))
+            self.assertEqual(audio.optical_active(snap.session), not paused)
+            if paused:
+                self.assertFalse(snap.session.applications)
+                del sink["props"]["api.alsa.pcm.device"]
+            else:
+                app, = snap.session.applications
+                self.assertEqual((app.title, app.destination), ("Plex", "Sound Blaster ZxR Optical Output"))
+                self.assertIsNone(app.target)
+                self.assertIsNone(app.percent)
+                self.assertEqual(snap.session.optical_format, "AC-3")
+
+    def test_dbpro_alias_rejects_conflicts(self):
+        sink, _ = self.dbpro_alias()
+        for key, value in (("api.alsa.path", "iec958_zxr:AE7"), ("api.alsa.pcm.device", 0),
+                           ("api.alsa.card", 1), ("device.profile.name", "stereo-fallback"),
+                           ("node.name", "alsa_output.pci-0000_08_00.0.optical_out")):
+            with self.subTest(key=key), patch.dict(sink["props"], {key: value}):
+                snap = self.observed()
+                self.assertIsNone(snap.session.optical_node)
+                self.assertIsNone(audio.optical_target(snap))
+        params = self.graph[0]["info"]["params"]
+        params["Profile"] = [params["EnumProfile"][0]]
+        self.assertIsNone(self.observed().session.optical_node)
+
+    def test_dbpro_alias_requires_live_passthrough_evidence(self):
+        sink, _ = self.dbpro_ac3()
+        # The ACP node may still advertise the PCM used when it was created.
+        sink["props"]["api.alsa.pcm.device"] = 4
+        self.assertTrue(audio.optical_active(self.observed().session))
+        with patch.dict(sink["params"]["Format"][0], rate=44100):
+            self.assertFalse(audio.optical_active(self.observed().session))
+        with patch.dict(sink["params"]["Format"][0], iec958Codec="DTS"):
+            self.assertEqual(self.observed().session.optical_format, "IEC958")
+        self.pcm(5, "p", "format: S16_LE\nchannels: 2\nrate: 48000\n", state="PAUSED")
+        snap = self.observed()
+        self.assertEqual(snap.session.optical_node, 25)
+        self.assertFalse(audio.optical_active(snap.session))
+        self.assertIsNone(audio.optical_level(snap))
+        self.assertIsNone(snap.session.applications[0].target)
+
+    def test_dbpro_alias_pcm5_never_arms_stereo(self):
+        sink, _ = self.dbpro_alias()
+        sink["props"]["api.alsa.pcm.device"] = 5
+        snap = self.observed()
+        self.assertFalse(audio.optical_target(snap).pcm)
+        self.assertIsNone(audio.optical_level(snap))
+        self.assertIsNone(snap.session.applications[0].target)
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_dbpro_alias_ac3_gtk_without_pcm_controls(self):
+        self.dbpro_ac3()
+        self.zxr5_identity()
+        self.control("Optical Out Playback Switch", mixer.TYPE_BOOLEAN, True)
+        app = Gtk.Application(application_id="org.openblaster.TestAC3", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1360, 900))
+        self.addCleanup(window.close)
+        with (patch.object(window.optical_meter, "start") as monitor, patch.object(window.playback_meter, "start"),
+              patch.object(window.meter, "start"), patch.object(window, "queue_request") as queue):
+            window.render(self.observed())
+            window.render(self.observed())
+            self.assertTrue(window.footer_optical.get_first_child().has_css_class("active"))
+            self.assertFalse(window.scale.get_sensitive())
+            self.assertFalse(window.mute.get_sensitive())
+            window.show_page("mixer")
+            for widget in descendants(window):
+                if widget.get_name() in ("audio-control-flux-volume-105", "audio-control-spdif-volume"):
+                    self.assertFalse(widget.is_sensitive())
+            window.show_page("playback")
+            self.assertEqual(window.path_view, "optical")
+            self.assertTrue(window.path_diagram.active)
+            stream, graph, pcm, _ = window.path_diagram.stages
+            self.assertIn("Plex", stream.get_tooltip_text())
+            self.assertIn("PCM 5", pcm.get_tooltip_text())
+            self.assertEqual(graph.bits.get_label(), "AC-3")
+            self.assertEqual(pcm.bits.get_label(), "AC-3")
+            self.assertIn("AC-3", window.optical_caption.get_label())
+            self.assertIsNone(window.optical_meter.requested)
+            monitor.assert_not_called()
+            queue.assert_not_called()
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_dbpro_selector_confirms_default_and_follows_pinned_plex(self):
+        self.dbpro_ac3()
+        self.default["name"] = "fixture-21"
+        app = Gtk.Application(application_id="org.openblaster.TestSPDIF", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1360, 900))
+        self.addCleanup(window.close)
+        writer = audio.CURRENT.get()
+
+        def send(_, revision, op, old, name, left, right):
+            self.assertEqual(op, audio.Operation.SET_DEFAULT)
+            self.assertEqual(name, "alsa_output.pci-0000_07_00.0.optical_out")
+            self.default["name"] = name
+
+        def run(operation, target, **kw):
+            snap, error = operation(target, **kw)
+            self.assertIsNone(error)
+            window.writing = window.switching = False
+            window.render(snap)
+
+        writer.enqueue.side_effect = send
+        with (patch.object(window, "worker", Mock()), patch.object(window, "start_worker", side_effect=run),
+              patch.object(Gtk, "AlertDialog") as dialog, patch.object(window, "sync_playback_meter")):
+            window.render(self.observed())
+            window.show_page("playback")
+            button = window.path_buttons["optical"]
+            self.assertFalse(button.is_sensitive())
+            window.render(self.observed())
+            self.assertTrue(button.is_sensitive())
+            self.assertTrue(window.path_buttons["analog"].has_css_class("capture-selected"))
+            self.assertEqual(window.path_view, "optical")
+            self.assertTrue(window.path_diagram.active)
+            self.assertFalse(any(isinstance(w, Gtk.Button) and w.get_label() ==
+                                 localized("Choisir S/PDIF", "Select S/PDIF") for w in descendants(window)))
+            for answer in (0, 1):
+                dialog.reset_mock()
+                button.emit("clicked")
+                dialog.return_value.choose.assert_called_once()
+                writer.enqueue.assert_not_called()
+                dialog.return_value.choose_finish.return_value = answer
+                dialog.return_value.choose.call_args.args[-1](dialog.return_value, Mock())
+                if not answer:
+                    self.assertEqual(window.snapshot.session.default_output, "analogique")
+            writer.enqueue.assert_called_once()
+            self.assertEqual(window.snapshot.session.default_output, "optique")
+            self.assertTrue(button.has_css_class("capture-selected"))
+            button.emit("clicked")
+            dialog.return_value.choose.assert_called_once()
+            self.handle.set.assert_not_called()
+
     def test_optical_firefox_volume_follows_actual_destination(self):
         self.optical_stream()
         self.default["name"] = "fixture-21"
@@ -3918,20 +4181,22 @@ class ZxrObservationTest(unittest.TestCase):
             self.assertEqual(window.scale.get_value(), 80)
             self.assertTrue(window.footer_optical.get_first_child().has_css_class("active"))
             window.show_page("playback")
-            window.path_buttons["optical"].emit("clicked")
+            self.assertEqual(window.path_view, "optical")
+            dialog.assert_not_called()
             queue.assert_not_called()
             pcm = window.path_diagram.stages[2]
             self.assertIn("PCM 4", pcm.get_tooltip_text())
             self.assertIn("S32_LE", pcm.get_tooltip_text())
             self.assertEqual(pcm.bits.get_label(), "32 b")
-            button = next(w for w in descendants(window)
-                          if isinstance(w, Gtk.Button) and w.get_label() == localized("Revenir à l’analogique", "Return to analog"))
+            button = window.path_buttons["analog"]
             self.assertTrue(button.is_sensitive())
             button.emit("clicked")
             closed = dialog.return_value.choose.call_args.args[-1]
             dialog.return_value.choose_finish.return_value = 0
             closed(dialog.return_value, Mock())
             queue.assert_not_called()
+            button.emit("clicked")
+            closed = dialog.return_value.choose.call_args.args[-1]
             self.default["name"] = "fixture-21"
             window.render(self.observed())
             dialog.return_value.choose_finish.return_value = 1
@@ -4064,8 +4329,7 @@ class ZxrObservationTest(unittest.TestCase):
         with (patch.object(window, "worker", Mock()), patch.object(window, "start_worker", side_effect=run),
               patch.object(Gtk, "AlertDialog") as dialog):
             window.show_page("playback")
-            back = next(w for w in descendants(window) if isinstance(w, Gtk.Button)
-                        and w.get_label() == localized("Revenir à l’analogique", "Return to analog"))
+            back = window.path_buttons["analog"]
             self.assertFalse(any(isinstance(key, tuple) and key[0] == "output" for _, key in window.setting_widgets))
             for button in (back, window.output_buttons["Enceintes"], window.output_buttons["Casque"]):
                 self.default["name"] = "fixture-25"
