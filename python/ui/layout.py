@@ -53,7 +53,9 @@ class Layout:
         columns = 2 if panel_width >= 2 * 384 + gap + 15 else 1
         record_columns = 3 if panel_width >= 1045 else (2 if panel_width >= 635 else 1)
         bar_width = workspace - 38
-        bar_columns = 3 if bar_width >= 960 else (2 if bar_width >= 480 else 1)
+        # Three equal zones need room for the unwrapped mode buttons
+        # and S/PDIF even with the wider DejaVu Sans metrics.
+        bar_columns = 3 if bar_width >= 1104 else (2 if bar_width >= 480 else 1)
         # Match the kit’s 340 px cap for the output buttons.
         bar_output_width = min(340, (bar_width - 24) // 3) if bar_columns == 3 else 0
         art_width = min(identity - (28 if identity < 180 else 44), 270)
@@ -70,6 +72,9 @@ class Layout:
 def prepare_window_layout(self, width, height):
     self.set_typography(width, height)
     self.apply_layout(Layout.for_window(width))
+    # Compact signal badges change CSS metrics. Prepare them before the
+    # style pass, just like the window typography.
+    self.reflow_signal_path(width)
 
 
 def sync_window_layout(self, width, height):

@@ -4,6 +4,16 @@
 
 ## English
 
+### Unreleased
+
+- **Sound controls.** Use `open-blaster --sound` for the standalone GTK4 window. The Cinnamon applet is deferred.
+- **Playback.** The speaker map shows animated waves for measured channel levels and highlights the channel under test. The signal path distinguishes an unidentified application from an idle or unconfirmed output.
+- **ZxR speaker tests.** Test stereo analog speakers on PCM 0 and RCA Direct on PCM 1. The test checks that the player consumed the audio blocks and distinguishes an interrupted test from a final check that could not confirm the output.
+- **ZxR mixer.** Select or deselect an input for metering without changing the default source. What U Hear and DBpro TOSLINK input support volume and mute on confirmed routes. TOSLINK requires a linked external stereo capture client. DBpro RCA remains read-only.
+- **Interface.** Keep mixer rows stable when streams change and improve layout when snapping the window. Reduce redraw work for the Scout dial with Cairo. Screen readers now identify the volume and mute targets, Help search and headphone PEQ fields.
+- **Audio reliability.** Release the AE-9 microphone monitor on cleanup even if the player pipe breaks. After a failed wait, confirm the previous meter reader has exited before starting a replacement.
+- **PipeWire.** Require client library version 1.6.2 or newer for builds, user installation and startup.
+
 ### 0.2.0-alpha.2
 
 - **Creative drivers.** Open Blaster accepts 3xHelix 0.15.1 and the 0.15.1-zxr1 fork on AE-7 and AE-9. AE-7 rate settings accept stable 0.x releases from 0.13.1. On standard AE-9, releases from 0.15.0 use the single ACP port and ALSA output readback.
@@ -101,6 +111,16 @@ This version includes the changes from the unpublished alpha.2, as well as the s
 - Use [GitHub Issues](https://github.com/s3boun3t/Open-Blaster/issues) for questions and bugs. Use the private channel for vulnerabilities once enabled. See [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).
 
 ## Français
+
+### À paraître
+
+- **Commandes Son.** La fenêtre GTK4 autonome reste accessible avec `open-blaster --sound`. L’applet Cinnamon est reportée.
+- **Lecture.** Le plan des enceintes anime les ondes selon le niveau mesuré sur chaque voie et indique la voie en cours de test. Le trajet du signal distingue une application inconnue, une sortie au repos et une sortie non confirmée.
+- **Tests d’enceintes ZxR.** Tester les enceintes en stéréo analogique sur PCM 0 et RCA Direct sur PCM 1. Le test vérifie que le lecteur a consommé les blocs audio et distingue une interruption d’une sortie non confirmée au contrôle final.
+- **Mélangeur ZxR.** Sélectionner ou désélectionner une entrée pour la mesure sans changer la source par défaut. Le volume et la sourdine de What U Hear et de l’entrée TOSLINK DBpro sont disponibles sur les trajets confirmés. TOSLINK exige une capture stéréo externe active. L’entrée RCA DBpro reste en lecture seule.
+- **Interface.** Stabilisation des fiches du Mélangeur lors des changements de flux et amélioration de l’ancrage de la fenêtre. Réduction du coût de rendu du cadran Scout avec Cairo. Les lecteurs d’écran identifient les cibles de volume et de sourdine, la recherche dans l’aide et les champs PEQ du casque.
+- **Fiabilité audio.** Arrêt du retour micro AE-9 activé par Open Blaster même si le tube du lecteur se rompt à la fermeture. Après une erreur d’attente, la fin de l’ancien lecteur de vumètre doit être confirmée avant son remplacement.
+- **PipeWire.** La compilation, l’installation utilisateur et le lancement exigent la bibliothèque cliente 1.6.2 ou ultérieure.
 
 ### 0.2.0-alpha.2
 

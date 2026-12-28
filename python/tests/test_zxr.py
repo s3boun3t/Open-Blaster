@@ -4,9 +4,13 @@ from contextlib import nullcontext
 from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import replace
+import fcntl
 import json
+import os
 import math
 import struct
+import time
+from threading import Event
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -2773,6 +2777,345 @@ class ZxrObservationTest(unittest.TestCase):
         self.handle.set.assert_not_called()
         audio.CURRENT.get().enqueue.assert_not_called()
 
+    def optical_client(self):
+        self.configured()
+        self.mint_route(False)
+        self.zxr5_identity()
+        params = self.graph[0]["info"]["params"]
+        params["Profile"][0]["name"] = "output:stereo-fallback+input:optical_in"
+        params["Route"] = params["Route"][:1]
+        self.graph[1]["info"]["props"]["device.profile.name"] = "stereo-fallback"
+        self.graph[2] = self.node(24, 3, capture=True, rate=48000)
+        source = self.graph[2]["info"]
+        source["props"].update({"device.profile.name": "optical_in", "card.profile.device": 7,
+                                "audio.position": "[ FL, FR ]"})
+        source["state"] = "running"
+        source["params"]["Format"][0].update(mediaSubtype="raw", position=["FL", "FR"])
+        source["params"]["Props"] = [dict(channelMap=["FL", "FR"], channelVolumes=[1., 1.],
+                                         mute=False, softMute=False, softVolumes=[1., 1.])]
+        self.graph[3]["metadata"].append(
+            {"subject": 0, "key": "default.audio.source", "value": {"name": "fixture-24"}})
+        self.pcm(3, "c", "format: S32_LE\nchannels: 2\nrate: 48000\n", state="RUNNING")
+        client = {"state": "running", "props": {"media.class": "Stream/Input/Audio", "object.serial": 140,
+                  "application.name": "pw-record"}, "params": {"Props": [dict(mute=False, channelMap=["FL", "FR"],
+                                                                              channelVolumes=[1., 1.])]}}
+        self.graph.append({"id": 40, "type": "PipeWire:Interface:Node", "info": client})
+        for i, channel in enumerate(("FL", "FR")):
+            left, right = 50 + 3*i, 51 + 3*i
+            for port, node in ((left, 24), (right, 40)):
+                self.graph.append({"id": port, "type": "PipeWire:Interface:Port",
+                                   "info": {"props": {"audio.channel": channel, "node.id": node}}})
+            self.graph.append({"id": right + 1, "type": "PipeWire:Interface:Link",
+                               "info": {"state": "active", "output-node-id": 24, "input-node-id": 40,
+                                        "output-port-id": left, "input-port-id": right}})
+        return source, client
+
+    def test_toslink_independent_node(self):
+        source, client = self.optical_client()
+        writer = audio.CURRENT.get()
+        props = source["params"]["Props"][0]
+        snap = self.observed()
+        target = snap.capture_target("optical")
+        self.assertIsNotNone(target)
+        meter = snap.capture_meter_target("optical")
+        self.assertIsNotNone(meter)
+        self.assertNotEqual(target, meter)
+        self.assertIsNone(snap.session.capture_apps[0].target)
+
+        def send(conn, revision, index, slot, *, gains, muted):
+            self.assertEqual((index, slot), (0, 7))
+            if gains is not None:
+                props.update(channelVolumes=list(gains))
+            else:
+                props.update(mute=muted)
+        writer.enqueue_mixer.side_effect = send
+        for key, value in (("volume", 99), ("volume", 100), ("mute", True), ("mute", False)):
+            basis = audio.level_readback(snap, target, key)
+            self.assertIsNotNone(basis)
+            snap, error = audio.change_capture(target, key=key, value=value, expected_level=basis)
+            self.assertIsNone(error)
+            self.assertEqual(writer.bound.call_args.args, (7, 24, 124, 20, target.binding.serial))
+            self.assertEqual(writer.watch_mixer.call_args.kwargs, dict(on_route=False, watch_links=True))
+            self.assertEqual(snap.capture_target("optical"), target)
+            self.assertEqual(snap.capture_meter_target("optical"), None if props["mute"] else meter)
+            self.assertEqual(audio.capture_level(snap, "optical")[int(key == "mute")], value)
+            self.assertIsNone(snap.session.capture_apps[0].target)
+        self.assertEqual(writer.enqueue_mixer.call_count, 4)
+        self.handle.set.assert_not_called()
+        writer.write_alsa_bound.assert_not_called()
+
+    def test_toslink_refusals(self):
+        source, client = self.optical_client()
+        snap = self.observed()
+        target = snap.capture_target("optical")
+        self.assertIsNotNone(target)
+        props = source["params"]["Props"][0]
+        for obj, change in ((client, dict(state="idle")), (client["props"], {"openblaster.meter": True}),
+                            (props, dict(softMute=True)), (props, dict(softVolumes=[1., .9])),
+                            (props, dict(channelMap=["FR", "FL"])), (props, dict(mute=None)),
+                            (source["props"], {"device.profile.name": "rear_line_in"}),
+                            (source["props"], {"card.profile.device": 0}),
+                            (source["params"]["Format"][0], dict(mediaSubtype="iec958")),
+                            (self.graph[-1]["info"], {"input-port-id": 51})):
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.assertIsNone(self.observed().capture_target("optical"))
+                self.assertIsNotNone(audio.change_capture(target, key="volume", value=40)[1])
+        with patch.dict(client, state="idle"):
+            gone = self.observed()
+        with patch.object(audio, "observe", side_effect=[snap, gone]):
+            self.assertIsNotNone(audio.change_capture(target, key="volume", value=99)[1])
+        with patch.dict(props, mute=True):
+            basis = audio.level_readback(snap, target, "volume")
+            self.assertIsNotNone(audio.change_capture(target, key="volume", value=99, expected_level=basis)[1])
+        for stale in (snap.capture_meter_target("optical"), replace(target, generation=8), replace(target, serial=99)):
+            self.assertIsNotNone(audio.change_capture(stale, key="mute", value=True)[1])
+        for key in ("balance", "default", "monitor", "mic_gain"):
+            self.assertFalse(audio.capture_session_controls(snap, "optical", key))
+            self.assertIsNotNone(audio.change_capture(target, key=key, value=1)[1])
+        self.pcm(3, "c")
+        self.assertIsNone(self.observed().capture_target("optical"))
+        audio.CURRENT.get().enqueue_mixer.assert_not_called()
+        self.handle.set.assert_not_called()
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_toslink_client_lifetime_and_controls(self):
+        source, client = self.optical_client()
+        external = self.graph[-7:]
+        props = source["params"]["Props"][0]
+        active = self.observed()
+        target = active.capture_target("optical")
+        del self.graph[-7:]
+        alone = self.observed()
+        self.assertIsNone(alone.capture_meter_target("optical"))
+        self.assertIsNone(alone.capture_target("optical"))
+        with patch.dict(source["params"], Format=[]):
+            negotiating = self.observed()
+            self.assertIsNone(negotiating.capture_target("optical"))
+            with patch.dict(source, state="suspended"):
+                self.pcm(3, "c")
+                idle = self.observed()
+        app = Gtk.Application(application_id="org.openblaster.TestToslinkClient",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1716, 961))
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+
+        def widget(name):
+            return next(node for node in descendants(window.grid) if node.get_name() == "audio-control-" + name)
+
+        with (patch.object(window, "worker", Mock()), patch.object(window, "queue_request") as queue,
+              patch.object(window.meter, "start") as measure, patch.object(window.playback_meter, "start"),
+              patch("overview.shutil.which", return_value="pw-record")):
+            window.render(idle)
+            window.show_page("mixer")
+            window.present()
+            panels = window.panels
+            scale = widget("capture-optical-volume")
+            mute = widget("capture-optical-mute")
+            self.assertFalse(scale.is_sensitive())
+            count = len(window.capture_widgets)
+            for _ in range(2):
+                window.render(negotiating)
+                window.render(active)
+                self.assertIs(window.panels, panels)
+                self.assertIs(scale, widget("capture-optical-volume"))
+                self.assertTrue(scale.is_sensitive())
+                self.assertTrue(mute.is_sensitive())
+                self.assertFalse(widget("flux-volume-140").is_sensitive())
+                self.assertFalse(widget("flux-mute-140").is_sensitive())
+                measure.assert_called_with(active.capture_meter_target("optical"))
+                window.render(alone)
+                self.assertFalse(scale.is_sensitive())
+                self.assertFalse(mute.is_sensitive())
+                self.assertIsNone(window.capture_monitor_target)
+                window.render(idle)
+                self.assertIs(window.panels, panels)
+                self.assertEqual(len(window.capture_widgets), count)
+            queue.assert_not_called()
+            window.render(active)
+            mute.emit("clicked")
+            queue.assert_called_once_with(target, capture_key="mute", value=True)
+            self.graph.extend(external)
+            self.pcm(3, "c", "format: S32_LE\nchannels: 2\nrate: 48000\n", state="RUNNING")
+            props.update(mute=True)
+            window.render(self.observed())
+            self.assertIsNone(window.capture_monitor_target)
+            self.assertTrue(mute.is_sensitive())
+            mute.emit("clicked")
+            queue.assert_called_with(target, capture_key="mute", value=False)
+            queue.reset_mock()
+            scale.set_value(99)
+            loop = GLib.MainLoop()
+            GLib.timeout_add(160, loop.quit)
+            loop.run()
+            queue.assert_called_once_with(target, capture_key="volume", value=99)
+            window.show_page("recording")
+            self.assertTrue(widget("capture-optical-mute").is_sensitive())
+            self.assertTrue(widget("capture-optical-volume").is_sensitive())
+            window.render(alone)
+            self.assertFalse(widget("capture-optical-volume").is_sensitive())
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_toslink_refused_unmute_requires_another_click(self):
+        source, client = self.optical_client()
+        props = source["params"]["Props"][0]
+        props["mute"] = True
+        app = Gtk.Application(application_id="org.openblaster.TestToslinkRefusal",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1716, 961))
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+        writer = audio.CURRENT.get()
+        message = audio.tr("Setting refused: stream, route, level or permissions changed.")
+        writer.enqueue_mixer.side_effect = audio.WriteRefused(message)
+        with (patch.object(window, "worker", Mock()), patch.object(window, "start_worker") as start,
+              patch.object(window.meter, "start") as measure, patch.object(window.playback_meter, "start"),
+              patch("overview.shutil.which", return_value="pw-record")):
+            window.render(self.observed())
+            window.show_page("mixer")
+            window.present()
+            button = next(v for v in descendants(window.grid)
+                          if v.get_name() == "audio-control-capture-optical-mute")
+
+            def unmute():
+                button.emit("clicked")
+                start.assert_called_once()
+                function, target = start.call_args.args
+                self.assertEqual(target, window.snapshot.capture_target("optical"))
+                self.assertEqual(start.call_args.kwargs["key"], "mute")
+                self.assertIs(start.call_args.kwargs["value"], False)
+                result = Future()
+                result.set_result(function(target, **start.call_args.kwargs))
+                start.reset_mock()
+                window.refreshed(result)
+
+            unmute()
+            window.render(self.observed())
+            self.assertTrue(window.session_status.get_visible())
+            self.assertEqual(window.session_status.get_opacity(), 1)
+            self.assertIn(message, window.session_status.get_label())
+            self.assertTrue(window.session_status.has_css_class("ob-error"))
+            self.assertTrue(button.is_sensitive())
+            self.assertTrue(button.has_css_class("capture-muted"))
+            start.assert_not_called()
+            measure.assert_not_called()
+            writer.enqueue_mixer.assert_called_once()
+            writer.enqueue_mixer.side_effect = lambda *args, gains, muted: props.update(mute=muted)
+            unmute()
+            self.assertIsNone(window.write_message)
+            self.assertFalse(window.session_status.has_css_class("ob-error"))
+            self.assertFalse(button.has_css_class("capture-muted"))
+            measure.assert_called_once_with(window.snapshot.capture_meter_target("optical"))
+            self.assertEqual(writer.enqueue_mixer.call_count, 2)
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_toslink_lists_grow_in_the_main_scroller(self):
+        source, _ = self.optical_client()
+        source["props"]["node.description"] = "Sound Blaster ZxR DBpro Optical Input"
+        snap = self.observed()
+        app = Gtk.Application(application_id="org.openblaster.TestToslinkRows",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1716, 961))
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+
+        def refresh(count, *, wait=True):
+            def rows(offset):
+                return tuple(replace(snap.session.capture_apps[0], title=f"Client {i}", serial=offset + i,
+                                     destination="ZxR" if offset == 200 else snap.capture_source("optical").title)
+                             for i in range(count))
+            session = replace(snap.session, applications=rows(200), capture_apps=rows(300))
+            window.render(replace(snap, session=session))
+            if not wait:
+                return
+            loop = GLib.MainLoop()
+            GLib.timeout_add(200, loop.quit)
+            loop.run()
+
+        with patch.object(window.meter, "start"), patch.object(window.playback_meter, "start"):
+            refresh(0)
+            window.show_page("mixer")
+            window.present()
+            refresh(0)
+            strips = window.mixer_strips
+            adjustment = window.scroll.get_vadjustment()
+            adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
+            anchor = None
+            heights = {}
+            for n in (0, 1, 2, 3, 1, 0):
+                refresh(n)
+                self.assertIs(strips, window.mixer_strips)
+                position = strips[4].compute_bounds(window)[1].get_y()
+                if anchor is None and adjustment.get_value() > window.panels[0].get_height():
+                    anchor = position
+                if anchor is not None:
+                    self.assertAlmostEqual(position, anchor, delta=1)
+                sizes = []
+                for panel in (window.panels[0], window.mixer_clients):
+                    self.assertFalse(any(isinstance(v, Gtk.ScrolledWindow) for v in descendants(panel)))
+                    sliders = [v for v in descendants(panel) if v.get_name().startswith("audio-control-flux-volume-")]
+                    self.assertEqual(len(sliders), n)
+                    for slider in sliders:
+                        self.assertFalse(slider.is_sensitive())
+                        self.assertGreater(slider.get_height(), 0)
+                        bounds = slider.compute_bounds(panel)[1]
+                        self.assertLessEqual(bounds.get_y() + bounds.get_height(), panel.get_height())
+                    sizes.append(panel.get_height())
+                self.assertEqual(heights.setdefault(n, sizes), sizes)
+            self.assertEqual(heights[0], heights[1])
+            for first, last in zip(heights[1], heights[3]):
+                self.assertGreater(last, first)
+
+            # Replace the panel twice before GTK can allocate the first replacement.
+            for last in (3, 1):
+                refresh(1)
+                adjustment.set_value(300)
+                refresh(1)
+                position = strips[4].compute_bounds(window)[1].get_y()
+                refresh(2, wait=False)
+                self.assertIsNotNone(window.mixer_offset)
+                self.assertEqual(window.panels[0].get_height(), 0)
+                window.restore_mixer_offset()
+                self.assertIsNotNone(window.mixer_offset)
+                refresh(last)
+                self.assertIsNone(window.mixer_offset)
+                self.assertAlmostEqual(strips[4].compute_bounds(window)[1].get_y(), position, delta=1)
+                self.assertEqual(window.panels[0].get_height(), heights[last][0])
+
+            adjustment.set_value(20)
+            refresh(2, wait=False)
+            refresh(3)
+            self.assertEqual(adjustment.get_value(), 20)
+
+            # Some compositors allocate while suspended, others only on restore.
+            refresh(1)
+            adjustment.set_value(450)
+            saved = adjustment.get_value()
+            surface = Mock()
+            surface.get_state.return_value = Gdk.ToplevelState.MINIMIZED
+            window.window_state_changed(surface)
+            refresh(2)
+            offset = window.mixer_offset
+            self.assertIsNotNone(offset)
+            refresh(3)
+            self.assertEqual(window.mixer_offset, offset)
+            surface.get_state.return_value = Gdk.ToplevelState(0)
+            window.window_state_changed(surface)
+            self.assertIsNone(window.mixer_offset)
+            self.assertEqual(adjustment.get_value(), saved + heights[3][0] - heights[1][0])
+
+            refresh(1)
+            adjustment.set_value(300)
+            refresh(2, wait=False)
+            refresh(3, wait=False)
+            self.assertIsNotNone(window.mixer_offset)
+            window.show_page("playback")
+            self.assertIsNone(window.mixer_offset)
+            self.assertEqual(adjustment.get_value(), 0)
+
     def direct_acm_fixture(self):
         self.configured()
         self.zxr5_identity()
@@ -3096,6 +3439,460 @@ class ZxrObservationTest(unittest.TestCase):
         props = self.graph[1]["info"]["params"]["Props"][0]
         props.update(softMute=False, channelVolumes=[.512, .125], softVolumes=[.512, .125])
         return route, props
+
+    def speaker_test_fixture(self, direct=True, *, running=True):
+        self.mint_route(direct)
+        self.values["Speaker Config"] = 0
+        self.control("Optical Out Mirror Switch", mixer.TYPE_BOOLEAN, False)
+        route = self.graph[0]["info"]["params"]["Route"][0]
+        route["props"] = {"mute": False}
+        node = self.graph[1]["info"]
+        node["params"]["Props"][0]["softMute"] = False
+        node["state"] = "running" if running else "suspended"
+        if running:
+            node["params"]["Format"][0].update(mediaSubtype="raw", position=["FL", "FR"])
+        else:
+            node["params"]["Format"] = []
+            self.pcm(int(direct), "p")
+            (self.root / "proc/asound/ZxR/pcm0p/sub0/status").write_text("closed")
+        self.pcm(int(not direct), "p")
+        if running:
+            self.pcm(int(direct), "p", "format: S32_LE\nchannels: 2\nrate: 48000\n",
+                     state="RUNNING\ntrigger_time: 12.30")
+        return self.observed()
+
+    def test_speaker_test_qualified_stereo_only(self):
+        self.configured()
+        self.zxr5_identity()
+        for direct in (True, False):
+            with self.subTest(direct=direct):
+                idle = self.speaker_test_fixture(direct, running=False)
+                self.assertEqual(audio.testable_channels(idle), ("FL", "FR"), audio.zxr_test_blocker(idle))
+                snap = self.speaker_test_fixture(direct)
+                self.assertEqual(audio.testable_channels(snap), ("FL", "FR"))
+                self.assertTrue(audio.channel_test_basis(snap))
+                for change in (dict(master_enabled=False), dict(pci_id="wrong"), dict(zxr_dma_state="busy"),
+                               dict(driver="0.14.1-zxr"), dict(requested_output="Casque"), dict(pcm_started=None),
+                               dict(pcm=(48000, 6)), dict(module_srcversion=None), dict(mixer_readable=False)):
+                    self.assertFalse(audio.testable_channels(replace(snap, card=replace(snap.card, **change))), change)
+                for change in (dict(default_output="optique"), dict(wireplumber_seen=False),
+                               dict(analog_node=23), dict(channels=6), dict(node_rate=44100)):
+                    self.assertFalse(audio.testable_channels(replace(snap, session=replace(snap.session, **change))), change)
+                self.assertFalse(audio.testable_channels(replace(snap, simulated=True)))
+                self.values["Optical Out Mirror Switch"] = True
+                self.assertFalse(audio.testable_channels(self.observed()))
+                self.values["Optical Out Mirror Switch"] = False
+                props = self.graph[1]["info"]["params"]["Props"][0]
+                for key, value in (("softMute", True), ("mute", True), ("channelVolumes", [0., .3]),
+                                   ("channelMap", ["FR", "FL"]), ("softVolumes", [1., 1.2])):
+                    with patch.dict(props, {key: value}):
+                        self.assertFalse(audio.testable_channels(self.observed()), key)
+                self.graph[1]["info"]["params"]["Format"][0]["position"] = ["FR", "FL"]
+                self.assertFalse(audio.testable_channels(self.observed()))
+                self.mint_route(direct, phones=True)
+                self.assertFalse(audio.testable_channels(self.observed()))
+
+    def speaker_pipe(self):
+        read_fd, write_fd = os.pipe()
+        reader = self.enterContext(os.fdopen(read_fd, "rb", buffering=0))
+        writer = self.enterContext(os.fdopen(write_fd, "wb", buffering=0))
+        fcntl.fcntl(write_fd, fcntl.F_SETPIPE_SZ, 4096)
+        return reader, writer
+
+    def test_speaker_stalled_pipe_never_announces_a_channel(self):
+        self.configured()
+        self.zxr5_identity()
+        snap = self.speaker_test_fixture()
+        ready = replace(snap, session=replace(snap.session, playback_active=True,
+                        ae9_test_links=("FL", "FR"), zxr_test_stream=(40, 140)))
+        reader, writer = self.speaker_pipe()
+        proc = Mock(stdin=writer)
+        proc.poll.return_value = None
+        proc.kill.side_effect = reader.close
+        started = []
+
+        def observe():
+            return ready if audio.TEST_TOKEN.get() else snap
+
+        with patch.object(audio, "observe", side_effect=observe), patch.object(audio.subprocess, "Popen",
+                                                                               return_value=proc):
+            _, error = audio.test_channels(snap.playback_target(), ("FL", "FR"), Event(), started.append,
+                                           expected=audio.channel_test_basis(snap))
+        self.assertTrue(error)
+        self.assertFalse(started)
+        proc.kill.assert_called_once()
+        self.assertTrue(proc.stdin.closed)
+
+    def test_speaker_rca_silent_gaps_do_not_consume_tone_frames(self):
+        self.configured()
+        self.zxr5_identity()
+        idle = self.speaker_test_fixture(running=False)
+        active = self.speaker_test_fixture()
+        ready = replace(active, session=replace(active.session, playback_active=True,
+                        ae9_test_links=("FL", "FR"), zxr_test_stream=(40, 140)))
+        reader, writer = self.speaker_pipe()
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.stdin.fileno.return_value = writer.fileno()
+        readings, played, progress = [], [], []
+
+        def observe():
+            if not audio.TEST_TOKEN.get():
+                return idle
+            readings.append(True)
+            if len(readings) == 1:
+                return idle
+            if len(readings) == 3:
+                # The 30 ms pause plus this valid read outlasts the previous 180 ms lease.
+                time.sleep(.16)
+            return ready
+
+        def write(data):
+            size = writer.write(data)
+            left, right = zip(*struct.iter_unpack("<hh", reader.read(size)))
+            played.append((any(left), any(right)))
+            return size
+
+        proc.stdin.write.side_effect = write
+        with patch.object(audio, "observe", side_effect=observe), patch.object(audio.subprocess, "Popen",
+                                                                               return_value=proc):
+            _, error = audio.test_channels(idle.playback_target(), ("FL", "FR"), Event(),
+                                           lambda ch: progress.append((ch, len(played))),
+                                           expected=audio.channel_test_basis(idle))
+        self.assertIsNone(error)
+        self.assertEqual([ch for ch, _ in progress], ["FL", "FR"])
+        self.assertEqual(played[0], (False, False))
+        self.assertEqual([pair for pair in played if any(pair)],
+                         [(True, False)] * 120 + [(False, True)] * 120)
+        for (_, end), pair in zip(progress, ((True, False), (False, True))):
+            self.assertIn(pair, played[:end])
+
+    def test_speaker_silent_start_and_continuous_guards(self):
+        self.configured()
+        self.zxr5_identity()
+        self.active_plex_192()
+        stream = next(o for o in self.graph if o["id"] == 40)["info"]
+        stream["props"].update({"node.dont-fallback": True, "node.dont-move": True,
+                                "node.dont-reconnect": True, "stream.dont-remix": True})
+        for row in self.graph:
+            if row["type"] == "Port":
+                row["info"]["props"]["node.id"] = 40 if row["id"] >= 60 else 21
+        stream["params"] = {"Format": [{"mediaSubtype": "raw", "format": "S16LE", "position": ["FL", "FR"],
+                                        "rate": 48000, "channels": 2}],
+                            "Props": [{"channelMap": ["FL", "FR"], "mute": False, "softMute": False,
+                                       "softVolumes": [1., 1.], "channelVolumes": [1., 1.]}]}
+        self.speaker_test_fixture()
+        token = audio.TEST_TOKEN.set("private")
+        stream["props"]["openblaster.test.token"] = "private"
+
+        def qualified():
+            session = self.observed().session
+            return session.zxr_test_stream and session.ae9_test_links == ("FL", "FR")
+
+        try:
+            self.assertTrue(qualified())
+            for key in ("node.dont-fallback", "node.dont-move", "node.dont-reconnect", "stream.dont-remix"):
+                with patch.dict(stream["props"], {key: False}):
+                    self.assertFalse(qualified())
+            with patch.dict(stream["params"]["Format"][0], position=["FR", "FL"]):
+                self.assertFalse(qualified())
+            port = next(o for o in self.graph if o["id"] == 60)["info"]["props"]
+            for change in ({"node.id": 21}, {"audio.channel": "FR"}):
+                with patch.dict(port, change):
+                    self.assertFalse(qualified())
+            link = next(o for o in self.graph if o["id"] == 71)["info"]
+            for change in ({"input-node-id": 25}, {"input-port-id": 50}, {"state": "paused"}):
+                with patch.dict(link, change):
+                    self.assertFalse(qualified())
+            self.graph.append({"id": 72, "type": "Link", "info": dict(link, state="paused")})
+            self.assertFalse(qualified())
+            self.graph.pop()
+        finally:
+            audio.TEST_TOKEN.reset(token)
+        writer = audio.CURRENT.get()
+        for scenario in ("pcm1", "pcm0", "generation", "pcm", "mute", "links", "cancel", "stop", "client",
+                         "unlinked", "level", "short", "late", "final-target", "final-pcm", "final-volume"):
+            with self.subTest(scenario=scenario):
+                direct = scenario != "pcm0"
+                snap = self.speaker_test_fixture(direct)
+                target = snap.playback_target()
+                cancel = Event()
+                proc = Mock()
+                proc.poll.return_value = None
+                started, blocks = [], []
+
+                def write(data):
+                    if scenario == "short" and any(data):
+                        return 1
+                    blocks.append(bytes(data))
+                    time.sleep(.004)
+                    return len(data)
+
+                _, pipe = self.speaker_pipe()
+                proc.stdin.fileno.return_value = pipe.fileno()
+                proc.stdin.write.side_effect = write
+
+                def observe():
+                    token = audio.TEST_TOKEN.get()
+                    if not token:
+                        if started and scenario == "final-pcm":
+                            return replace(snap, card=replace(snap.card, pcm_started=None))
+                        if started and scenario == "final-volume":
+                            return replace(snap, session=replace(snap.session, volume=(30, False)))
+                        return replace(snap, generation=8) if scenario == "final-target" and started else snap
+                    stream["props"]["openblaster.test.token"] = token
+                    current = self.observed()
+                    if scenario == "unlinked":
+                        if len(blocks) > 10:
+                            return replace(current, generation=9)
+                        return replace(current, session=replace(current.session, ae9_test_links=()))
+                    if not started:
+                        return current
+                    if scenario == "late":
+                        time.sleep(.19)
+                    if scenario == "level":
+                        return replace(current, session=replace(current.session, volume=(30, False)))
+                    if scenario == "generation":
+                        return replace(current, generation=8)
+                    if scenario == "pcm":
+                        return replace(current, card=replace(current.card, pcm_started="15.1"))
+                    if scenario == "mute":
+                        return replace(current, card=replace(current.card, master_enabled=False))
+                    if scenario == "links":
+                        return replace(current, session=replace(current.session, ae9_test_links=("FL",)))
+                    if scenario == "client":
+                        return replace(current, session=replace(current.session, zxr_test_stream=(40, 1000, ())))
+                    if scenario == "cancel":
+                        cancel.set()
+                    if scenario == "stop":
+                        writer.closing.is_set.return_value = True
+                    return current
+
+                with patch.object(audio, "observe", side_effect=observe), patch.object(audio.subprocess, "Popen",
+                                                                                     return_value=proc) as popen:
+                    _, error = audio.test_channels(target, ("FR",), cancel, started.append,
+                                                   expected=audio.channel_test_basis(snap))
+                writer.closing.is_set.return_value = False
+                if scenario in ("unlinked", "short"):
+                    self.assertTrue(error)
+                    if scenario == "unlinked":
+                        self.assertEqual(error, localized("Test annulé. Sortie ou réglages modifiés.",
+                                                          "Test canceled: output or settings changed."))
+                    self.assertFalse(started)
+                    self.assertFalse(any(any(b) for b in blocks))
+                    proc.kill.assert_called_once()
+                    continue
+                self.assertEqual(started, ["FR"], error)
+                reasons = {
+                    "generation": ("Test interrompu. Sortie ou réglages modifiés.",
+                                   "Test interrupted: output or settings changed."),
+                    "final-pcm": ("Test transmis. PCM non confirmé.", "Test sent. PCM unconfirmed."),
+                    "final-target": ("Test transmis. Sortie non confirmée.", "Test sent. Output unconfirmed."),
+                    "final-volume": ("Test transmis. Réglages modifiés.", "Test sent. Settings changed."),
+                    "late": ("Test interrompu. Contrôle au-delà de 180 ms.", "Test interrupted: check exceeded 180 ms."),
+                    "links": ("Test interrompu. Liaisons perdues.", "Test interrupted: channel links lost."),
+                }
+                if scenario in reasons:
+                    self.assertEqual(error, localized(*reasons[scenario]))
+                self.assertEqual(bool(error), scenario not in ("pcm1", "pcm0", "cancel", "stop"))
+                self.assertFalse(any(blocks[0]))
+                self.assertTrue(any(any(b) for b in blocks))
+                self.assertFalse(any(left for block in blocks for left, _ in struct.iter_unpack("<hh", block)))
+                args = popen.call_args.args[0]
+                self.assertEqual(args[args.index("--target") + 1], str(target.route.serial))
+                writer.bound.assert_called_with(7, 21, target.route.serial, 20, 120)
+                proc.kill.assert_called_once()
+                proc.wait.assert_called_once()
+                proc.stdin.close.assert_called_once()
+                self.assertIsNone(audio.TEST_TOKEN.get())
+        self.handle.set.assert_not_called()
+        writer.enqueue.assert_not_called()
+
+        with patch.object(audio.subprocess, "Popen") as popen:
+            for channels in (("LFE",), ("FR", "FR"), ()):
+                self.assertTrue(audio.test_channels(target, channels, Event(), Mock(),
+                                                    expected=audio.channel_test_basis(snap))[1])
+            self.assertTrue(audio.test_channels(target, ("FL",), Event(), Mock(), expected=("stale",))[1])
+            popen.assert_not_called()
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_speaker_rca_resumes_and_consent_follows_route(self):
+        self.configured()
+        self.zxr5_identity()
+        self.active_plex_192()
+        app = Gtk.Application(application_id="org.openblaster.TestZxrSpeakers", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        win = Overview(app, True, (1920, 1080))
+        self.addCleanup(win.close)
+        win.show_page("playback")
+        meter = win.playback_meter
+        with patch.object(meter, "start"), patch.object(win, "queue_request") as queue, \
+                patch.object(win, "choose_dialog") as dialog:
+            plan = None
+            for direct in (False, True, False):
+                snap = self.speaker_test_fixture(direct)
+                target = replace(snap.session.monitor, generation=snap.generation)
+                snap = replace(snap, session=replace(snap.session, monitor=target))
+                win.render(snap)
+                win.render(replace(snap))
+                if plan:
+                    self.assertIs(plan, win.channel_plan)
+                plan = win.channel_plan
+                self.assertEqual(win.available_channels(), ("FL", "FR"))
+                self.assertEqual(meter.requested, target)
+                meter.target = target
+                meter.levels = (-.01, -1.)
+                meter.sample_time = GLib.get_monotonic_time()
+                win.playback_meter_changed()
+                self.assertEqual(plan.room.levels, {"FL": -.01, "FR": -1.})
+                meter.target = replace(target, serial=99)
+                win.playback_meter_changed()
+                self.assertFalse(plan.room.levels)
+                if direct:
+                    plan.buttons["FR"].emit("clicked")
+                    prompt, accept = dialog.call_args.args
+                    self.assertEqual(prompt.get_default_button(), 0)
+                    answer = Mock()
+                    answer.choose_finish.return_value = 1
+                    win.deferred_snapshot = replace(snap, generation=8)
+                    accept(answer, None)
+                    queue.assert_not_called()
+                    win.deferred_snapshot = None
+                    plan.start.emit("clicked")
+                    dialog.call_args.args[1](answer, None)
+                    change = dict(channels=("FL", "FR"), mint_expected=audio.channel_test_basis(snap))
+                    queue.assert_called_once_with(snap.playback_target(), **change)
+                    self.assertFalse(win.refuse_ae9_request(snap, snap.playback_target(), change))
+                    cancel = win.test_cancel
+                    win.sync_channel_plan()
+                    self.assertEqual(plan.status.get_label(), localized("Préparation du test…", "Preparing test…"))
+                    self.assertTrue(plan.stop.get_visible() and plan.stop.is_sensitive())
+                    self.assertTrue(win.refuse_ae9_request(replace(snap, generation=8), snap.playback_target(), change))
+                    self.assertTrue(cancel.is_set())
+                    self.assertTrue(win.test_notice_timer)
+                    self.assertEqual(plan.status.get_label(), localized("Test annulé. Sortie ou réglages modifiés.",
+                                                                        "Test canceled: output or settings changed."))
+            surround = replace(snap, session=replace(snap.session, channels=6))
+            win.render(surround)
+            win.sync_channel_plan()
+            self.assertFalse(win.channel_plan.start.get_sensitive())
+            self.assertIn("5.1", win.channel_plan.status.get_label())
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_speaker_notice_without_plan_and_queued_stop(self):
+        self.configured()
+        self.zxr5_identity()
+        app = Gtk.Application(application_id="org.openblaster.TestZxrBanner", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        win = Overview(app, True, (1080, 780))
+        self.addCleanup(win.close)
+        win.show_page("playback")
+        snap = self.speaker_test_fixture()
+        lost = replace(snap, session=replace(snap.session, analog_node=None, playback_route=None))
+        message = localized("Test transmis. Sortie non confirmée.", "Test sent. Output unconfirmed.")
+        with patch.object(win.playback_meter, "start"), patch.object(win.commands, "worker", Mock()):
+            win.render(snap)
+            win.render(replace(snap))
+            win.test_cancel = Event()
+            win.writing = True
+            result = Future()
+            result.set_result((lost, message))
+            win.refreshed(result)
+            self.assertIsNone(win.channel_plan)
+            self.assertEqual(win.session_status.get_label(), message)
+            timer = win.test_notice_timer
+            self.assertTrue(timer)
+            win.render(replace(snap))
+            win.render(replace(snap))
+            self.assertEqual(win.session_status.get_label(), message)
+            self.assertEqual(win.test_notice_timer, timer)
+            win.write_message = "Independent error"
+            win.sync_controls()
+            self.assertEqual(win.session_status.get_label(), win.write_message)
+            GLib.source_remove(timer)
+            win.expire_test_notice()
+            self.assertEqual(win.session_status.get_label(), "Independent error")
+            win.write_message = None
+            win.test_cancel = Event()
+            win.request = (win.ready_target, {"channels": ("FL",)})
+            win.stop_channel_test()
+            self.assertIsNone(win.request)
+            self.assertTrue(win.test_notice_timer)
+            self.assertEqual(win.channel_plan.status.get_label(), localized("Test annulé.", "Test canceled."))
+            win.test_cancel = Event()
+            win.writing = True
+            win.show_page("overview")
+            win.show_page("playback")
+            win.refreshed(result)
+            self.assertFalse(win.test_notice_timer)
+            self.assertIsNone(win.write_message)
+            self.assertNotEqual(win.session_status.get_label(), message)
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_speaker_final_notice_is_scoped_to_the_test(self):
+        self.configured()
+        self.zxr5_identity()
+        app = Gtk.Application(application_id="org.openblaster.TestZxrNotice", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        win = Overview(app, True, (1080, 780))
+        self.addCleanup(win.close)
+        win.show_page("playback")
+        snap = self.speaker_test_fixture()
+        message = localized("Test transmis. PCM non confirmé.", "Test sent. PCM unconfirmed.")
+        with patch.object(win.playback_meter, "start"):
+            win.render(snap)
+            win.render(replace(snap))
+            win.test_cancel = Event()
+            win.writing = True
+            result = Future()
+            final = replace(snap, card=replace(snap.card, pcm_started=None))
+            result.set_result((final, message))
+            with patch.object(win.commands, "worker", Mock()):
+                win.refreshed(result)
+            self.assertFalse(win.available_channels())
+            self.assertEqual(win.channel_plan.status.get_label(), message)
+            self.assertIsNone(win.write_message)
+            timer = win.test_notice_timer
+            self.assertTrue(timer)
+            win.render(replace(snap))
+            self.assertEqual(win.test_notice_timer, timer)
+            win.render(replace(snap, generation=8))
+            self.assertIsNone(win.test_notice)
+            self.assertFalse(win.test_notice_timer)
+            win.set_test_notice(message)
+            win.show_page("overview")
+            self.assertIsNone(win.test_notice)
+            self.assertFalse(win.test_notice_timer)
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_speaker_pcm_release_keeps_grids_but_not_stale_targets(self):
+        self.configured()
+        self.zxr5_identity()
+        app = Gtk.Application(application_id="org.openblaster.TestZxrLayout", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        win = Overview(app, True, (1080, 780))
+        self.addCleanup(win.close)
+        win.show_page("playback")
+        with patch.object(win.playback_meter, "start"):
+            for direct in (True, False):
+                idle = self.speaker_test_fixture(direct, running=False)
+                running = self.speaker_test_fixture(direct)
+                win.render(idle)
+                win.render(replace(idle))
+                original = win.analog_parts
+                self.assertTrue(win.available_channels())
+                for snap in (running, idle):
+                    win.render(replace(snap))
+                    self.assertIs(win.analog_parts, original)
+                    self.assertIs(win.snapshot.card, snap.card)
+                    self.assertEqual(win.available_channels(), ("FL", "FR"))
+                changed = replace(idle, generation=idle.generation + 1)
+                win.render(changed)
+                self.assertIsNone(win.ready_target)
+                self.assertFalse(win.available_channels())
+                self.assertIsNot(win.analog_parts, original)
+                win.render(replace(changed))
+                self.assertEqual(win.ready_target, changed.playback_target())
 
     def test_rca_soft_mute(self):
         route, props = self.rca_mute_fixture()
@@ -5504,6 +6301,177 @@ class ZxrObservationTest(unittest.TestCase):
             {"channelMap": ["FL", "FR"], "channelVolumes": [1., 1.], "mute": False}]
         self.graph.append(node)
         return node["info"]
+
+    def qualified_mix(self):
+        info = self.configure_mix()
+        self.zxr5_identity()
+        self.mint_route(True)
+        self.graph[0]["info"]["params"]["Route"][1]["profile"] = 5
+        info["props"]["card.profile.device"] = 2
+        info["params"]["Props"][0].update(softMute=False, softVolumes=[1., 1.])
+        return info
+
+    def test_mix_node_only(self):
+        info = self.qualified_mix()
+        props = info["params"]["Props"][0]
+        writer = audio.CURRENT.get()
+        writer.mixer_balances = {}
+        snap = self.observed()
+        target = snap.capture_target("what_u_hear")
+        self.assertIsNotNone(target)
+        self.assertNotEqual(target, snap.capture_meter_target(target.source))
+
+        def send(connection, revision, index, slot, *, gains, muted):
+            self.assertEqual((index, slot), (0, 2))
+            if gains is not None:
+                props.update(channelVolumes=list(gains))
+            else:
+                props.update(mute=muted)
+        writer.enqueue_mixer.side_effect = send
+        for key, value in (("volume", 99), ("mute", True), ("volume", 0), ("mute", False), ("volume", 100)):
+            old = snap
+            snap, error = audio.change_capture(target, key=key, value=value,
+                                               expected_level=audio.level_readback(old, target, key))
+            self.assertIsNone(error)
+            self.assertEqual(audio.capture_level(snap, target.source)[int(key == "mute")], value)
+            self.assertEqual(old.capture_source("mic"), snap.capture_source("mic"))
+            self.assertEqual(snap.capture_target(target.source), target)
+            self.assertEqual(writer.bound.call_args.args, (7, 28, 128, 20, target.binding.serial))
+            self.assertEqual(writer.watch_mixer.call_args.kwargs, dict(on_route=False, watch_links=False))
+        self.assertEqual(writer.enqueue_mixer.call_count, 5)
+        self.handle.set.assert_not_called()
+        writer.write_alsa_bound.assert_not_called()
+
+    def test_mix_node_refusals(self):
+        info = self.qualified_mix()
+        snap = self.observed()
+        target = snap.capture_target("what_u_hear")
+        self.assertIsNotNone(target)
+        props = info["params"]["Props"][0]
+        for change in (dict(channelMap=["FR", "FL"]), dict(mute=0), dict(softMute=True),
+                       dict(softVolumes=[1]), dict(softVolumes=[True, True]), dict(softVolumes=[.5, 1.]),
+                       dict(channelVolumes=[1.1, 1.1], softVolumes=[1.1, 1.1])):
+            with self.subTest(change=change), patch.dict(props, change):
+                self.assertIsNone(self.observed().capture_target(target.source))
+                self.assertIsNotNone(audio.change_capture(target, key="volume", value=50)[1])
+        for change in ({"card.profile.device": 1}, {"device.profile.name": "other"},
+                       {"object.serial": 129}, {"node.name": "fixture-24"}):
+            with self.subTest(change=change), patch.dict(info["props"], change):
+                self.assertIsNotNone(audio.change_capture(target, key="mute", value=True)[1])
+        params = self.graph[0]["info"]["params"]
+        for routes in (None, params["Route"] + [dict(device=2, direction="Input", index=9, name="extra")]):
+            with patch.dict(params, Route=routes):
+                self.assertIsNone(self.observed().capture_target(target.source))
+        with patch.dict(info["params"], Format=[dict(rate=48000, channels=2, mediaSubtype="iec958",
+                                                    format="S32LE", position=["FL", "FR"])]):
+            self.assertIsNone(self.observed().capture_target(target.source))
+        with patch.dict(props, mute=True):
+            changed = self.observed()
+        with patch.object(audio, "observe", side_effect=[snap, changed]):
+            self.assertIsNotNone(audio.change_capture(target, key="volume", value=55)[1])
+        for key in ("balance", "mic_gain", "monitor", "default"):
+            self.assertFalse(audio.capture_session_controls(snap, target.source, key))
+            self.assertIsNotNone(audio.change_capture(target, key=key, value=1)[1])
+        with patch.dict(props, mute=True):
+            basis = audio.level_readback(snap, target, "volume")
+            self.assertIsNotNone(audio.change_capture(target, key="volume", value=55, expected_level=basis)[1])
+        for stale in (replace(target, generation=8), snap.capture_meter_target(target.source)):
+            self.assertIsNotNone(audio.change_capture(stale, key="volume", value=55)[1])
+        audio.CURRENT.get().enqueue_mixer.assert_not_called()
+        self.handle.set.assert_not_called()
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_mix_local_measurement_and_independent_fader(self):
+        info = self.qualified_mix()
+        props = info["params"]["Props"][0]
+        self.pcm(3, "c")
+        self.graph[3]["metadata"][-1]["value"]["name"] = "fixture-24"
+        app = Gtk.Application(application_id="org.openblaster.TestMixerSelect", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1080, 780))
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+        key = "what_u_hear"
+
+        def widget(name):
+            return next(node for node in descendants(window.grid)
+                        if node.get_name() == f"audio-control-capture-{key}-{name}")
+
+        def send(*args, gains, muted):
+            if gains is not None:
+                props.update(channelVolumes=list(gains))
+            else:
+                props.update(mute=muted)
+
+        def finish(operation, value):
+            loop = GLib.MainLoop()
+            GLib.timeout_add(160, loop.quit)
+            loop.run()
+            start.assert_called_once()
+            function, target = start.call_args.args
+            self.assertEqual((function, target), (audio.change_capture, window.snapshot.capture_target(key)))
+            self.assertEqual((start.call_args.kwargs["key"], start.call_args.kwargs["value"]), (operation, value))
+            result = Future()
+            result.set_result(function(target, **start.call_args.kwargs))
+            start.reset_mock()
+            window.refreshed(result)
+            self.assertIsNone(window.write_message)
+
+        audio.CURRENT.get().enqueue_mixer.side_effect = send
+        with (patch.object(window, "worker", Mock()), patch.object(window, "start_worker") as start,
+              patch.object(window, "save_preference"), patch.object(window.playback_meter, "start"),
+              patch.object(window.meter, "start") as measure, patch("overview.shutil.which", return_value="pw-record")):
+            window.render(self.observed())
+            window.show_page("mixer")
+            window.present()
+            panels = window.panels
+            button = window.capture_source_buttons[key]
+            scale = widget("volume")
+            for source in ("mic", "optical", key):
+                choice = window.capture_source_buttons[source]
+                if not window.mixer_selected(source):
+                    choice.emit("clicked")
+                self.assertTrue(choice.has_css_class("capture-selected"))
+                choice.emit("clicked")
+                self.assertFalse(choice.has_css_class("capture-selected"))
+                self.assertIsNone(window.capture_monitor_target)
+            start.assert_not_called()
+            button.emit("clicked")
+            measure.assert_called_with(window.snapshot.capture_meter_target(key))
+            info["state"] = "running"
+            info["params"]["Format"] = [dict(rate=48000, channels=2, mediaSubtype="raw",
+                                            format="S32LE", position=["FL", "FR"])]
+            self.pcm(2, "c", "format: S32_LE\nchannels: 2\nrate: 48000\n", state="RUNNING")
+            window.render(self.observed())
+            self.assertIs(window.panels, panels)
+            widget("mute").emit("clicked")
+            finish("mute", True)
+            self.assertIsNone(window.capture_monitor_target)
+            self.assertTrue(widget("mute").is_sensitive())
+            self.assertTrue(scale.is_sensitive())
+            widget("mute").emit("clicked")
+            finish("mute", False)
+            button.emit("clicked")
+            info["state"] = "suspended"
+            info["params"]["Format"] = []
+            self.pcm(2, "c")
+            window.render(self.observed())
+            self.assertIs(window.panels, panels)
+            self.assertIs(scale, widget("volume"))
+            scale.set_value(99)
+            finish("volume", 99)
+            self.assertEqual(window.snapshot.session.default_capture, "mic")
+            self.assertIsNone(window.capture_monitor_target)
+            window.show_page("recording")
+            self.assertEqual(widget("volume").get_value(), 99)
+            self.assertIsNone(window.capture_monitor_target)
+            window.capture_source_buttons[key].emit("clicked")
+            self.assertEqual(window.capture_monitor_target, window.snapshot.capture_meter_target(key))
+            props["softMute"] = True
+            window.render(self.observed())
+            self.assertFalse(widget("mute").is_sensitive())
+            self.assertFalse(widget("volume").is_sensitive())
+            self.handle.set.assert_not_called()
 
     @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
     def test_what_u_hear_explicit_meter(self):

@@ -79,6 +79,35 @@ class EffectsPageTest(TestCase):
             self.assertFalse(window.scout_key_pressed(None, Gdk.KEY_s, 39, modifiers))
             window.queue_request.assert_called_once()
 
+    def test_scout_cairo_background_follows_size_and_theme(self):
+        from gi.repository import Gsk
+        from test_gtk_resize import pump_until
+
+        window = self.window("RadarFace")
+        window.render(sample(True, True))
+        window.show_page("scout")
+        window.present()
+        radar = window.radar()
+        pump_until(lambda: radar.get_width() > 0)
+        if not isinstance(window.get_renderer(), Gsk.CairoRenderer) or window.get_surface().get_scale() != 1:
+            self.skipTest("Cairo at native scale required")
+        picture = radar.get_prev_sibling()
+        window.appearance.apply(window, "light")
+        face = picture.get_paintable()
+
+        def render(size):
+            snapshot = Gtk.Snapshot()
+            face.snapshot(snapshot, size, size)
+            return snapshot.to_node().get_texture()
+
+        first = render(184)
+        self.assertEqual(render(184), first)
+        self.assertEqual(render(200).get_width(), 200)
+        self.assertEqual(first.get_width(), 184)
+        window.appearance.apply(window, "dark")
+        face = picture.get_paintable()
+        self.assertNotEqual(render(184), first)
+
     def test_scout_radar_has_one_timer_and_releases_it_on_navigation(self):
         from overview import GLib
         from test_gtk_resize import pump_until

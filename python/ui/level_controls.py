@@ -15,7 +15,8 @@ V = Gtk.Orientation.VERTICAL
 
 
 def level_slider(self, parent, title, minimum, value, enabled, submit, vertical=False,
-                 focus_id=None, centered_readout=False, read=None, mute=None, read_disabled=False, maximum=100):
+                 focus_id=None, centered_readout=False, read=None, mute=None, read_disabled=False, maximum=100,
+                 accessible_name=None):
     suffix = " %" if maximum == 100 else f"/{maximum}"
     reading = label(tr("Unavailable") if value is None else f"{value}{suffix}", "ob-subtle")
     if value is not None or vertical:
@@ -52,7 +53,7 @@ def level_slider(self, parent, title, minimum, value, enabled, submit, vertical=
         scale.add_css_class("mixer-fader")
     scale.set_draw_value(False)
     scale.set_value(value if value is not None else 0)
-    scale.update_property([Gtk.AccessibleProperty.LABEL], [title])
+    scale.update_property([Gtk.AccessibleProperty.LABEL], [accessible_name or title])
     if mute:
         row = box(H, 6, "volume-with-mute")
         if vertical:

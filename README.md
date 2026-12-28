@@ -4,7 +4,7 @@
 
 Open Blaster is a free and open-source audio manager for Creative Sound Blaster cards on Linux. It builds on the proven logic of [SbAe9-SBC](https://github.com/3xHelix/SbAe9-SBC) and [SbAe9-Kit](https://github.com/3xHelix/SbAe9-Kit), with a native GTK4 interface and adaptations for the Linux desktop.
 
-**0.2.0-alpha.2** · [Downloads](#install-or-try) · [What’s new](CHANGELOG.md#english)
+**0.2.0-alpha.2** · [Downloads](#install-or-try) · [Unreleased changes](CHANGELOG.md#unreleased)
 
 ## Project vision
 
@@ -16,11 +16,11 @@ Open Blaster is a free and open-source audio manager for Creative Sound Blaster 
 ## Features
 
 - Overview of the card, connectors, live levels and applications playing audio.
-- Playback: headphones or speakers, stereo and multichannel layouts depending on the model, audio settings, calibration and channel tests where available.
+- Playback: headphones or speakers, stereo and multichannel layouts depending on the model, audio settings, calibration and channel tests where available. Animated waves on the speaker map follow the measured level of each channel.
 - Recording: input selection, levels, meters and microphone effects according to card capabilities.
 - Mixer: volume and mute for applications and confirmed routes. Identified system notification sounds are not shown as playback applications.
 - Equalizer, SBX effects, Scout Mode and optical encoder according to the driver and active mode. Unavailable controls are disabled.
-- Diagnostics, hardware-free demo mode, English and French interface, light and dark themes. See [what is new in 0.2.0-alpha.2](CHANGELOG.md#english).
+- Diagnostics, hardware-free demo mode, English and French interface, light and dark themes. These features describe the development branch. See the [0.2.0-alpha.2 release notes](CHANGELOG.md#020-alpha2).
 
 ## Screenshots
 
@@ -45,6 +45,8 @@ Open Blaster accepts 3xHelix 0.15.1 and the 0.15.1-zxr1 fork on AE-7 and AE-9. T
 
 In ZxR Direct mode, ACM headphones and RCA speakers share the software volume. Switching requires an ACP profile exposing both ports. A blue halo indicates an active route with uncertain jack detection. A compatible Sound Core3D driver, the actual ALSA controls and a matching PipeWire/WirePlumber route determine what is available. The driver is installed separately. The native Linux CA0132 driver is outside the supported scope. Historical hardware checks do not constitute full qualification of this candidate. On the AE-9, DSP and SBX require a compatible 48 or 96 kHz PCM. A 44.1 kHz PCM previously opened in Direct mode may need to close and reopen before processing can be confirmed. No clock change is made without a separately confirmed request.
 
+On the ZxR, speaker tests cover analog stereo on PCM 0 and RCA Direct on PCM 1. Volume and mute are available for What U Hear and DBpro TOSLINK input when the route is confirmed. TOSLINK requires an external application capturing stereo audio. DBpro RCA input remains read-only.
+
 ## Install or try
 
 [open-blaster_0.2.0.alpha.2_amd64.deb](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.2/open-blaster_0.2.0.alpha.2_amd64.deb) · [SHA256SUMS](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.2/SHA256SUMS)
@@ -62,7 +64,7 @@ Install a compatible Sound Core3D driver separately. Demo mode requires no card.
 
 ### Build from source
 
-Build with Meson 1.10 or later and ninja-build. Use system Python 3.14 or newer with PyGObject, GTK4 typelibs, Pillow, Cairo bindings and libasound. Install PipeWire client tools (`pw-dump`, `pw-config`, `pw-record`) and WirePlumber (`wpctl`) for session observation and metering. See [build instructions](BUILD.md) for the C transport, French catalog and test dependencies.
+Build with Meson 1.10 or later and ninja-build. Use system Python 3.14 or newer with PyGObject, GTK4 typelibs, Pillow, Cairo bindings and libasound. The PipeWire client library must be version 1.6.2 or newer. Install PipeWire client tools (`pw-dump`, `pw-config`, `pw-record`) and WirePlumber (`wpctl`) for session observation and metering. See [build instructions](BUILD.md) for the C transport, French catalog and test dependencies.
 
 ```sh
 CC=gcc meson setup work/meson-release --wrap-mode=nodownload
@@ -78,6 +80,10 @@ The checkout launcher verifies the release stage before starting. Set `OPENBLAST
 `--demo` starts with a simulated AE-9. In **Settings → Card and routing → Simulated card**, choose ZxR, AE-7 or AE-9 to update the entire interface immediately. The choice lasts until you close the window. Demo mode leaves audio hardware, the audio session and saved preferences untouched. `--demo --releve` always reports the initial AE-9 scenario.
 
 Use the [user installer and uninstaller](BUILD.md#user-installation-and-removal) for an installation without administrator privileges. The [Debian build](BUILD.md#debian-package) produces a native `.deb` outside the source snapshot.
+
+### Standalone sound controls
+
+Run `open-blaster --sound` for the GTK4 window or `open-blaster --sound --demo` for a simulation. If you tested the Cinnamon applet, remove Open Blaster from the panel in **Applets** with **−** before upgrading.
 
 ## Controls and reports
 

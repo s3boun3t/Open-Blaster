@@ -52,6 +52,7 @@ def render_help(self, *, panel):
     field.set_hexpand(True)
     field.append(label(tr("Search help"), "ob-value"))
     search = Gtk.SearchEntry(placeholder_text=tr("E.g. Direct, 48 V, game profile, AE-7"), width_chars=14)
+    search.update_property([Gtk.AccessibleProperty.LABEL], [tr("Search help")])
     search.add_css_class("help-search")
     field.append(search)
     toolbar = box(H, 8)

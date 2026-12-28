@@ -144,6 +144,73 @@ class PlaybackMeterRecoveryTest(unittest.TestCase):
         self.assertIsNotNone(callback)
         callback(process, None)
 
+    def fail_wait(self, process):
+        process.wait_finish.side_effect = [GLib.Error("wait failed"), True]
+        with self.assertLogs(recording_meter.LOG, level="WARNING"):
+            self.reap(process)
+        self.assertEqual(process.wait_async.call_count, 2)
+        self.spawn.assert_called_once()
+        self.assertIs(self.meter.retiring, process)
+
+    def test_failed_wait_requires_proof_before_latest_playback(self):
+        first, last = Mock(), Mock()
+        self.spawn.side_effect = (first, last)
+        self.meter.follow(self.target)
+        self.receive(first, b"")
+        self.retry()
+        self.fail_wait(first)
+        fresh = replace(self.target, generation=9)
+        self.meter.follow(fresh)
+        self.spawn.assert_called_once()
+        self.reap(first)
+        self.assertIs(self.meter.process, last)
+        self.assertEqual(self.meter.target, fresh)
+        self.assertEqual(len(self.timers), 1)
+
+    def test_second_wait_is_bounded_and_unconfirmed_exit_blocks_replacement(self):
+        first = self.spawn.return_value
+        self.meter.follow(self.target)
+        self.meter.follow(replace(self.target, serial=124))
+        self.fail_wait(first)
+        cancel = first.wait_async.call_args.args[0]
+        self.assertFalse(cancel.is_cancelled())
+        _, expire = self.timers.popitem()
+        self.assertFalse(expire())
+        self.assertTrue(cancel.is_cancelled())
+        first.wait_finish.side_effect = GLib.Error("cancelled")
+        with self.assertLogs(recording_meter.LOG, level="WARNING"):
+            self.reap(first)
+        self.meter.follow(replace(self.target, serial=125))
+        self.assertEqual(first.wait_async.call_count, 2)
+        self.spawn.assert_called_once()
+        self.assertFalse(self.timers)
+
+    def test_close_during_second_wait_prevents_restart(self):
+        first = self.spawn.return_value
+        self.meter.follow(self.target)
+        self.meter.follow(replace(self.target, serial=124))
+        self.fail_wait(first)
+        self.meter.close()
+        self.reap(first)
+        self.spawn.assert_called_once()
+        self.assertFalse(self.timers)
+
+    def test_capture_after_failed_wait_requires_fresh_start_and_token(self):
+        first, last = Mock(), Mock()
+        self.spawn.side_effect = (first, last)
+        target = recording_meter.CaptureTarget("AE9", "pci", "mic", 42, 123, model="ae9")
+        self.meter.start(target)
+        token = self.meter.capture_token
+        self.meter.stop()
+        self.fail_wait(first)
+        self.reap(first)
+        self.spawn.assert_called_once()
+        self.assertIsNone(self.meter.capture_token)
+        self.meter.start(target)
+        self.assertIs(self.meter.process, last)
+        self.assertNotEqual(token, self.meter.capture_token)
+        self.assertFalse(self.meter.capture_verified)
+
     def test_retirement_coalesces_follow_and_stop_or_close_cancels(self):
         first, last = Mock(), Mock()
         self.spawn.side_effect = (first, last)

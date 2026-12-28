@@ -299,6 +299,9 @@ class Session:
     ae9_defaults: tuple[tuple[str | None, ...], ...] = ()
     ae9_capture_readers: tuple[tuple[str, tuple[int, int] | bool | None], ...] = ()
     zxr_profile_name: str | None = None
+    zxr_test_levels: tuple[float, ...] = ()
+    zxr_test_format: bool = False
+    zxr_test_stream: tuple = ()
 
 
 @dataclass(frozen=True)

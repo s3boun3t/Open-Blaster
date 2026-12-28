@@ -29,8 +29,9 @@ def read_preferences(path, *, themes, meter_rates, pages, scout_modifiers, scout
         value = data.get(key)
         if not isinstance(value, str) or value not in choices:
             data.pop(key, None)
-    if type(data.get("scout_shortcut")) is not bool:
-        data.pop("scout_shortcut", None)
+    for key in ("scout_shortcut", "sound_applet_offer"):
+        if type(data.get(key)) is not bool:
+            data.pop(key, None)
     return data
 
 def load_preferences(read):

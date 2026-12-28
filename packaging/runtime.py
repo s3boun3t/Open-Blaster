@@ -15,6 +15,9 @@ APP_ID = "org.openblaster.OpenBlaster"
 DEBIAN_VERSION = (ROOT / "VERSION").read_text(encoding="ascii").strip().replace("-", "~", 1)
 ICON = Path(f"icons/hicolor/128x128/apps/{APP_ID}.png")
 DESKTOP = Path(f"applications/{APP_ID}.desktop")
+# Legacy paths for verifying and retiring files owned by an older installation.
+APPLET = Path("cinnamon/applets/son@openblaster")
+APPLET_FILES = ("metadata.json", "applet.js", "icon.png")
 ARTWORK = "work/sb-ui-kit-v19.5/kit/assets"
 
 
@@ -24,6 +27,9 @@ def runtime_dependencies():
         raise ValueError(f"Missing PipeWire/WirePlumber tools: {', '.join(missing)}")
     subprocess.run([sys.executable, "-B", "-c", """
 import ctypes
+import sys
+sys.path.insert(0, sys.argv[1])
+from pipewire_native import require_pipewire
 import cairo
 import gi
 import PIL
@@ -32,8 +38,11 @@ from gi.repository import Gtk
 if (Gtk.get_major_version(), Gtk.get_minor_version()) < (4, 22):
     raise SystemExit("GTK 4.22 or newer is required for this alpha installer")
 ctypes.CDLL("libasound.so.2")
-ctypes.CDLL("libpipewire-0.3.so.0")
-"""], check=True)
+try:
+    require_pipewire()
+except OSError as error:
+    raise SystemExit(str(error)) from error
+""", str(ROOT / "python")], check=True)
 
 
 def runtime_paths():

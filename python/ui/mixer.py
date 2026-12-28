@@ -42,18 +42,47 @@ def render_applications(self, snapshot, *, capture=False, panel, stat, applicati
     applications = panel(tr("Connected application") if capture else "Applications en lecture",
                          template=self.page == "mixer" or (self.page == "overview" and not capture))
     entries = snapshot.session.capture_apps if capture else displayed_playback_applications(snapshot.session)
+    optical = (self.page == "mixer" and snapshot.card and snapshot.card.key == "zxr"
+               and snapshot.capture_source("optical"))
+    # On a stream change we already know the available width. Use it for
+    # the first allocation instead of briefly stacking every cell vertically.
+    width = 0
+    # The strips are cleared before a full rebuild. Only reuse a panel
+    # from the current mixer, including layouts without optical input.
+    if self.page == "mixer" and self.mixer_strips:
+        previous = self.mixer_clients if capture else self.panels[0]
+    else:
+        previous = None
+    if previous is not None:
+        # A burst can replace a row again before its first allocation.
+        width = previous.get_width() or previous.initial_row_width
+    applications.initial_row_width = width
+
+    def client_row(info, controls):
+        group = self.detail_grid((info, controls), ((390, 2),), (1, 1), initial_width=width)
+        group.add_css_class("mixer-app-row")
+        return group
+
     if not entries:
-        applications.append(label(tr("No playback stream observed") if snapshot.session
-                                  else tr("PipeWire session unavailable"), "ob-subtle"))
+        text = tr("No external client") if capture else tr("No playback stream observed")
+        if optical:
+            # Use the same typography, wrapping width and padding as a client.
+            # The full source name may take two lines on narrower panels.
+            info = box(V, 4)
+            info.append(stat(tr("State"), text))
+            info.append(stat(tr("Input"), optical.title) if capture else stat("", "", translate_title=False))
+            applications.append(client_row(info, box(V)))
+        else:
+            applications.append(label(text if snapshot.session else tr("PipeWire session unavailable"), "ob-subtle"))
         return applications
     rows = []
     for index, entry in enumerate(entries):
         identity = box(H, 8)
         identity.append(application_image(entry, 28))
         detail = (tr("Source · {rate}").format(rate=rate_text(entry.rate))
-                  if entry.rate else tr("Sample rate not observed"))
-        if entry.media_name and entry.media_name != entry.title and sum(
-                item.title == entry.title for item in entries) > 1:
+                  if entry.rate else tr("Unknown sample rate") if optical else tr("Sample rate not observed"))
+        repeated = sum(item.title == entry.title for item in entries) > 1
+        if entry.media_name and entry.media_name != entry.title and repeated:
             detail = f"{entry.media_name} · {detail}"
         if sum((item.title, item.media_name, item.rate, item.destination) ==
                (entry.title, entry.media_name, entry.rate, entry.destination) for item in entries) > 1:
@@ -86,7 +115,11 @@ def render_applications(self, snapshot, *, capture=False, panel, stat, applicati
             if stream and stream.muted is not None:
                 self.queue_request(stream.target, application="mute", value=not stream.muted)
 
-        mute = self.mute_button(toggle, "application")
+        name = (tr("Stream {number} · {description}").format(number=index + 1, description=entry.title)
+                if repeated else entry.title)
+        direction = tr("Recording") if capture else tr("Playback")
+        context = f"{direction} · {name}"
+        mute = self.mute_button(toggle, "application", context=context)
         mute.set_name(f"audio-control-flux-mute-{serial}")
         self.capture_widgets.append((mute, lambda snap, lookup=current, observed_mute=entry.muted is not None: bool(lookup(snap) and observed_mute)))
         self.live_updates.append(lambda snap, button=mute, lookup=observed: self.set_mute_icon(
@@ -95,15 +128,14 @@ def render_applications(self, snapshot, *, capture=False, panel, stat, applicati
                           lambda snap, lookup=current, supported=bool(entry.volumes) and (capture or entry.muted is not None):
                               bool(supported and lookup(snap)),
                           submit, focus_id=f"flux-volume-{serial}",
+                          accessible_name=f"{tr('Application volume')} · {context}",
                           mute=mute, read_disabled=True, read=lambda snap, lookup=observed:
                           stream.percent if (stream := lookup(snap)) else None)
         info = box(V, 4)
         info.append(identity)
         info.append(route)
-        group = self.detail_grid((info, knobs), ((390, 2),), (1, 1))
-        group.add_css_class("mixer-app-row")
-        rows.append(group)
-    applications.append(self.detail_grid(rows, ((1450, 2),)))
+        rows.append(client_row(info, knobs))
+    applications.append(self.detail_grid(rows, ((1450, 2),), initial_width=width))
     return applications
 
 
@@ -176,7 +208,10 @@ def align_mixer_strips(strips):
         content = round(bounds.get_height()) - strip.get_height()
         child = strip.get_first_child()
         while child is not None:
-            content += child.measure(V, strip.get_width())[1]
+            # Instrument requests may already reflect the new window size
+            # while the strip still has its previous, narrower allocation.
+            width = max(strip.get_width(), child.measure(H, -1)[0])
+            content += child.measure(V, width)[1]
             child = child.get_next_sibling()
             if child is not None:
                 content += strip.get_spacing()
@@ -199,7 +234,14 @@ def mixer_capture_strip(self, snapshot, key, title, panel, *, stat, meter_displa
     instrument = self.mixer_instrument()
     slider = box(V, 4)
     scale = self.capture_slider(slider, "Volume", "volume", 0, level[0] if level else None,
-                               source=key, vertical=True)
+                               source=key, vertical=True, mute_context=title)
+    scale.update_property([Gtk.AccessibleProperty.LABEL], [f"Volume · {title}"])
+    if zxr and key in ("what_u_hear", "optical"):
+        def update_access(snap):
+            tooltip = None if snap.capture_target(key) else tr("Read-only session volume")
+            if slider.get_tooltip_text() != tooltip:
+                slider.set_tooltip_text(tooltip)
+        self.live_updates.append(update_access)
     instrument.append(slider)
     meter = meter_display(self.capture_names(snapshot, key, vertical=True), drawing_available, vertical=True)
     instrument.append(meter)
@@ -209,19 +251,33 @@ def mixer_capture_strip(self, snapshot, key, title, panel, *, stat, meter_displa
     self.capture_summaries.append((key, meter, measure_state))
     strip.append(measure_state)
 
-    caption = label(tr("Selected") if key == self.capture_key
-                    else _p("select a source", "Select") if zxr else tr("Select input"))
+    caption = label("")
     caption.set_xalign(.5)
     select = Gtk.Button(child=caption, valign=Gtk.Align.END, vexpand=True)
-    select.update_property([Gtk.AccessibleProperty.LABEL], [
-        f"{title} · {tr("selected") if key == self.capture_key else tr("select")}",
-    ])
     select.add_css_class("playback-button")
     select.add_css_class("capture-choice")
-    if key == self.capture_key:
-        select.add_css_class("capture-selected")
     select.set_sensitive(bool(name or zxr and key in snapshot.card.capture_formats))
-    if snapshot.card and snapshot.card.key == "ae9":
+
+    def update_selection(snap):
+        selected = self.mixer_selected(key)
+        if zxr and key != "line":
+            text = tr("Deselect") if selected else _p("select a source", "Select")
+        else:
+            text = tr("Selected") if selected else _p("select a source", "Select") if zxr else tr("Select input")
+        if caption.get_label() == text:
+            return
+        caption.set_label(text)
+        select.update_property([Gtk.AccessibleProperty.LABEL], [f"{title} · {text}"])
+        select.update_state([Gtk.AccessibleState.PRESSED], [
+            int(Gtk.AccessibleTristate.TRUE if selected else Gtk.AccessibleTristate.FALSE),
+        ])
+        if selected:
+            select.add_css_class("capture-selected")
+        else:
+            select.remove_css_class("capture-selected")
+
+    self.live_updates.append(update_selection)
+    if zxr or snapshot.card and snapshot.card.key == "ae9":
         def update_format(snap):
             _, _, encoding, _, _ = self.capture_display(snap, key)
             tooltip = tr("PCM format: {format}").format(format=encoding) if encoding else None
@@ -240,6 +296,9 @@ def render_mixer(self, snapshot):
     applications = self.bound_panel(self.render_applications, snapshot)
     playback = self.bound_panel(self.render_mixer_playback, snapshot)
     rec = self.bound_panel(self.render_mixer_capture, snapshot)
+    if snapshot.card and snapshot.card.key == "zxr" and snapshot.capture_source("optical"):
+        self.mixer_clients = self.bound_panel(self.render_capture_clients, snapshot)
+        rec.append(self.mixer_clients)
     channels = self.bound_panel(self.render_mixer_channels, snapshot)
     if snapshot.card and snapshot.card.key == "zxr" and "monitor" in snapshot.card.capture_settings:
         return applications, playback, rec, channels, self.render_mixer_listen(snapshot)
@@ -265,18 +324,22 @@ def render_mixer_playback(self, snapshot, *, panel, stat, selected_output, meter
         if target and target == self.ready_target:
             self.toggle_analog_mute()
 
-    mute = self.mute_button(mute_master, "sortie")
+    mute = self.mute_button(mute_master, "sortie", context=tr("Analog"))
     mute.set_name("audio-control-sortie-mute")
     self.capture_widgets.append((mute, lambda snap: bool(
         target and target == self.ready_target and target.mute and audio.route_binding(target))))
     self.live_updates.append(lambda snap: self.set_mute_icon(
         mute, level[1] if (level := audio.playback_level(snap)) else None, "sortie"))
-    scale = self.level_slider(slider, tr("Software volume") if audio.uses_pcm1(snapshot)
-                      else tr("ALSA volume for the requested output") if (
-                          card and card.key == "ae9" and not audio.ae9_session_level(snapshot))
-                      else tr("ALSA master") if card and card.key == "zxr" else "Volume",
-                      0, volume[0] if volume else None, bool(target and target.volume and audio.route_binding(target)),
+    title = (tr("Software volume") if audio.uses_pcm1(snapshot)
+             else tr("ALSA volume for the requested output") if (
+                 card and card.key == "ae9" and not audio.ae9_session_level(snapshot))
+             else tr("ALSA master") if card and card.key == "zxr" else "Volume")
+    scale = self.level_slider(slider, title,
+                      0, volume[0] if volume else None,
+                      lambda snap: bool(target and target.volume and audio.route_binding(target)
+                                        and (target.model != "zxr" or target == self.ready_target)),
                       master, vertical=True, focus_id="sortie-volume", mute=mute, read_disabled=True,
+                      accessible_name=f"{tr('Analog')} · {title}",
                       read=lambda snap: level[0] if (level := audio.playback_level(snap)) else None)
     self.master_mixer_scale = scale
     instrument.append(slider)
@@ -309,7 +372,7 @@ def render_mixer_playback(self, snapshot, *, panel, stat, selected_output, meter
     optical.append(optical_heading)
     optical_instrument = self.mixer_instrument()
     optical_slider = box(V, 4)
-    optical_mute = self.mute_button(self.toggle_optical_mute, "sortie")
+    optical_mute = self.mute_button(self.toggle_optical_mute, "sortie", context="S/PDIF")
     optical_mute.set_name("audio-control-spdif-mute")
     self.capture_widgets.append((optical_mute, self.optical_mute_available))
     self.live_updates.append(lambda snap: self.set_mute_icon(
@@ -325,6 +388,7 @@ def render_mixer_playback(self, snapshot, *, panel, stat, selected_output, meter
         optical_slider, "Volume", 0, value[0] if value else None,
         lambda snap: bool(digital and digital == self.ready_optical and audio.optical_level(snap)), adjust_optical,
         vertical=True, mute=optical_mute, focus_id="spdif-volume",
+        accessible_name=tr("S/PDIF software volume"),
         read=lambda snap: (audio.optical_level(snap) or (None,))[0])
     if value:
         optical_scale.set_tooltip_text(self.optical_gain_hint(snapshot))
@@ -362,7 +426,7 @@ def render_mixer_capture(self, snapshot, *, panel):
     inputs.add_css_class("mixer-capture-inputs")
     inputs.set_vexpand(False)
     rec.append(inputs)
-    if session and session.capture_apps:
+    if session and session.capture_apps and not (zxr and snapshot.capture_source("optical")):
         rec.append(self.render_applications(snapshot, capture=True))
     rec.append(self.live_label(self.capture_source_note, "ob-subtle"))
     self.mixer_strips = (*self.mixer_strips[:2], *strips)

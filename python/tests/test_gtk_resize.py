@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import audio
 import i18n
-from overview import Gdk, Gio, GLib, Gtk, Overview, RESIZE_QUIET_US, scout_dial
+from overview import Gdk, Gio, GLib, Gtk, NAV_PAGES, Overview, RESIZE_QUIET_US, scout_dial
 from recording_meter import MeterDisplay, dbfs, fraction
 import test_zxr
 from test_widget_lifetime import descendants
@@ -59,13 +59,16 @@ def x11_resizer(window):
 
 
 @contextmanager
-def simulated_window(optical=False):
+def simulated_window(optical=False, *, toslink=False):
     # Match the historical bench. No observation worker, no audio client.
     fixture = test_zxr.ZxrObservationTest()
     with ExitStack() as cleanup:
         cleanup.callback(fixture.doCleanups)
         fixture.setUp()
-        if optical:
+        if toslink:
+            source, _ = fixture.optical_client()
+            source["props"]["node.description"] = "Sound Blaster ZxR DBpro Optical Input"
+        elif optical:
             fixture.optical_stream()
         else:
             fixture.configured()
@@ -256,9 +259,9 @@ class MeterResizeTest(unittest.TestCase):
             for role in ("Notification", "event"):
                 event = replace(sound, media_role=role)
                 for entries, shown in (((*session.applications, event), plex),
-                                       ((event,), i18n.gettext_text("No stream identified")),
+                                       ((event,), i18n.gettext_text("Output active · application not identified")),
                                        ((replace(sound, media_role="Music"),), "Muffin"),
-                                       ((event,), i18n.gettext_text("No stream identified"))):
+                                       ((event,), i18n.gettext_text("Output active · application not identified"))):
                     sample = replace(base, session=replace(
                         session, applications=entries,
                         streams=tuple((item.title, item.destination) for item in entries)))
@@ -365,6 +368,43 @@ class MeterResizeTest(unittest.TestCase):
             finally:
                 clock.disconnect(handler)
 
+    def test_mixer_stream_burst_uses_final_rows_on_first_paint(self):
+        with simulated_window() as (window, _, _), x11_resizer(window) as resize:
+            window.show_page("mixer")
+            base = window.snapshot
+            stream = base.session.applications[0]
+            apps = tuple(replace(stream, title=title, serial=700 + i, target=None)
+                         for i, title in enumerate(("Casque", "Radio", "Podcast")))
+            frames = []
+
+            def painted(_clock):
+                rows = tuple(grid.get_layout_manager().get_layout_child(items[-1]).get_row()
+                             for grid, items, _, _ in window.detail_grids if grid.has_css_class("mixer-app-row"))
+                frames.append((window.panels[0].get_height(), rows))
+
+            clock = window.get_frame_clock()
+            handler = clock.connect("after-paint", painted)
+            try:
+                for width in (1720, 1080, 3340):
+                    resize(width, 961)
+                    pump_until(lambda: window.get_width() == width and not window.resize_animations_paused)
+                    window.scale.grab_focus()
+                    focus = window.get_focus()
+                    siblings = window.panels[1:]
+                    frames.clear()
+                    for entries in (apps[:2], apps):
+                        window.render(replace(base, session=replace(base.session, applications=entries)))
+                    pump_until(lambda: len(frames) >= 3)
+                    with self.subTest(width=width):
+                        self.assertEqual(frames[0], frames[-1])
+                        self.assertEqual(frames[0][1], (0, 0, 0))
+                        self.assertEqual(window.panels[1:], siblings)
+                        self.assertIs(window.get_focus(), focus)
+                        self.assertIn("Casque", [item.get_label() for item in descendants(window.panels[0])
+                                                 if isinstance(item, Gtk.Label)])
+            finally:
+                clock.disconnect(handler)
+
     def test_snap_paints_final_typography_and_detail_rows_immediately(self):
         with simulated_window() as (window, _, _), x11_resizer(window) as resize:
             clock = window.get_frame_clock()
@@ -391,6 +431,89 @@ class MeterResizeTest(unittest.TestCase):
                         self.assertLessEqual(window.shell.get_width(), width)
             finally:
                 clock.disconnect(handler)
+
+    def assert_first_layout(self, window, resize, size):
+        # Check child positions as well as sizes. The overlay scrollbar
+        # itself can fade in and out independently of the page content.
+        widgets = [window.shell, window.navigation, window.footer, window.grid,
+                   window.identity_column, window.identity, *descendants(window.workspace),
+                   *descendants(window.footer)]
+
+        def geometry():
+            adjustment = window.scroll.get_vadjustment()
+            rects = (widget.get_allocation() for widget in widgets)
+            return (adjustment.get_value(), adjustment.get_upper(), adjustment.get_page_size(),
+                    *((r.x, r.y, r.width, r.height) for r in rects))
+
+        initial = window.get_width(), window.get_height()
+        before = geometry()
+        frames = []
+
+        def painted(_clock):
+            frames.append(((window.get_width(), window.get_height()), geometry()))
+
+        clock = window.get_frame_clock()
+        handler = clock.connect("after-paint", painted)
+        try:
+            resize(*size)
+            pump_until(lambda: frames and frames[-1][0] == size and not window.layout_tick)
+            stable = geometry()
+            for dimensions, frame in frames:
+                self.assertIn(dimensions, (initial, size))
+                self.assertEqual(frame, stable if dimensions == size else before)
+            self.assertLessEqual(window.shell.get_width(), size[0])
+            scroll = window.scroll.get_vadjustment()
+            self.assertLessEqual(scroll.get_value(), max(0, scroll.get_upper() - scroll.get_page_size()))
+        finally:
+            clock.disconnect(handler)
+
+    def test_toslink_snap_keeps_first_layout_with_multiple_streams(self):
+        with simulated_window(toslink=True) as (window, meters, starts), x11_resizer(window) as resize:
+            window.show_page("mixer")
+            snap = window.snapshot
+            client = snap.session.capture_apps[0]
+            rows = tuple(replace(client, title=f"Player {i}", serial=200 + i, destination="ZxR")
+                         for i in range(3))
+            readers = tuple(replace(client, serial=300 + i) for i in range(3))
+            window.render(replace(snap, session=replace(snap.session, applications=rows, capture_apps=readers)))
+            pump_until(lambda: window.mixer_clients.get_width() > 0 and not window.layout_tick)
+            strips = window.mixer_strips
+            calls = [start.call_count for start in starts]
+            self.assertIsNotNone(meters[1].target)
+            # Cross both the original footer crash width and the new breakpoint.
+            for size in ((3440, 1363), (1716, 961), (1080, 780), (1168, 812),
+                         (1256, 844), (1400, 900), (3440, 1363), (1720, 1363)):
+                with self.subTest(size=size):
+                    push_levels(window, (-20., -10.), (-10., -4.))
+                    self.assert_first_layout(window, resize, size)
+                    self.assertIs(strips, window.mixer_strips)
+                    self.assertEqual([start.call_count for start in starts], calls)
+
+    def test_first_layout_across_responsive_pages(self):
+        with simulated_window() as (window, _, _), x11_resizer(window) as resize:
+            for page in NAV_PAGES.values():
+                window.nav_buttons[page].grab_focus()
+                window.nav_buttons[page].emit("clicked")
+                pump_until(lambda: window.panels[0].get_width() > 0 and not window.layout_tick)
+                panels = window.panels
+                for size in ((3440, 1363), (1716, 961), (1080, 780)):
+                    with self.subTest(page=page, size=size):
+                        self.assert_first_layout(window, resize, size)
+                        self.assertIs(window.panels, panels)
+
+    def test_effects_fit_in_both_resize_directions(self):
+        with simulated_window() as (window, _, _), x11_resizer(window) as resize:
+            for page, widths in (("sbx", (1720, 1920, 2560, 3440)),
+                                 ("equalizer", (920, 980, 1080, 1120, 1170, 1220, 1440))):
+                window.nav_buttons[page].grab_focus()
+                window.nav_buttons[page].emit("clicked")
+                pump_until(lambda: window.panels[0].get_width() > 0 and not window.layout_tick)
+                layouts = {}
+                for width in (*widths, *reversed(widths[:-1])):
+                    with self.subTest(page=page, width=width):
+                        self.assert_first_layout(window, resize, (width, 900))
+                        rows = tuple(grid.get_height() for grid, *_ in window.detail_grids)
+                        self.assertEqual(layouts.setdefault(width, rows), rows)
 
     def test_restore_recording_reflows_path_before_first_paint(self):
         with simulated_window() as (window, _, _), x11_resizer(window) as resize:

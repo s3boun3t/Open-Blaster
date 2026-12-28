@@ -15,7 +15,6 @@ from threading import Event
 from launcher import APP_VERSION
 
 import gi
-from PIL import Image
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
@@ -28,15 +27,37 @@ else:
 # PyGObject loads these namespaces dynamically from the installed typelibs.
 from gi.repository import Gdk, Gio, GLib, GLibUnix, Gtk, Pango  # pyright: ignore[reportAttributeAccessIssue]
 
-import audio
 from appearance import Appearance, THEMES, set_svg
+import i18n
+import preferences
+from ui.navigation import NAV_PAGES
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / "assets/runtime"
+SCOUT_MODIFIERS = {
+    "Ctrl + Alt": Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK,
+    "Alt + Maj": Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SHIFT_MASK,
+    "Ctrl + Maj": Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK,
+}
+SCOUT_KEYS = tuple("SJLM1234")
+METER_INTERVALS = {"fluid": 125_000, "balanced": 250_000, "eco": 500_000}
+
+
+def read_application_preferences(path):
+    return preferences.read_preferences(path, themes=THEMES, meter_rates=METER_INTERVALS,
+        pages=NAV_PAGES.values(), scout_modifiers=SCOUT_MODIFIERS, scout_keys=SCOUT_KEYS)
+
+
+from PIL import Image
+
+import audio
+from pipewire_native import require_pipewire
 from commands import CommandController, LIVE_SETTINGS, command_state, drain_worker
 from cards import ae9 as ae9_card
 import help_text
-import i18n
 from i18n import gettext_text as tr, ngettext_text as _n, pgettext_text as _p
 import rate_preferences as rates
-import preferences
 import sbx_profiles
 import peq
 from recording_meter import MeterDisplay, RecordingMeter, dbfs
@@ -48,7 +69,6 @@ from ui.connections import (
     ae9_acm_bounds, ae9_acm_labels, zxr_acm_jack_presence,
 )
 from ui import footer as ui_footer, identity as ui_identity, layout as ui_layout, navigation as ui_navigation
-from ui.navigation import NAV_PAGES
 from ui.widgets import UiCallbacks, box, label, playback_heading, playback_icon
 from ui.text import display_text, RATE_SAVE_ERROR, zxr_pcm0_view
 from ui.channel_plan import ChannelPlan, SPEAKER_NAMES, SPEAKER_POSITIONS, SPEAKER_LAYOUTS
@@ -64,20 +84,11 @@ from ui.layout import Layout, NAV_COMPACT_BELOW, NAV_COMPACT_WIDTH
 
 
 LOG = logging.getLogger("open_blaster")
-ROOT = Path(__file__).resolve().parents[1]
-ASSETS = ROOT / "assets/runtime"
 H = Gtk.Orientation.HORIZONTAL
 V = Gtk.Orientation.VERTICAL
 PATH_OUTPUTS = {"analog": "analogique", "optical": "optique"}
 CAPTURE_LABELS = {"mic": "Microphone", "what_u_hear": "What U Hear",
                   "line": "Entrée ligne RCA", "optical": "Entrée optique"}
-SCOUT_MODIFIERS = {
-    "Ctrl + Alt": Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK,
-    "Alt + Maj": Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SHIFT_MASK,
-    "Ctrl + Maj": Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK,
-}
-SCOUT_KEYS = tuple("SJLM1234")
-METER_INTERVALS = {"fluid": 125_000, "balanced": 250_000, "eco": 500_000}
 FADER_INTERVAL_MS = 60
 # Cinnamon can deliver successive allocations a little more than 33 ms apart
 # during a continuous drag. Resume on the first frame after this quiet period.
@@ -456,11 +467,12 @@ class Overview(Gtk.ApplicationWindow):
         self.follow_capture = True
         self.capture_preference_card = None
         self.selected_mix_card = None
+        self.capture_paused = False
         self.live_updates = []
         self.last_capture = {}
         self.capture_history_paths = None
         self.meter_widgets = None
-        self.optical_display = self.optical_caption = None
+        self.optical_display = self.optical_caption = self.optical_plan = None
         self.playback_widgets = []
         self.capture_summaries = []
         self.update_connectors = None
@@ -491,6 +503,9 @@ class Overview(Gtk.ApplicationWindow):
         self.channel_plan = None
         self.channel_selection = "FL"
         self.test_notice = None
+        self.test_banner = None
+        self.dismissed_test = None
+        self.test_notice_timer = 0
         self.test_active = None
         self.test_cancel = None
         self.listen_cancel = None
@@ -615,6 +630,7 @@ class Overview(Gtk.ApplicationWindow):
         self.optical_meter.close()
         self.playback_meter.close()
         self.stop_channel_test()
+        self.set_test_notice(None)
         if self.refresh_id:
             GLib.source_remove(self.refresh_id)
             self.refresh_id = 0
@@ -674,6 +690,7 @@ class Overview(Gtk.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def refreshed(self, future):
+        previous_message = self.write_message
         completed = self.commands.take_result(future, self.test_cancel)
         if completed is None:
             return GLib.SOURCE_REMOVE
@@ -686,14 +703,17 @@ class Overview(Gtk.ApplicationWindow):
             self.rate_authorization = None
         if finished_write and self.listen_cancel is not None:
             self.listen_cancel = self.listen_mode = None
+        test_result = None
         if finished_test is not None:
             cancelled = finished_test.is_set()
             self.test_cancel = None
             self.test_active = None
-            if self.page == "playback":
-                self.test_notice = (self.write_message or (
-                    tr("Test stopped.") if cancelled else tr("Test complete.")
-                ))
+            if snapshot.card and snapshot.status != audio.CARD_LOST:
+                if self.page == "playback" and finished_test is not self.dismissed_test:
+                    test_result = self.write_message or (tr("Test stopped.") if cancelled else tr("Test sent to player."))
+                    test_target = self.sample_target
+                self.write_message = previous_message
+            self.dismissed_test = None
         if (self.write_message and snapshot.card
                 and (processing or isinstance(self.write_message, audio.PlaybackContinued))):
             self.processing_feedback = self.processing_context(snapshot)
@@ -717,6 +737,9 @@ class Overview(Gtk.ApplicationWindow):
             snapshot = self.snapshot
         else:
             self.render(snapshot)
+        if test_result:
+            self.set_test_notice(test_result, target=test_target)
+            self.sync_channel_plan()
         if snapshot.card and snapshot.card.key == "zxr":
             self.restore_zxr_rate(snapshot)
         elif (self.rate_startup_pending and self.snapshot is snapshot and self.ready_target
@@ -740,9 +763,10 @@ class Overview(Gtk.ApplicationWindow):
     def build_footer(self):
         ui_footer.build_footer(self, display_text=display_text)
 
-    def mute_button(self, action, scope):
+    def mute_button(self, action, scope, *, context=None):
         button = Gtk.Button(child=Gtk.Image(), valign=Gtk.Align.CENTER)
         button.add_css_class("mute-icon-button")
+        button._mute_context = context
         self.ui_callbacks.connect(button, "clicked", action)
         self.set_mute_icon(button, None, scope)
         return button
@@ -763,7 +787,8 @@ class Overview(Gtk.ApplicationWindow):
         if muted is None:
             text = tr("Mute unavailable ({scope})").format(scope=scope)
         button.set_tooltip_text(text)
-        button.update_property([Gtk.AccessibleProperty.LABEL], [text])
+        context = getattr(button, "_mute_context", None)
+        button.update_property([Gtk.AccessibleProperty.LABEL], [f"{text} · {context}" if context else text])
         button.update_state([Gtk.AccessibleState.PRESSED], [
             int(Gtk.AccessibleTristate.TRUE if muted else Gtk.AccessibleTristate.FALSE),
         ])
@@ -868,6 +893,8 @@ class Overview(Gtk.ApplicationWindow):
         pending_mode = self.processing_request or (self.request[1].get("processing") if self.request else None)
         if self.write_message:
             status = display_text(self.write_message)
+        elif self.test_banner:
+            status = self.test_banner[1]
         elif self.output_pending:
             status = tr("Switching to {mode}…").format(mode=display_text(self.output_pending))
         elif pending_mode:
@@ -1102,6 +1129,10 @@ class Overview(Gtk.ApplicationWindow):
             radar.sync_radar(radar, visible and not self.presentation_suspended)
         if self.path_diagram:
             self.path_diagram.sync_animation()
+        if self.channel_plan and self.channel_plan.room:
+            self.channel_plan.room.sync_animation()
+        if self.optical_plan:
+            self.optical_plan.sync_animation()
 
     def window_state_changed(self, surface, *_):
         hidden = Gdk.ToplevelState.MINIMIZED | Gdk.ToplevelState.SUSPENDED
@@ -1117,6 +1148,7 @@ class Overview(Gtk.ApplicationWindow):
             self.stop_listen()
             self.cancel_layout_frame()
         else:
+            self.restore_mixer_offset()
             self.request_layout_frame()
 
     def cancel_layout_frame(self):
@@ -1161,6 +1193,14 @@ class Overview(Gtk.ApplicationWindow):
 
     prepare_window_layout = ui_layout.prepare_window_layout
 
+    def restore_mixer_offset(self):
+        if self.mixer_offset is None or self.presentation_suspended:
+            return
+        height = self.panels[0].get_height()
+        if height > 0:
+            offset, self.mixer_offset = self.mixer_offset, None
+            self.scroll.get_vadjustment().set_value(offset + height)
+
     def observe_resize_geometry(self, _surface, width, height):
         self.request_layout_frame()
         geometry = width, height
@@ -1170,6 +1210,9 @@ class Overview(Gtk.ApplicationWindow):
             # The tick can precede this allocation. Reflow before its first paint.
             self.sync_window_layout(self.get_width(), self.get_height())
 
+        # Keep visible strips anchored when the application list above them
+        # grows or shrinks. At the top, leave the new applications in view.
+        self.restore_mixer_offset()
         # A second allocation in this frame can change the available width
         # of the detail rows after their parent has changed columns.
         if self.overview_details_pending and self.page == "overview":
@@ -1177,9 +1220,8 @@ class Overview(Gtk.ApplicationWindow):
             # Lay out new application rows in their first allocated frame.
             self.overview_details_pending = False
             self.place_detail_grids()
-        elif self.resize_animations_paused and self.page in ("overview", "recording"):
-            self.place_detail_grids()
-            self.reflow_signal_path(self.get_width())
+        elif self.resize_animations_paused:
+            self.reflow_allocated_panels(self.get_width())
 
     def reflow_signal_path(self, width):
         if self.path_diagram is not None:
@@ -1242,13 +1284,17 @@ class Overview(Gtk.ApplicationWindow):
                 self.frame_layout_geometry = geometry
             # Children may still be allocating after a page, theme or font change.
             self.size_connector_artwork()
-            self.place_analog_parts()
-            self.place_detail_grids()
-            self.reflow_signal_path(width)
-            self.size_mixer_instruments()
+            self.reflow_allocated_panels(width)
             self.size_meter_rails(width)
-            self.size_equalizer()
         return GLib.SOURCE_CONTINUE
+
+    def reflow_allocated_panels(self, width):
+        # Strip alignment measures the instruments. Update their requests first.
+        self.size_mixer_instruments()
+        self.place_analog_parts()
+        self.place_detail_grids()
+        self.reflow_signal_path(width)
+        self.size_equalizer()
 
     def size_meter_rails(self, width):
         for display, _ in self.playback_widgets:
@@ -1297,6 +1343,7 @@ class Overview(Gtk.ApplicationWindow):
     def show_page(self, page):
         if self.page != page:
             self.stop_channel_test()
+            self.dismissed_test = self.test_cancel
             self.stop_listen()
             self.cancel_capture()
             self.level_intents.clear()
@@ -1304,7 +1351,7 @@ class Overview(Gtk.ApplicationWindow):
                 self.request = self.request_level = None
             current = self.deferred_snapshot or self.snapshot
             self.level_drag = self.deferred_snapshot = None
-            self.test_notice = None
+            self.set_test_notice(None)
             if self.path_panel and self.path_panel.get_parent() == self.identity:
                 self.identity.remove(self.path_panel)
             self.path_panel = self.path_diagram = self.path_update = self.path_status = None
@@ -1521,12 +1568,14 @@ class Overview(Gtk.ApplicationWindow):
             getattr(self, name)[offset:] for name, offset in zip(self.PANEL_BINDINGS, offsets))
         return widget
 
-    def replace_bound_panel(self, index, build, snapshot):
-        old = self.panels[index]
+    def release_panel_bindings(self, old):
         for name, bindings in zip(self.PANEL_BINDINGS, self.panel_bindings.pop(old)):
             registered = getattr(self, name)
             for binding in bindings:
                 registered.remove(binding)
+
+    def replace_bound_panel(self, index, build, snapshot):
+        self.release_panel_bindings(self.panels[index])
         new = self.bound_panel(build, snapshot)
         self.panels = (*self.panels[:index], new, *self.panels[index + 1:])
 
@@ -1575,6 +1624,34 @@ class Overview(Gtk.ApplicationWindow):
                 and previous.card.key == snapshot.card.key == "zxr"):
             return previous.card.name == snapshot.card.name
         before, now = self.view_snapshot(previous), self.view_snapshot(snapshot)
+        if (self.page == "mixer" and before.card and now.card and before.card.key == now.card.key == "zxr"
+                and before.session and now.session):
+            # Optical controls follow client activity live. The source identity
+            # (including its binding) is still compared in session.inputs.
+            if any(previous.capture_target(key) != snapshot.capture_target(key)
+                   for key in CAPTURE_LABELS if key != "optical"):
+                return False
+            if before.card.capture_formats.keys() == now.card.capture_formats.keys():
+                card = replace(now.card, capture_formats=before.card.capture_formats,
+                               capture=before.card.capture, mix_pcm_closed=before.card.mix_pcm_closed,
+                               zxr_capture_running=before.card.zxr_capture_running)
+                session = replace(now.session, zxr_test_levels=before.session.zxr_test_levels,
+                                  zxr_test_format=before.session.zxr_test_format,
+                                  zxr_test_stream=before.session.zxr_test_stream)
+                now = replace(now, card=card, session=session)
+        # Starting and releasing a stereo PCM changes the live readbacks.
+        # Keep the allocated grids only while every bound target still agrees.
+        if (self.page == "playback" and now.card and now.card.key == "zxr"
+                and self.channel_plan and self.channel_plan.room and self.ready_target
+                and previous.playback_target() == snapshot.playback_target() == self.ready_target
+                and before.session.channels == now.session.channels == 2
+                and audio.optical_destination(previous) == audio.optical_destination(snapshot)):
+            card = replace(now.card, pcm=before.card.pcm, pcm_endpoint=before.card.pcm_endpoint,
+                           pcm_started=before.card.pcm_started, pcm_released=before.card.pcm_released,
+                           processing=before.card.processing)
+            session = replace(now.session, zxr_test_format=before.session.zxr_test_format,
+                              zxr_test_stream=before.session.zxr_test_stream, zxr_test_levels=before.session.zxr_test_levels)
+            now = replace(now, card=card, session=session)
         mic_volume_changed = (self.page == "recording" and self.same_ae9(previous, snapshot)
                               and ("mic_volume" in previous.card.capture_settings) !=
                                   ("mic_volume" in snapshot.card.capture_settings))
@@ -1601,7 +1678,7 @@ class Overview(Gtk.ApplicationWindow):
             if self.page == "overview":
                 if self.overview_playback_layout(previous) != self.overview_playback_layout(snapshot):
                     self.playback_widgets = []
-                    self.optical_display = self.optical_caption = None
+                    self.optical_display = self.optical_caption = self.optical_plan = None
                     self.replace_bound_panel(0, self.render_overview_playback, snapshot)
                 if self.overview_capture_layout(previous) != self.overview_capture_layout(snapshot):
                     self.capture_summaries = []
@@ -1618,7 +1695,7 @@ class Overview(Gtk.ApplicationWindow):
                         self.channel_plan = None
                 if self.playback_format_layout(previous, before) != self.playback_format_layout(snapshot, now):
                     self.playback_widgets = []
-                    self.optical_display = self.optical_caption = None
+                    self.optical_display = self.optical_caption = self.optical_plan = None
                     self.replace_bound_panel(1, self.render_playback_formats, snapshot)
             elif self.page == "mixer":
                 if self.application_layout(previous, before) != self.application_layout(snapshot, now):
@@ -1660,13 +1737,31 @@ class Overview(Gtk.ApplicationWindow):
         else:
             if self.page not in ("overview", "mixer") or not before.session or not now.session:
                 return False
+            clients_changed = (self.page == "mixer" and self.mixer_clients is not None
+                               and before.session.capture_apps != now.session.capture_apps)
             session = replace(now.session, applications=before.session.applications,
-                              zxr_linked_streams=before.session.zxr_linked_streams)
+                              zxr_linked_streams=before.session.zxr_linked_streams,
+                              capture_apps=before.session.capture_apps if clients_changed else now.session.capture_apps)
             if replace(now, session=session) != before:
                 return False
-            index = 3 if self.page == "overview" else 0
-            self.replace_bound_panel(index, self.render_applications, snapshot)
-            self.overview_details_pending = self.page == "overview"
+            if clients_changed:
+                # The strips keep their node bindings, focus and scroll position.
+                self.release_panel_bindings(self.mixer_clients)
+                old_clients = self.mixer_clients
+                self.mixer_clients = self.bound_panel(self.render_capture_clients, snapshot)
+                self.panels[2].remove(old_clients)
+                self.panels[2].append(self.mixer_clients)
+                self.sync_controls()
+            if (before.session.applications != now.session.applications
+                    or before.session.zxr_linked_streams != now.session.zxr_linked_streams):
+                index = 3 if self.page == "overview" else 0
+                # Several snapshots can replace an unallocated panel before the next frame.
+                if self.mixer_clients is not None and self.mixer_offset is None:
+                    height = self.panels[0].get_height()
+                    if 0 < height < scroll_position:
+                        self.mixer_offset = scroll_position - height
+                self.replace_bound_panel(index, self.render_applications, snapshot)
+                self.overview_details_pending = self.page == "overview"
 
         if self.panels is not old_panels:
             self.frame_layout_geometry = None
@@ -1697,6 +1792,7 @@ class Overview(Gtk.ApplicationWindow):
             self.level_intents.clear()
             self.request = self.request_level = self.level_readback = None
             self.stop_channel_test()
+            self.set_test_notice(None)
             self.stop_listen()
             self.ready_optical = self.sample_optical = None
             self.ready_target = self.sample_target = None
@@ -1735,6 +1831,9 @@ class Overview(Gtk.ApplicationWindow):
             target = snapshot.playback_target()
             self.ready_target = target if target == self.sample_target else None
             if target != self.sample_target:
+                # A missing route may return before the final report was painted.
+                if not self.test_banner or target != self.test_banner[0]:
+                    self.set_test_notice(None)
                 self.discard_volume()
                 self.discard_balance()
                 self.stop_channel_test()
@@ -1759,6 +1858,7 @@ class Overview(Gtk.ApplicationWindow):
             self.follow_capture = True
             self.capture_key = "mic"
             self.selected_mix_card = None
+            self.capture_paused = False
         if self.follow_capture:
             preferences = self.preferences.get("capture_inputs", {})
             saved = preferences.get(identity) if identity and isinstance(preferences, dict) else None
@@ -1805,6 +1905,7 @@ class Overview(Gtk.ApplicationWindow):
         self.clear_help()
         self.live_updates.clear()
         self.panel_bindings = {}
+        self.mixer_clients = self.mixer_offset = None
         self.observation_date_widgets = None
         self.setting_widgets = []
         self.capture_widgets = []
@@ -1816,17 +1917,24 @@ class Overview(Gtk.ApplicationWindow):
         self.mixer_instruments = []
         self.meter_widgets = None
         self.capture_history_paths = None
-        self.optical_display = self.optical_caption = None
+        self.optical_display = self.optical_caption = self.optical_plan = None
         self.playback_widgets = []
         self.capture_summaries = []
         self.discard_balance()
         self.balance_controls = None
         self.analog_parts = None
-        self.channel_plan = None
+        # A ZxR PCM change rebuilds the panels. The diagram holds channel
+        # names only, never the old target. Reuse it if the layout agrees.
+        if not (self.page == "playback" and previous and previous.card and snapshot.card
+                and previous.card.key == snapshot.card.key == "zxr"
+                and previous.card.pci == snapshot.card.pci):
+            self.channel_plan = None
         self.eq_chart = None
         self.eq_scales = []
         if self.page == "playback":
             self.panels = self.render_playback(snapshot)
+            if self.analog_parts is None:
+                self.channel_plan = None
         elif self.page == "recording":
             self.panels = self.render_capture(snapshot)
         elif self.page == "mixer":
@@ -1924,12 +2032,46 @@ class Overview(Gtk.ApplicationWindow):
                 target = audio.PlaybackMonitor(path.pci, route.serial, route.name, route.profile, path.generation)
         self.playback_meter.follow(target)
         self.optical_meter.follow(monitor)
+        self.sync_speaker_levels()
+
+    def sync_speaker_levels(self):
+        if self.page != "playback":
+            return
+        plan = self.channel_plan
+        snapshot = self.deferred_snapshot or self.snapshot
+        live = (snapshot and snapshot.card and snapshot.session and not snapshot.simulated
+                and not self.switching and not self.audio_writer.closing.is_set())
+        if plan and plan.room:
+            meter = self.playback_meter
+            target = meter.requested
+            measuring = (live and target and not self.test_cancel and not self.test_timer
+                         and (selected_output(snapshot) == "Enceintes" or audio.rca_direct(snapshot))
+                         and snapshot.generation == target.generation and snapshot.card.pci == target.pci
+                         and (snapshot.card.key != "zxr" or snapshot.session.default_output == "optique"
+                              or snapshot.session.monitor == target)
+                         and (snapshot.ae9_playback_monitor() == target if snapshot.card.key == "ae9"
+                              else snapshot.session.playback_active))
+            plan.room.present_levels(meter if measuring else None, self.test_active)
+        if self.optical_plan:
+            meter = self.optical_meter
+            target = meter.requested
+            path = audio.optical_target(snapshot) if live else None
+            qualified = bool(live and target and target.channels == ("FL", "FR")
+                             and ae9_card.active_value(snapshot.card.settings, "optical") is not False
+                             and (snapshot.ae9_playback_monitor(optical=True) == target
+                                  if snapshot.card.key == "ae9" else path and path == self.ready_optical
+                                  and path.pcm and not path.passthrough and path.optical
+                                  and target.serial == path.optical[1] and target.generation == path.generation
+                                  and audio.optical_active(snapshot.session)))
+            self.optical_plan.set_visible(qualified)
+            self.optical_plan.present_levels(meter if qualified else None)
 
     def optical_meter_changed(self, *, initial=False):
         if self.connector_model == "ae9" and self.update_connectors:
             self.update_connectors()
         if self.page == "playback":
             self.update_signal_activity(self.deferred_snapshot or self.snapshot)
+        self.sync_speaker_levels()
         meter = self.optical_meter
         if self.optical_display and not self.defer_meter_presentation("optical", initial or meter.levels is None):
             self.optical_display.set_levels(meter.levels, meter.peaks)
@@ -1951,22 +2093,26 @@ class Overview(Gtk.ApplicationWindow):
         if self.update_connectors:
             self.update_connectors()
         self.update_signal_activity(self.deferred_snapshot or self.snapshot)
+        self.sync_speaker_levels()
         if self.defer_meter_presentation("playback", initial or self.playback_meter.levels is None):
             return
         snapshot = self.deferred_snapshot or self.snapshot
         session = snapshot.session if snapshot else None
         monitor = session.monitor if session and (not snapshot.card or snapshot.card.key != "ae9") else None
-        if not session or not (monitor or self.playback_meter.requested):
+        unavailable = not session or not (monitor or self.playback_meter.requested)
+        if unavailable:
             status = tr("Output monitor unavailable")
         elif not session.playback_active:
             status = tr("No playback signal observed")
         else:
             status = self.playback_meter.message
+        summary = tr("Monitor unavailable") if unavailable and self.page == "mixer" else status
         for meter, caption in self.playback_widgets:
             meter.set_levels(self.playback_meter.levels, self.playback_meter.peaks)
-            if caption.get_label() != status:
+            if caption.get_label() != summary:
                 self.frame_layout_geometry = None
-                caption.set_label(status)
+                caption.set_label(summary)
+            if caption.get_tooltip_text() != status:
                 caption.set_tooltip_text(status)
 
     @staticmethod
@@ -2362,11 +2508,30 @@ class Overview(Gtk.ApplicationWindow):
             limit = ("FL", "FR") if snapshot.card.key == "ae7" else self.channel_plan.names
             return tuple(channel for channel in self.channel_plan.names
                          if channel in limit and snapshot.card.key != "zxr")
-        if self.ready_target and audio.can_test_channels(snapshot):
+        if self.ready_target and self.ready_target == snapshot.playback_target() and audio.can_test_channels(snapshot):
             return tuple(c for c in audio.testable_channels(snapshot) if c in self.channel_plan.names)
         return ()
 
+    def set_test_notice(self, message, *, target=None):
+        if self.test_notice_timer:
+            GLib.source_remove(self.test_notice_timer)
+            self.test_notice_timer = 0
+        previous_banner = self.test_banner
+        self.test_banner = (target, message) if message and not self.channel_plan else None
+        self.test_notice = None if self.test_banner else message
+        if message:
+            self.test_notice_timer = GLib.timeout_add(5000, self.expire_test_notice)
+        if (previous_banner or self.test_banner) and not self._closed:
+            self.sync_controls()
+
+    def expire_test_notice(self):
+        self.test_notice_timer = 0
+        self.set_test_notice(None)
+        self.sync_channel_plan()
+        return GLib.SOURCE_REMOVE
+
     def sync_channel_plan(self):
+        self.sync_speaker_levels()
         plan = self.channel_plan
         snapshot = self.snapshot
         if not plan or snapshot is None:
@@ -2377,14 +2542,18 @@ class Overview(Gtk.ApplicationWindow):
         available = self.available_channels()
         if self.test_active:
             status = f"{tr("Simulated test") if simulated else tr("Test running")} · {title}"
+        elif self.test_cancel:
+            status = tr("Test stopped.") if self.test_cancel.is_set() else tr("Preparing test…")
         else:
-            status = self.test_notice or (tr("Select a channel to test it.") if selected in available
+            blocker = (audio.zxr_test_blocker(snapshot) if not simulated and snapshot.card
+                       and snapshot.card.key == "zxr" else None)
+            status = self.test_notice or blocker or (tr("Select a channel to test it.") if selected in available
                                           else tr("Test unavailable for the selected channel."))
         plan.sync(selected, self.test_active, available, bool(self.test_cancel or self.test_timer), status)
 
     def choose_channel(self, _button, channel):
         self.channel_selection = channel
-        self.test_notice = None
+        self.set_test_notice(None)
         if channel in self.available_channels():
             self.run_channel_test((channel,))
         self.sync_channel_plan()
@@ -2396,7 +2565,7 @@ class Overview(Gtk.ApplicationWindow):
         snapshot = self.snapshot
         if not channels or snapshot is None:
             return
-        self.test_notice = None
+        self.set_test_notice(None)
         if snapshot.simulated:
             remaining = iter(channels)
 
@@ -2407,7 +2576,7 @@ class Overview(Gtk.ApplicationWindow):
                     self.channel_selection = self.test_active
                     self.test_timer = GLib.timeout_add(1100, step)
                 else:
-                    self.test_notice = tr("Simulated test complete.")
+                    self.set_test_notice(tr("Simulated test complete."))
                 self.sync_channel_plan()
                 return GLib.SOURCE_REMOVE
 
@@ -2427,13 +2596,13 @@ class Overview(Gtk.ApplicationWindow):
         if self.test_timer:
             GLib.source_remove(self.test_timer)
             self.test_timer = 0
-            self.test_notice = tr("Simulated test stopped.")
+            self.set_test_notice(tr("Simulated test stopped."))
         if self.test_cancel:
             self.test_cancel.set()
             if self.request and "channels" in self.request[1]:
                 self.request = None
                 self.test_cancel = None
-            self.test_notice = tr("Test stopped.")
+                self.set_test_notice(tr("Test canceled."))
         self.test_active = None
         self.sync_channel_plan()
 
@@ -2524,23 +2693,22 @@ class Overview(Gtk.ApplicationWindow):
 
     place_analog_parts = ui_playback.place_analog_parts
 
-    def detail_grid(self, items, breakpoints, spans=None):
+    def detail_grid(self, items, breakpoints, spans=None, *, initial_width=0):
         grid = Gtk.Grid(column_homogeneous=True, column_spacing=10, row_spacing=10)
-        for row, item in enumerate(items):
+        columns = next((count for minimum, count in breakpoints if initial_width >= minimum), 1)
+        for index, item in enumerate(items):
             item.set_hexpand(True)
-            grid.attach(item, 0, row, 1, 1)
+            grid.attach(item, index % columns, index // columns, 1, 1)
         self.detail_grids.append((grid, items, breakpoints, spans))
         return grid
 
     def place_detail_grids(self):
         mixer_columns = 1
-        mixer_width = 0
         if self.mixer_strips:
             layout = self.layout
-            # Base the reflow on the visible space. A strip grid that is still
-            # in its wide layout can be wider than the viewport after shrinking.
-            workspace_width = self.get_width() - layout.sidebar - 2 * (layout.padding + layout.inset)
-            mixer_width = workspace_width - layout.identity - layout.gap
+            # A wide strip row can hold the shell wider than the viewport.
+            mixer_width = (self.get_width() - layout.sidebar - 2 * (layout.padding + layout.inset)
+                           - layout.identity - layout.gap)
             proportional = layout.mixer_wide and layout.sidebar == 250
             if proportional:
                 inputs = len(self.mixer_strips) - 2
@@ -2562,6 +2730,19 @@ class Overview(Gtk.ApplicationWindow):
         for grid, items, breakpoints, spans in self.detail_grids:
             effects = grid.has_css_class("sbx-effects")
             width = self.grid.get_width() if effects else grid.get_width()
+            if self.page == "equalizer":
+                # The previous row may still force the shell wider than the
+                # window. Only count space the grid will keep after reflow.
+                width -= max(0, self.shell.get_width() - self.get_width())
+                if items and items[0].has_css_class("eq-band"):
+                    spacing = grid.get_column_spacing()
+                    minimum = max(item.measure(H, -1)[0] for item in items)
+                    breakpoints = tuple((max(limit, count * (minimum + spacing) - spacing), count)
+                                        for limit, count in breakpoints)
+            if not width and (grid.has_css_class("mixer-app-row")
+                              or items and items[0].has_css_class("mixer-app-row")):
+                # The replacement has not received its first allocation yet.
+                continue
             if grid.has_css_class("recording-mic-options") and width:
                 gap = self.layout.gap
                 if grid.get_column_spacing() != gap:
@@ -2632,7 +2813,8 @@ class Overview(Gtk.ApplicationWindow):
         return ui_peq_editor.local_peq(self, parent, engine=peq, drawing_available=DRAWING_AVAILABLE)
 
     def confirm_ae9_action(self, target, detail, **change):
-        expected = audio.ae9_setup_basis(self.snapshot)
+        basis = audio.channel_test_basis if "channels" in change else audio.ae9_setup_basis
+        expected = basis(self.snapshot)
         page = self.page
 
         def closed(dialog, result):
@@ -2643,7 +2825,7 @@ class Overview(Gtk.ApplicationWindow):
             if not accepted or self.page != page or self.command_busy() or self.ready_target != target:
                 return
             latest = self.deferred_snapshot or self.snapshot
-            if expected != audio.ae9_setup_basis(latest):
+            if expected != basis(latest):
                 self.write_message = tr("Switch canceled: the output or session has changed.")
                 self.sync_controls()
                 return
@@ -2675,13 +2857,13 @@ class Overview(Gtk.ApplicationWindow):
 
     def append_analog_plan(self, analog, settings, snapshot, output, configuration, names, *, calibration=None):
         return ui_playback.append_analog_plan(self, analog, settings, snapshot, output, configuration, names,
-            display_text=display_text, ChannelPlan=ChannelPlan, calibration=calibration)
+            display_text=display_text, ChannelPlan=ChannelPlan, calibration=calibration, drawing=DRAWING_AVAILABLE)
 
     render_playback = ui_playback.render_playback
 
     def render_playback_formats(self, snapshot):
         return ui_playback.render_playback_formats(self, snapshot,
-            panel=panel, stat=stat, pcm_text=pcm_text)
+            panel=panel, stat=stat, pcm_text=pcm_text, drawing_available=DRAWING_AVAILABLE)
 
     def build_signal_path(self):
         path = box(V, 8, "identity-signal-path")
@@ -2728,15 +2910,13 @@ class Overview(Gtk.ApplicationWindow):
             session, card = snap.session, snap.card
             sink = (session.optical_sink if optical else session.analog_sink) if session else None
             sink_id = (session.optical_node if optical else session.analog_node) if session else None
-            entries = session.applications if session else ()
-            if not entries and session:
-                entries = tuple(audio.PlaybackApplication(title, route, None, None)
-                                for title, route in session.streams)
+            unavailable = self.path_unavailable(snap, optical)
+            entries = () if unavailable else session.applications
             flows = {}
             linked_apps = {}
             path_rates = set()
             for entry in entries:
-                if (sink_id in entry.sink_nodes if sink_id is not None else sink and entry.destination == sink):
+                if sink_id in entry.sink_nodes:
                     path_rates.add(entry.rate)
                     if not entry.system_sound:
                         flows.setdefault(entry.title, set()).add(entry.rate)
@@ -2785,28 +2965,41 @@ class Overview(Gtk.ApplicationWindow):
             output = ("S/PDIF" if sink else tr("S/PDIF unconfirmed")) if optical else selected_output(snap)
             port = audio.DIRECT_PORTS.get(output, output)
             destination_details = display_text(output)
-            treatment = tr("Card and output")
+            treatment = tr("Output")
             if card:
                 destination_details = f"{card.name}\n{display_text(output)}"
                 if not optical:
                     display = observed.summary if observed else audio.treatment_display(card)
                     treatment = observed.sbx if observed else display.removesuffix(tr(" · effective path unconfirmed"))
                     if treatment == tr("Processing unconfirmed"):
-                        treatment = tr("Mode unconfirmed")
+                        treatment = tr("Unknown mode")
                     destination_details += f"\n{display}"
 
             app = next(iter(linked_apps.values())) if len(linked_apps) == 1 else None
-            incoming_stage.application(app, application_image, "media-playback-start-symbolic")
-            heading = (app.title if app else tr("Multiple applications") if flows else tr("No stream identified"))
-            diagram.set_stage_title(0, heading)
+            fallback = "media-playback-start-symbolic"
+            if flows:
+                count = len(linked_apps)
+                heading = app.title if app else _n("{count} app", "{count} apps", count).format(count=count)
+                detail = "\n".join(sources)
+            elif unavailable:
+                heading, detail = tr("Unknown state"), unavailable
+            elif (session.optical_running if optical else session.playback_active):
+                heading = tr("Unknown app")
+                detail = tr("Output active · application not identified")
+                fallback = "signal-unknown-app"
+            else:
+                heading, detail = tr("No stream"), tr("No stream identified")
+            incoming_stage.application(app, application_image, fallback)
+            diagram.set_stage_title(0, heading, wrap=not flows)
             if flows:
                 rates = set().union(*flows.values())
                 incoming_stage.stream_rates(rates, rate_text)
             else:
                 incoming_stage.badges.set_visible(False)
             pcm_stage.format_values(pcm_rate, rate_text, pcm_encoding)
-            diagram.set_stage_title(3, output if optical else treatment)
-            diagram.set_stage_reading(0, "\n".join(sources) or tr("No stream identified"))
+            diagram.set_stage_title(3, output if optical else treatment,
+                                    wrap=not optical and treatment == tr("Unknown mode"))
+            diagram.set_stage_reading(0, detail)
             diagram.set_stage_reading(1, f"{sink}\n{node}" if sink else node)
             diagram.set_stage_reading(2, pcm)
             diagram.set_stage_reading(3, destination_details)
@@ -2875,7 +3068,14 @@ class Overview(Gtk.ApplicationWindow):
         stage = self.path_diagram.stages[3]
         stage.application(apps[0] if len(apps) == 1 else None, application_image,
                           "signal-graph" if meter else "audio-x-generic-symbolic")
-        self.path_diagram.set_stage_title(3, tr("Level meter") if meter else destination)
+        title = destination
+        if meter:
+            title = tr("Level meter")
+        elif linked and not apps:
+            title = tr("Linked app")
+        elif not source:
+            title = tr("Link unverified")
+        self.path_diagram.set_stage_title(3, title, wrap=not source)
         self.path_diagram.set_stage_reading(3, destination)
         active = False
         if source and source.state == "running" and status == tr("Capturing") and pcm:
@@ -2883,7 +3083,7 @@ class Overview(Gtk.ApplicationWindow):
                 active = any(math.isfinite(value) for value in self.meter.levels)
                 status = tr("Signal measured in PipeWire") if active else tr("Silence measured")
             elif linked:
-                active, status = True, tr("Capture active · signal not measured")
+                active, status = True, tr("Capturing · unmetered")
             elif measuring:
                 status = tr("Waiting for measurement")
         self.path_diagram.set_active(active)
@@ -2892,32 +3092,45 @@ class Overview(Gtk.ApplicationWindow):
             self.path_status.set_tooltip_text(status)
 
     @staticmethod
-    def path_flow(snapshot, optical):
+    def path_unavailable(snapshot, optical):
         session = snapshot.session if snapshot else None
-        if session is None:
-            return False, tr("Output unconfirmed")
+        if session is None or not snapshot.card:
+            return tr("Output unconfirmed")
         if not optical and (observed := zxr_pcm0_view(snapshot)) and observed.output == "Non confirmée":
-            return False, tr("Output unconfirmed")
-        settings = snapshot.card.settings if snapshot.card else {}
+            return tr("Output unconfirmed")
+        settings = snapshot.card.settings
         optical_switch = settings.get("optical") if optical else None
         if optical_switch and optical_switch.value is False:
-            return False, tr("Optical output disabled")
+            return tr("Optical output disabled")
         sink_id = session.optical_node if optical else session.analog_node
         mirror = settings.get("mirror") if optical else None
         if sink_id is None:
-            return False, tr("Mirroring requested · signal not measured") if mirror and mirror.value else tr("Output unconfirmed")
+            return tr("Mirroring requested · signal not measured") if mirror and mirror.value else tr("Output unconfirmed")
+        return None
+
+    @classmethod
+    def path_flow(cls, snapshot, optical):
+        if reason := cls.path_unavailable(snapshot, optical):
+            return False, reason
+        session = snapshot.session
+        sink_id = session.optical_node if optical else session.analog_node
+        mirror = snapshot.card.settings.get("mirror") if optical else None
         entries = [entry for entry in session.applications if sink_id in entry.sink_nodes]
         running = [entry for entry in entries if entry.running]
-        if not (session.optical_running if optical else session.playback_active) or not running:
+        output_active = session.optical_running if optical else session.playback_active
+        if not output_active or not running:
             if mirror and mirror.value:
                 return False, tr("Mirroring requested · signal not measured")
+            # A running sink alone cannot authorize a pulse or a meter.
+            if output_active:
+                return False, tr("Output active")
             uncertain = any(entry.running is None for entry in entries)
             return False, tr("Stream activity unknown") if uncertain else tr("No streams playing")
         level = audio.playback_level(snapshot) if not optical else None
         if ((session.optical_silent if optical else level and (level[1] or level[0] == 0))
                 or all(entry.muted is True or entry.volumes and not any(entry.volumes) for entry in running)):
             return False, tr("Muted")
-        return True, tr("Stream active · signal not measured")
+        return True, tr("Streaming · unmetered")
 
     def update_signal_activity(self, snapshot):
         if self.path_diagram is None or self.page != "playback":
@@ -2986,19 +3199,39 @@ class Overview(Gtk.ApplicationWindow):
         return bool(snapshot.capture_source(key) or
                     snapshot.card and key in snapshot.card.capture_formats)
 
+    def mixer_selected(self, key):
+        return (key == self.capture_key and not self.capture_paused
+                and (key != "what_u_hear" or not self.snapshot.card or self.snapshot.card.key != "zxr"
+                     or self.selected_mix_card == (self.snapshot.card.alsa, self.snapshot.card.pci)))
+
     def select_capture(self, _button, key):
         current = self.deferred_snapshot or self.snapshot
         if key not in CAPTURE_LABELS or not self.capture_available(current, key):
             return
+        card = current.card
+        mixer = self.page == "mixer" and card and card.key == "zxr"
+        if mixer and (self.capture_identity(current) != self.capture_identity(self.snapshot)
+                      or _button is not None and self.capture_source_buttons.get(key) is not _button):
+            return
         self.follow_capture = False
+        self.capture_paused = bool(mixer and key != "line" and self.mixer_selected(key))
         identity = self.capture_identity(current)
-        if identity:
+        if identity and not self.capture_paused:
             self.save_preference("capture_inputs", key, card_key=identity)
-        card = self.snapshot.card
         self.selected_mix_card = ((card.alsa, card.pci) if card and card.key == "zxr"
                                   and key == "what_u_hear" else None)
+        if mixer:
+            # The four strips already own their controls. Switch only the reader.
+            self.capture_key = key
+            if self.capture_paused:
+                self.last_capture.pop(key, None)
+            self.sync_capture_meter(current)
+            for update in self.live_updates:
+                update(current)
+            self.meter_changed(initial=True)
+            return
         if key == self.capture_key:
-            self.sync_capture_meter(self.deferred_snapshot or self.snapshot)
+            self.sync_capture_meter(current)
             return
         self.stop_listen()
         self.cancel_capture()
@@ -3096,7 +3329,7 @@ class Overview(Gtk.ApplicationWindow):
         capture = snapshot.capture_meter_target(self.capture_key)
         needs_selection = (capture is not None and capture.model == "zxr" and capture.source == "what_u_hear"
                            and self.selected_mix_card != (capture.alsa, capture.pci))
-        if needs_selection:
+        if needs_selection or self.capture_paused:
             capture = None
         self.meter.select_history_target(capture)
         target = (capture
@@ -3113,8 +3346,11 @@ class Overview(Gtk.ApplicationWindow):
             self.capture_retry_at = now + 10_000_000
             self.meter.start(target)
         elif not target:
-            message = (tr("Select What U Hear to measure its signal") if needs_selection else
-                       tr("Input muted") if capture and source and (source.muted or level and level[1])
+            optical_muted = (self.capture_key == "optical" and source and source.muted
+                             and snapshot.capture_target("optical"))
+            message = (tr("Measurement stopped") if self.capture_paused else
+                       tr("Select What U Hear to measure its signal") if needs_selection else
+                       tr("Input muted") if optical_muted or capture and source and (source.muted or level and level[1])
                        else tr("Measurement unavailable"))
             if self.meter.target or self.meter.message != message:
                 self.meter.stop(message)
@@ -3280,6 +3516,9 @@ class Overview(Gtk.ApplicationWindow):
         return ui_recording.render_capture(self, snapshot,
             panel=panel, stat=stat, display_text=display_text, capture_labels=CAPTURE_LABELS, pcm_text=pcm_text, rate_text=rate_text, column_flow=column_flow, drawing_available=DRAWING_AVAILABLE, meter_display=MeterDisplay)
 
+
+    def render_capture_clients(self, snapshot):
+        return self.render_applications(snapshot, capture=True)
 
     def render_applications(self, snapshot, *, capture=False):
         return ui_mixer.render_applications(self, snapshot, capture=capture, panel=panel, stat=stat,
@@ -3543,9 +3782,7 @@ class Overview(Gtk.ApplicationWindow):
         return playback, route, signal, support
 
     def read_preferences(self):
-        return preferences.read_preferences(self.preferences_file, themes=THEMES,
-            meter_rates=METER_INTERVALS, pages=NAV_PAGES.values(),
-            scout_modifiers=SCOUT_MODIFIERS, scout_keys=SCOUT_KEYS)
+        return read_application_preferences(self.preferences_file)
 
     def load_preferences(self):
         return preferences.load_preferences(self.read_preferences)
@@ -4012,10 +4249,12 @@ class Overview(Gtk.ApplicationWindow):
         self.capture_key = "mic"
         self.follow_capture = True
         self.selected_mix_card = None
+        self.capture_paused = False
         self.zxr_capture_expanded = False
         self.path_view = "analog"
         self.channel_selection = "FL"
-        self.test_notice = self.sbx_profile_choice = None
+        self.set_test_notice(None)
+        self.sbx_profile_choice = None
         self.balance.clear()
         self.last_capture.clear()
         self.pending_meter_presentations.clear()
@@ -4040,10 +4279,61 @@ class Overview(Gtk.ApplicationWindow):
         self.queue_request(target, trims=(value, 100) if channel == 0 else (100, value))
 
 
+class SoundWindow(Gtk.ApplicationWindow):
+    """Short-lived window with no main-window startup actions or meters."""
+    def __init__(self, app, demo):
+        from ui.sound import SoundPanel, SoundSession
+
+        super().__init__(application=app, title="Open Blaster", decorated=False, resizable=False)
+        self.preferences_file = Path(GLib.get_user_config_dir()) / "open-blaster" / "preferences.json"
+        prefs = {} if demo else preferences.load_preferences(lambda: read_application_preferences(self.preferences_file))
+        i18n.configure(prefs.get("language", "system"))
+        self.appearance = Appearance(self, prefs.get("theme", "system"))
+        self.panel = SoundPanel(self.submit, self.open_main, artwork, Overview.set_mute_icon, FADER_INTERVAL_MS)
+        self.set_child(self.panel)
+        self.demo = demo
+        self.session = SoundSession(self.panel, self.get_application, demo)
+        self.commands = self.session.commands
+        self.connect("close-request", self.stop)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.key_pressed)
+        self.add_controller(keys)
+        self.connect("notify::is-active", self.focus_changed)
+        self.session.start()
+
+    def key_pressed(self, controller, key, *_):
+        if key == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    def focus_changed(self, *_):
+        if not self.is_active() and self.get_visible():
+            self.close()
+
+    def open_main(self):
+        args = [str(ROOT / "open-blaster")]
+        if self.demo:
+            args.append("--demo")
+        try:
+            Gio.Subprocess.new(args, Gio.SubprocessFlags.NONE)
+        except GLib.Error as error:
+            self.panel.open_button.set_tooltip_text(str(error))
+            return
+        self.close()
+
+    def submit(self, *args):
+        self.session.submit(*args)
+
+    def stop(self, *_):
+        return self.session.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=tr("Open Blaster, a Creative audio interface"))
     parser.add_argument("--version", action="version", version=f"Open Blaster {APP_VERSION}")
     parser.add_argument("--demo", action="store_true", help=tr("show a simulated sound card and audio session (AE-9 by default)"))
+    parser.add_argument("--sound", action="store_true", help=tr("show the standalone sound controls"))
     parser.add_argument("--releve", action="store_true", help=tr("print the audio snapshot as JSON"))
     parser.add_argument("--debug", action="store_true", help=tr("enable detailed audio logging"))
     args = parser.parse_args()
@@ -4051,6 +4341,13 @@ def main():
                         datefmt="%H:%M:%S")
     if args.debug:
         LOG.setLevel(logging.DEBUG)
+
+    try:
+        require_pipewire()
+    except OSError as error:
+        print(error, file=sys.stderr)
+        return 1
+
     if args.releve:
         report = asdict(audio.demo() if args.demo else audio.observe())
         if card := report["card"]:
@@ -4071,6 +4368,8 @@ def main():
             report["session"].pop("optical_path", None)
             report["session"].pop("optical_levels", None)
             report["session"].pop("zxr_device", None)
+            for key in ("zxr_test_levels", "zxr_test_format", "zxr_test_stream"):
+                report["session"].pop(key, None)
             report["session"].pop("configured_sinks", None)
             report["session"].pop("ae9_optical_monitor", None)
             if route := report["session"]["playback_route"]:
@@ -4087,15 +4386,20 @@ def main():
     except RuntimeError as error:
         print(error, file=sys.stderr)
         return 1
-    app = Gtk.Application(application_id="org.openblaster.OpenBlaster",
-                          flags=Gio.ApplicationFlags.NON_UNIQUE)
+    app = Gtk.Application(application_id="org.openblaster.OpenBlaster.Sound" if args.sound else "org.openblaster.OpenBlaster",
+                          flags=Gio.ApplicationFlags.DEFAULT_FLAGS if args.sound and not args.demo
+                          else Gio.ApplicationFlags.NON_UNIQUE)
     app.set_accels_for_action("win.refresh", ["F5"])
     LOG.info("Open Blaster · GTK %d.%d.%d · %s.",
              Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version(),
              "simulation" if args.demo else "audio de la session")
 
     def activate(application):
-        Overview(application, args.demo, (1360, 900)).present()
+        if args.sound:
+            window = next(iter(application.get_windows()), None) or SoundWindow(application, args.demo)
+        else:
+            window = Overview(application, args.demo, (1360, 900))
+        window.present()
 
     def interrupt(signum):
         nonlocal interrupted

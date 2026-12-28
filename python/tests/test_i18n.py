@@ -30,6 +30,24 @@ class LanguageSelectionTest(unittest.TestCase):
                                          "LANG": "en_US"}, clear=True):
             self.assertEqual(i18n.language_for("system"), "fr")
 
+    def test_display_labels_are_reused_only_for_the_active_catalog(self):
+        from ui.text import display_text
+
+        self.addCleanup(i18n.configure)
+        for language, expected in (("fr", "Casque"), ("en", "Headphones"), ("fr", "Casque")):
+            catalog = i18n.translation(language)
+            with (patch.object(i18n, "translation", return_value=catalog),
+                  patch.object(catalog, "gettext", wraps=catalog.gettext) as translate):
+                i18n.configure(language)
+                self.assertEqual(display_text("Casque"), expected)
+                translate.reset_mock()
+                self.assertEqual(display_text("Casque"), expected)
+                self.assertEqual(display_text("Radio • 42"), "Radio • 42")
+                translate.assert_not_called()
+        with patch.object(i18n, "LOCALE_DIR", "/nonexistent"):
+            i18n.configure("fr")
+            self.assertEqual(display_text("Casque"), "Headphones")
+
     def test_missing_catalog_falls_back_to_source(self):
         with patch.object(i18n, "LOCALE_DIR", "/nonexistent"):
             self.assertEqual(i18n.translation("fr").gettext("Headphones"), "Headphones")

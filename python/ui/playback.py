@@ -8,7 +8,7 @@ import audio
 import help_text
 from cards import ae9 as ae9_card
 from i18n import gettext_text as tr, pgettext_text as _p
-from ui.channel_plan import SPEAKER_NAMES, SPEAKER_LAYOUTS
+from ui.channel_plan import SPEAKER_NAMES, SPEAKER_LAYOUTS, SpeakerRoom
 from ui.text import treatment_summary
 from ui.widgets import box, label
 
@@ -89,9 +89,14 @@ def render_analog(self, snapshot, *, panel, selected_output, stat, display_text,
     analog.append(heading)
     if card and card.key == "zxr":
         direct = audio.direct_pcm1(snapshot)
+        processing = self.live_stat(tr("Processing"), treatment_summary)
+        # Keep room for the wrapped idle reading when the PCM starts.
+        value = processing.get_last_child()
+        value.set_yalign(0)
+        value.add_css_class("zxr-processing")
         analog.append(self.detail_grid((
             self.live_stat(tr("Output"), lambda snap: display_text(selected_output(snap))),
-            self.live_stat(tr("Processing"), treatment_summary),
+            processing,
         ), ((280, 2),)))
         if self.optical_default() and not audio.optical_return_ports(snapshot):
             analog.append(label(tr("Port selection unavailable · check the PCM 0 port and ALSA setting."), "ob-subtle"))
@@ -374,7 +379,7 @@ def speaker_configuration(snapshot):
 
 
 def append_analog_plan(self, analog, settings, snapshot, output, configuration, names, *, display_text, ChannelPlan,
-                       calibration=None):
+                       calibration=None, drawing=True):
     columns = Gtk.Grid(column_homogeneous=True, column_spacing=12, row_spacing=12)
     self.render_balance(settings, snapshot, output, compact=True)
     if calibration is not None:
@@ -395,7 +400,7 @@ def append_analog_plan(self, analog, settings, snapshot, output, configuration, 
     else:
         plan = ChannelPlan(names, configuration, output == "Casque",
                            self.choose_channel, self.start_channel_test, self.stop_channel_test,
-                           self.ui_callbacks)
+                           self.ui_callbacks, drawing=drawing)
     self.channel_plan = plan
     columns.set_vexpand(True)
     columns.attach(settings, 0, 0, 3, 1)
@@ -422,7 +427,7 @@ def default_format(snap):
     return snap.session.node_rate, snap.session.node_format
 
 
-def render_playback_formats(self, snapshot, *, panel, stat, pcm_text):
+def render_playback_formats(self, snapshot, *, panel, stat, pcm_text, drawing_available):
     card, session = snapshot.card, snapshot.session
     fmt = panel("Format audio", template=True)
     requested = box(V, 8)
@@ -477,6 +482,10 @@ def render_playback_formats(self, snapshot, *, panel, stat, pcm_text):
         optical.append(self.live_stat(tr("Optical output · PCM 4"), optical_pcm))
     if card and (card.key == "ae9" or zxr and session and session.optical_sink):
         self.append_playback_meter(optical, optical=True)
+        if drawing_available:
+            self.optical_plan = SpeakerRoom({"FL": tr("Left"), "FR": tr("Right")})
+            self.optical_plan.set_visible(False)
+            optical.append(self.optical_plan)
     optical_mode = box(V, 8)
     mirror = box(V, 8)
     if card and card.key == "zxr":

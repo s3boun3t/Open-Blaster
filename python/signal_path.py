@@ -154,7 +154,7 @@ class SignalStage(Gtk.Grid):
                 self.icon.set_from_gicon(image.get_gicon())
                 return
             fallback = image.get_icon_name()
-        if fallback == "signal-graph":
+        if fallback in ("signal-graph", "signal-unknown-app"):
             set_svg(self.icon, fallback)
         else:
             self.icon.set_from_icon_name(fallback)
@@ -227,8 +227,12 @@ class SignalPathDiagram(Gtk.Overlay):
             self.connect("unmap", SignalPathDiagram.unmapped)
         self.reflow(0)
 
-    def set_stage_title(self, index, title):
+    def set_stage_title(self, index, title, *, wrap=False):
         heading = self.titles[index]
+        # Fixed status phrases can use two lines. Keep application names on one.
+        if heading.get_wrap() != wrap:
+            heading.set_lines(2 if wrap else -1)
+            heading.set_wrap(wrap)
         if heading.get_label() != title:
             heading.set_label(title)
             if index == 3:

@@ -75,7 +75,8 @@ from audio_core.targets import (
     application_stream, application_level, capture_level, capture_balance, capture_session_controls, capture_mixer_level,
     direct_pcm1, rca_direct, playback_gains, playback_level, ae9_session_level, playback_balance,
     processing_mode, ae9_processing_selection, requested_processing, zxr_rate_ready, rate_card_key, rate_choices, playable_now,
-    dsp_waiting_rate, treatment_display, zxr_processing_clock_block, ae9_format_ready, test_layout, testable_channels, can_test_channels,
+    zxr_test_blocker, dsp_waiting_rate, treatment_display, zxr_processing_clock_block, ae9_format_ready,
+    test_layout, testable_channels, can_test_channels,
 )
 from cards.ae9 import (
     ae9_voice_choices, ae9_setup_choices, ae9_dsp_choices,
@@ -1188,6 +1189,9 @@ def run_ae9_listen(target, mode, cancelled, expected, report, *, progress=None):
                                      Thread=Thread, LISTEN_PERMISSION=LISTEN_PERMISSION,
                                      LISTEN_EMITTED=LISTEN_EMITTED, change_capture=change_capture,
                                      stop_owned_monitor=stop_owned_monitor)
+
+
+channel_test_basis = _listening.channel_test_basis
 
 
 def test_channels(target, channels, cancelled, on_channel, *, expected=None):

@@ -227,6 +227,18 @@ class CommandController:
                     self.level_intents[target, other] = intent[0], readings[other]
 
     def refuse_ae9_request(self, presentation, latest, target, change):
+        if "channels" in change and getattr(target, "model", None) == "zxr":
+            if (latest and latest.playback_target() == target and presentation.test_cancel
+                    and not presentation.test_cancel.is_set() and change.keys() == {"channels", "mint_expected"}
+                    and change["mint_expected"] and change["mint_expected"] == audio.channel_test_basis(latest)
+                    and change["channels"] and all(c in audio.testable_channels(latest) for c in change["channels"])):
+                return False
+            if presentation.test_cancel:
+                presentation.test_cancel.set()
+                presentation.test_cancel = None
+            presentation.set_test_notice(tr("Test canceled: output or settings changed."))
+            presentation.sync_controls()
+            return True
         if not ((latest and latest.card and latest.card.key == "ae9") or getattr(target, "model", None) == "ae9"):
             return False
         if (latest and change.keys() == {"listen", "listen_expected"} and presentation.listen_cancel

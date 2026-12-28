@@ -76,11 +76,18 @@ class UserInstallationTest(unittest.TestCase):
         desktop = self.prefix / "share/applications/org.openblaster.OpenBlaster.desktop"
         self.assertIn(f'Exec="{launcher}"', desktop.read_text())
         self.assertEqual(json.loads(self.command(str(launcher), "--demo", "--releve").stdout)["card"]["key"], "ae9")
+        applet = self.prefix / "share/cinnamon/applets/son@openblaster"
+        self.assertFalse(applet.exists())
+        self.assertFalse((self.build / "stage/usr/share/cinnamon").exists())
+        self.assertFalse((self.prefix / "share/open-blaster/python/ui/sound_bridge.py").exists())
+        icon = self.prefix / "share/icons/hicolor/128x128/apps/org.openblaster.OpenBlaster.png"
+        self.assertTrue(icon.is_file())
         third_party = self.prefix / "share/open-blaster/third-party"
         third_party.write_text("keep", encoding="utf-8")
         for _ in range(2):
             self.invoke("uninstall.sh")
         self.assertFalse(launcher.exists())
+        self.assertFalse(applet.exists())
         self.assertFalse(desktop.exists())
         self.assertEqual(preference.read_text(), "unchanged")
         self.assertEqual(stat.S_IMODE(preference.stat().st_mode), 0o600)
@@ -113,6 +120,24 @@ class UserInstallationTest(unittest.TestCase):
         self.assertEqual(desktop.read_bytes(), expected)
         self.invoke("uninstall.sh")
         self.assertFalse(desktop.exists())
+
+    def test_upgrade_retires_only_owned_applet_files(self):
+        self.invoke("install.sh")
+        share = self.prefix / "share"
+        manifest = share / "open-blaster/.installed-files.json"
+        record = json.loads(manifest.read_bytes())
+        applet = share / "cinnamon/applets/son@openblaster"
+        applet.mkdir(parents=True)
+        for name in ("applet.js", "metadata.json", "icon.png"):
+            (applet / name).write_bytes(b"old")
+            record["files"][f"applet/{name}"] = sha256(b"old").hexdigest()
+        manifest.write_text(json.dumps(record))
+        extra = applet / "local.txt"
+        extra.write_text("keep")
+        self.invoke("install.sh")
+        self.assertEqual(list(applet.iterdir()), [extra])
+        self.assertEqual(extra.read_text(), "keep")
+        self.assertFalse(any(key.startswith("applet/") for key in json.loads(manifest.read_bytes())["files"]))
 
     def test_stale_catalog_requires_explicit_rebuild(self):
         catalog = self.build / "po/openblaster.mo"

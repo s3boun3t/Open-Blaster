@@ -195,19 +195,40 @@ class RecordingMeter:
         self.message = message
         self.changed()
 
-    def reader_reaped(self, process, result):
+    def reader_reaped(self, process, result, *, retry=True):
         try:
-            process.wait_finish(result)
+            confirmed = process.wait_finish(result)
         except GLib.Error:
             LOG.exception("Fin du lecteur de mesure non confirmée.")
-            return
+            confirmed = False
         if self.retiring is not process:
+            return
+        if not confirmed:
+            if retry and not self.closed:
+                self.confirm_exit(process)
             return
         self.retiring = None
         # Only follow() grants a continuing playback request. Capture must
         # qualify its source again on the next observation.
         if self.requested and not self.closed and not self.retry_timer:
             self.start(self.requested)
+
+    def confirm_exit(self, process):
+        # One more wait on the same child. Cancellation is not proof of
+        # exit: keep retiring set unless wait_finish actually succeeds.
+        cancel = Gio.Cancellable.new()
+
+        def expire():
+            cancel.cancel()
+            return GLib.SOURCE_REMOVE
+
+        def finished(child, result):
+            if not cancel.is_cancelled():
+                GLib.source_remove(timer)
+            self.reader_reaped(child, result, retry=False)
+
+        timer = GLib.timeout_add(1000, expire)
+        process.wait_async(cancel, finished)
 
     def confirm_capture(self, state):
         if state is True:

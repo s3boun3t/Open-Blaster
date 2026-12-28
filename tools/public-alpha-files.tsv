@@ -44,6 +44,7 @@ data/playback-icons/screen.svg	data/playback-icons/screen.svg
 data/playback-icons/signal-graph.svg	data/playback-icons/signal-graph.svg
 data/playback-icons/signal-pcm.svg	data/playback-icons/signal-pcm.svg
 data/playback-icons/signal-speakers.svg	data/playback-icons/signal-speakers.svg
+data/playback-icons/signal-unknown-app.svg	data/playback-icons/signal-unknown-app.svg
 data/playback-icons/speaker.svg	data/playback-icons/speaker.svg
 data/playback-icons/sub.svg	data/playback-icons/sub.svg
 data/resources.xml	data/resources.xml
@@ -158,6 +159,8 @@ python/tests/test_rate_preferences.py	python/tests/test_rate_preferences.py
 python/tests/test_rate_transitions.py	python/tests/test_rate_transitions.py
 python/tests/test_session_defaults.py	python/tests/test_session_defaults.py
 python/tests/test_signal_path.py	python/tests/test_signal_path.py
+python/tests/test_sound.py	python/tests/test_sound.py
+python/tests/test_ui_accessibility.py	python/tests/test_ui_accessibility.py
 python/tests/test_ui_effects.py	python/tests/test_ui_effects.py
 python/tests/test_ui_equalizer.py	python/tests/test_ui_equalizer.py
 python/tests/test_ui_footer.py	python/tests/test_ui_footer.py
@@ -199,6 +202,7 @@ python/ui/resources.py	python/ui/resources.py
 python/ui/sbx.py	python/ui/sbx.py
 python/ui/scout.py	python/ui/scout.py
 python/ui/settings.py	python/ui/settings.py
+python/ui/sound.py	python/ui/sound.py
 python/ui/text.py	python/ui/text.py
 python/ui/widgets.py	python/ui/widgets.py
 tools/prepare-public-alpha.py	tools/prepare-public-alpha.py

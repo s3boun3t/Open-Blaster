@@ -3,7 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from gi.repository import GLib, Gtk  # pyright: ignore[reportAttributeAccessIssue]
+from gi.repository import Gdk, GLib, GObject, Gsk, Gtk  # pyright: ignore[reportAttributeAccessIssue]
 
 
 DATA = Path(__file__).resolve().parents[1] / "data"
@@ -100,6 +100,37 @@ def set_svg(widget, name, active=False):
         refresh_svg(widget)
 
 
+class _ScoutFace(GObject.Object, Gdk.Paintable):
+    """Keep the static dial at its actual pixel size while the rings move."""
+
+    def __init__(self, icon, renderer):
+        super().__init__()
+        self.icon = icon
+        self.renderer = renderer.weak_ref()
+        self.texture = None
+
+    def do_get_intrinsic_width(self):
+        return self.icon.get_intrinsic_width()
+
+    def do_get_intrinsic_height(self):
+        return self.icon.get_intrinsic_height()
+
+    def do_get_intrinsic_aspect_ratio(self):
+        return self.icon.get_intrinsic_aspect_ratio()
+
+    def do_snapshot(self, snapshot, width, height):
+        renderer = self.renderer()
+        surface = renderer.get_surface() if renderer else None
+        if not surface or surface.get_scale() != 1 or not width.is_integer() or not height.is_integer():
+            self.icon.snapshot(snapshot, width, height)
+            return
+        if not self.texture or (self.texture.get_width(), self.texture.get_height()) != (width, height):
+            scene = Gtk.Snapshot()
+            self.icon.snapshot(scene, width, height)
+            self.texture = renderer.render_texture(scene.to_node())
+        self.texture.snapshot(snapshot, width, height)
+
+
 def refresh_svg(widget):
     if not widget.ob_svg:
         return
@@ -110,9 +141,19 @@ def refresh_svg(widget):
         return "#" + "".join(f"{round(c * 255):02x}" for c in colors[key])
 
     accent = "red" if name == "scout-v19.5" else "green" if active else "accent"
-    icon = svg(name, hex_color(accent), hex_color("text"),
-               hex_color("panel"), hex_color("control"), hex_color("muted"), hex_color("line"))
+    try:
+        icon = svg(name, hex_color(accent), hex_color("text"),
+                   hex_color("panel"), hex_color("control"), hex_color("muted"), hex_color("line"))
+    except FileNotFoundError:
+        if name != "signal-unknown-app":
+            raise
+        widget.set_from_icon_name("audio-x-generic-symbolic")
+        return
     if isinstance(widget, Gtk.Picture):
+        if name == "scout-v19.5" and active:
+            renderer = widget.get_native().get_renderer()
+            if isinstance(renderer, Gsk.CairoRenderer):
+                icon = _ScoutFace(icon, renderer)
         widget.set_paintable(icon)
     else:
         widget.set_from_paintable(icon)

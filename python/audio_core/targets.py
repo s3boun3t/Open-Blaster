@@ -98,23 +98,28 @@ def capture_meter_target(snapshot, key):
             or type(target.generation) is not int or target.generation != snapshot.generation):
         return None
     if key == "what_u_hear":
-        return target if source.stereo_mix and zxr_card.stereo_mix_meter(snapshot.card, source) else None
+        if source.stereo_mix and zxr_card.stereo_mix_meter(snapshot.card, source):
+            return replace(target, binding=None, name="")
+        return None
     if key not in ("line", "optical"):
         return None
+    if source.muted is False and zxr_dbpro_active(snapshot, key, target, source):
+        return replace(target, name="")
+
+
+def zxr_dbpro_active(snapshot, key, target, source):
     card, session = snapshot.card, snapshot.session
     binding = target.binding
     line_mute = card.capture_settings.get("line_mute")
     # Only follow an existing, externally used 48 kHz DBpro recording.
     # A meter must not open the PCM by itself or keep it open after the client exits.
-    if (zxr_card.separate_pcms(card) and binding
+    return (zxr_card.separate_pcms(card) and binding
             and session.zxr_device == (binding.device_id, binding.serial, binding.profile)
             and key in card.zxr_capture_running
             and card.capture_formats.get(key) == ((48000, 2), "S32_LE")
             and source.state == "running" and source.node_format == (48000, 2, "S32LE")
-            and source.channels == ("FL", "FR") and source.muted is False
-            and target.node_id in session.capture_stereo_nodes
-            and (key != "line" or line_mute and line_mute.value is False)):
-        return target
+            and source.channels == ("FL", "FR") and target.node_id in session.capture_stereo_nodes
+            and (key != "line" or line_mute and line_mute.value is False))
 
 
 def ae9_observation_ready(snapshot):
@@ -308,6 +313,27 @@ def capture_target(snapshot, key):
                 and snapshot.session.ae9_device[:3] == (binding.device_id, binding.serial, binding.profile)):
             return target
         return None
+    if snapshot.card.key == "zxr" and key in ("what_u_hear", "optical"):
+        binding = target.binding
+        source = snapshot.capture_source(key)
+        pcm = snapshot.card.capture_formats.get(key)
+        if (not binding or binding.route is not None or not target.name or not snapshot.card.mixer_readable
+                or not zxr_card.separate_pcms(snapshot.card) or not zxr_card.driver_ready(snapshot.card)
+                or type(snapshot.generation) is not int or snapshot.generation <= 0
+                or type(target.generation) is not int or target.generation != snapshot.generation
+                or not snapshot.session.wireplumber_seen
+                or snapshot.session.zxr_device != (binding.device_id, binding.serial, binding.profile)
+                or source.channels != ("FL", "FR") or not source.gains or source.muted is None):
+            return None
+        if key == "optical":
+            # Mute stops the reader, but the external stereo client must still be present.
+            return target if zxr_dbpro_active(snapshot, key, target, source) else None
+        if (snapshot.capture_meter_target(key)
+                and snapshot.session.zxr_profile_name in zxr_card.ZXR_STEREO_MIX_PROFILES
+                and (snapshot.card.mix_pcm_closed and pcm == (None, None)
+                     or pcm == ((48000, 2), "S32_LE") and source.node_format == (48000, 2, "S32LE"))):
+            return target
+        return None
     if snapshot.card.key == "ae7" and key in ae7.BOUND_CAPTURE_SOURCES:
         return target
     if (snapshot.card.key == "zxr" and key in zxr_card.BOUND_CAPTURE_SOURCES and target.binding
@@ -440,6 +466,8 @@ def capture_session_controls(snapshot, key, operation="volume"):
     if not target or target.generation is None or target.generation != snapshot.generation or not target.binding:
         return False
     if target.model == "zxr":
+        if key in ("what_u_hear", "optical"):
+            return operation in ("volume", "mute")
         return (snapshot.card.mic_switch_writable if operation == "mute" else
                 snapshot.card.mic_writable and bool(snapshot.card.mic_channels))
     source = snapshot.capture_source(key)
@@ -651,7 +679,68 @@ def ae9_format_ready(snapshot):
     return (not card.pcm and not session.playback_active) or bool(snapshot.ae9_playback_pcm())
 
 
+def zxr_test_blocker(snapshot):
+    """Only analog speakers with a confirmed stereo transport. No routing changes."""
+    card, session = snapshot.card, snapshot.session
+    if (snapshot.simulated or not card or card.key != "zxr" or not card.mixer_readable
+            or not zxr_card.meets_minimum_driver(card) or not zxr_card.driver_ready(card)
+            or type(snapshot.generation) is not int or snapshot.generation <= 0):
+        return tr("Test unavailable: ZxR driver or card identity unconfirmed.")
+    if session and (session.channels == 6 or "surround-51" in (session.zxr_profile_name or "")
+                    or zxr_card.speaker_layout(card) == "5.1"):
+        return tr("ZxR test unavailable in 5.1: only stereo FL/FR is qualified.")
+    target = snapshot.playback_target()
+    if (not target or not session.wireplumber_seen or session.default_output != "analogique"
+            or session.analog_node != target.route.node_id or session.channels != 2
+            or len(session.configured_sinks) > 1 or None in session.configured_sinks
+            or card.requested_output != "Enceintes" or ZXR_OUTPUTS.get(target.route.name) != target.route.output):
+        return tr("Test requires confirmed analog stereo speakers as the default output.")
+    direct = rca_direct(snapshot)
+    output = ae9_card.active_value(card.settings, "output")
+    if not (direct and session.analog_pcm == "1" and output == "Direct Stereo"
+            and ae9_card.active_value(card.settings, "direct_output") == "Speakers"
+            or target.route.output == "Enceintes" and session.analog_pcm == "0" and output == "Speakers"
+            and zxr_card.speaker_layout(card) in ("2.0", "2.1")):
+        return tr("Test requires confirmed analog stereo speakers as the default output.")
+    if ae9_card.active_value(card.settings, "mirror") is not False:
+        return tr("Test unavailable: optical mirroring is on or unconfirmed.")
+    if (not target.volume or not target.mute or card.master_enabled is not True
+            or not session.zxr_test_levels or not session.volume or session.volume[1] is not False
+            or not 0 < session.volume[0] <= 100
+            or not direct and (len(card.master_channels) != 2 or not all(
+                0 < level <= zxr_card.MASTER_MAX for level in card.master_channels))):
+        return tr("Check both speaker levels, mute and FL/FR channel order.")
+    if not zxr_test_pcm_valid(card, session, direct):
+        return tr("Test unavailable: stereo PCM format or route unconfirmed.")
+    return None
+
+
+def zxr_test_pcm_valid(card, session, direct):
+    allowed = rates.ZXR_DIRECT if direct else zxr_card.processed_rates(card)
+    if card.pcm is None:
+        valid_pcm = card.pcm_released and not session.playback_active
+    else:
+        valid_pcm = (
+            card.pcm_endpoint == ("pcm1p" if direct else "pcm0p") and card.pcm_started
+            and card.pcm == (session.node_rate, 2) and session.node_rate in allowed
+            and session.node_format == {"S32_LE": "S32LE", "S16_LE": "S16LE"}.get(card.pcm_format)
+            and session.zxr_test_format)
+    return card.pcm_confirmed and bool(valid_pcm)
+
+
+def zxr_test_basis(snapshot):
+    if zxr_test_blocker(snapshot):
+        return None
+    card, session = snapshot.card, snapshot.session
+    return (snapshot.playback_target(), card.driver, card.module_srcversion, card.module_build_id,
+            card.pci_id, card.subsystem_id, card.master_channels, session.volume, session.zxr_test_levels,
+            session.configured_sinks, tuple(card.settings.get(k) for k in (
+                "output", "direct_output", "speakers", "sbx_master", *zxr_card.ZXR_SPEAKER_CONTROLS)))
+
+
 def test_layout(snapshot):
+    if snapshot.card and snapshot.card.key == "zxr":
+        return () if zxr_test_blocker(snapshot) else ("FL", "FR")
     target = snapshot.playback_target()
     if (not target or target.model != "ae9" or not target.volume or not target.route.profile_confirmed
             or len(snapshot.session.ae9_defaults) != 3 or len(snapshot.session.ae9_defaults[0]) != 1
@@ -677,6 +766,8 @@ def testable_channels(snapshot):
     layout = test_layout(snapshot)
     if not layout:
         return ()
+    if snapshot.card.key == "zxr":
+        return layout
     if snapshot.card.requested_output == "Casque" or ae9_card.active_value(snapshot.card.settings, "direct") is True:
         return layout
     config = ae9_card.active_value(snapshot.card.settings, "speakers")

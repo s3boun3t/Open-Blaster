@@ -10,7 +10,7 @@ from gi.repository import Gtk
 
 import audio
 import help_text
-from i18n import gettext_text as tr
+from i18n import gettext_text as tr, pgettext_text as _p
 from ui.widgets import box, label
 from ui.text import display_text
 
@@ -356,7 +356,7 @@ def render_equalizer(self, snapshot, *, processing_view, panel, stat, selected_o
                       "ob-subtle"))
 
     listening = panel("Profils d’écoute par modèle", template=True)
-    listening.append(label(tr("Listening profiles unavailable."), "ob-subtle"))
+    listening.append(label(_p("alternate wording", "Unavailable"), "ob-subtle"))
     context = panel("Préréglages et sortie", template=True)
     context.append(stat("Configuration", display_text(selected_output(snapshot))))
     def preset_readback(snap):

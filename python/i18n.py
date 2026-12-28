@@ -43,6 +43,11 @@ def configure(choice="system", system_language=None):
         _current = gettext.NullTranslations()
 
 
+def current_catalog():
+    """Identity changes on every configure(), including fallback to English."""
+    return _current
+
+
 def gettext_text(message):
     return _current.gettext(message)
 

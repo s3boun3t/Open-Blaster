@@ -15,8 +15,29 @@ import stat
 import time
 
 LIBRARY = Path(__file__).with_name("pipewire_writer.so")
+MIN_PIPEWIRE = (1, 6, 2)
 FRESH_TIMEOUT = 3.
 PENDING = object()
+
+
+def require_pipewire(lib=None):
+    """Check the client library, independently of the Open Blaster module ABI."""
+    if lib is None:
+        lib = C.CDLL("libpipewire-0.3.so.0")
+    minimum = ".".join(map(str, MIN_PIPEWIRE))
+    try:
+        check_version = lib.pw_check_library_version
+        check_version.argtypes = (C.c_int, C.c_int, C.c_int)
+        check_version.restype = C.c_bool
+        if check_version(*MIN_PIPEWIRE):
+            return
+        version = lib.pw_get_library_version
+        version.argtypes = ()
+        version.restype = C.c_char_p
+        detected = (version() or b"?").decode("ascii", "replace")
+    except AttributeError as error:
+        raise OSError(f"PipeWire >= {minimum}: version unavailable") from error
+    raise OSError(f"PipeWire >= {minimum} required (installed: {detected})")
 
 
 class Blob(C.Structure):
@@ -26,6 +47,7 @@ class Blob(C.Structure):
 @lru_cache(maxsize=1)
 def load(path=LIBRARY):
     lib = C.CDLL(str(path))
+    require_pipewire(lib)
     ptr, slot, integer, u32, u64 = C.c_void_p, C.POINTER(C.c_void_p), C.c_int, C.c_uint32, C.c_uint64
     blob = C.POINTER(Blob)
     for name, (restype, *args) in {

@@ -299,7 +299,7 @@ class AdmissionTest(unittest.TestCase):
                 stop_listen=Mock(side_effect=lambda: self.assertFalse(writer.closing.is_set())),
                 cancel_rate_preview=Mock(side_effect=lambda: self.assertTrue(writer.closing.is_set())),
                 meter=Mock(), playback_meter=Mock(), optical_meter=Mock(), stop_channel_test=Mock(),
-                get_application=lambda: application,
+                set_test_notice=Mock(), get_application=lambda: application,
             )
             with patch("overview.GLib.idle_add", side_effect=lambda callback, *args: dispatched.append(
                 (callback, args),
@@ -309,6 +309,7 @@ class AdmissionTest(unittest.TestCase):
                     win.active_level = win.request_level = win.level_readback = object()
                     self.assertFalse(Overview.close_overview(win))
                     win.optical_meter.close.assert_called_once_with()
+                    win.set_test_notice.assert_called_once_with(None)
                     win.stop_listen.assert_called_once_with()
                     self.assertFalse(win.level_intents)
                     self.assertIsNone(win.request_level)

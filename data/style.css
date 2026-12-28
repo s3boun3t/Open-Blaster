@@ -304,7 +304,42 @@ scale.ob-volume-fader:disabled slider {
 .playback-speakers {
   background-image: linear-gradient(90deg, alpha(@ob_line, .32) 1px, transparent 1px),
                     linear-gradient(alpha(@ob_line, .32) 1px, transparent 1px);
-  background-size: 19px 19px;
+  background-size: 24px 24px;
+  background-color: @ob_bg;
+}
+.zxr-processing { min-height: 3em; }
+.playback-speakers .playback-channel {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 1px;
+}
+.playback-speakers .speaker-caption {
+  background: @ob_bg;
+  border-radius: 4px;
+  padding: 1px 3px;
+  font-size: .88em;
+  font-weight: 600;
+}
+.playback-speakers .speaker-screen {
+  border: 2px solid #596778;
+  border-bottom-width: 3px;
+  border-radius: 4px;
+  background: linear-gradient(155deg, @ob_accent_soft, @ob_panel);
+  color: @ob_text;
+  padding: 2px;
+  font-size: .82em;
+}
+.playback-speakers .speaker-stand {
+  background: #596778;
+}
+.playback-speakers .playback-channel:disabled {
+  background: none;
+  border-color: transparent;
+  color: @ob_muted;
+  opacity: 1;
+}
+.playback-speakers .playback-channel.testing:disabled {
+  color: @ob_accent;
 }
 .playback-test-dot {
   min-width: 7px;

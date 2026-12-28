@@ -17,6 +17,7 @@ from rate_preferences import RatePlan
 from i18n import gettext_text as tr
 from cards import ae9 as ae9_card
 from audio_observer import AudioObserver
+from pipewire_native import require_pipewire
 LOG = logging.getLogger("open_blaster.writer")
 CURRENT = ContextVar("audio_writer", default=None)
 GENERATIONS = count(1)
@@ -42,6 +43,7 @@ class WriteRefused(OSError):
 
 def load_transport():
     lib = C.CDLL(str(Path(__file__).with_name("pipewire_writer.so")))
+    require_pipewire(lib)
     ptr, integer, u32, u64 = C.c_void_p, C.c_int, C.c_uint32, C.c_uint64
     signatures = {
         "open": (ptr, integer),

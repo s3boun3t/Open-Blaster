@@ -223,3 +223,49 @@ class CrystalVoiceTest(TestCase):
                 player.stdin.close.assert_called_once()
         finally:
             audio.CURRENT.reset(token)
+
+    def test_warmup_broken_pipe_still_releases_owned_monitor(self):
+        first = headphones()
+        first = replace(first, card=replace(first.card, processing="DSP"))
+        ready = replace(first, card=replace(first.card, pcm=(48000, 2), pcm_endpoint="pcm0p"),
+                        session=replace(first.session, ae9_test_links=("FL", "FR")))
+        writer = MagicMock()
+        writer.closing.is_set.return_value = False
+        self.addCleanup(audio.CURRENT.reset, audio.CURRENT.set(writer))
+        self.addCleanup(audio.TEST_TOKEN.reset, audio.TEST_TOKEN.set("outer"))
+        for owned in (True, False):
+            with self.subTest(owned=owned):
+                cancel = Event()
+
+                def change(*args, **kwargs):
+                    if owned:
+                        audio.LISTEN_EMITTED.get().set()
+                    return with_voice(first, monitor=True), None if owned else "external"
+
+                with (patch.object(audio, "observe", side_effect=[first, ready, first]),
+                      patch.object(audio, "ae9_dsp_path_ready", return_value=False),
+                      patch.object(audio, "alsa_target_card", return_value=MagicMock()),
+                      patch.object(audio.mixer, "Mixer") as mixer,
+                      patch.object(audio, "change_capture", side_effect=change) as send,
+                      patch.object(audio, "stop_owned_monitor", side_effect=OSError("unconfirmed")) as stop,
+                      patch.object(audio, "Thread"), patch.object(audio, "listen_process") as player,
+                      self.assertLogs("audio_core.listening", level="ERROR")):
+                    player.return_value.stdin.close.side_effect = BrokenPipeError("pipe")
+                    _, error = audio.run_ae9_listen(first.capture_target("mic"), "hardware", cancel,
+                                                    audio.ae9_listen_basis(first), lambda mode: cancel.set())
+                    self.assertIn("pipe", error)
+                    self.assertIn("unconfirmed" if owned else "external", error)
+                    self.assertEqual(stop.call_count, int(owned))
+                    send.assert_called_once()
+                    mixer.return_value.close.assert_called_once()
+                    self.assertEqual(audio.TEST_TOKEN.get(), "outer")
+
+    def test_monitor_stop_refuses_replaced_card(self):
+        first = headphones()
+        target = first.capture_target("mic")
+        handle, card = MagicMock(), MagicMock()
+        with (patch.object(audio, "alsa_target_card", return_value=card),
+              patch.object(audio, "observe_card", return_value=replace(first.card, driver="changed"))):
+            with self.assertRaises(audio.WriteRefused):
+                audio.stop_owned_monitor(handle, card, target, first.card)
+        handle.set.assert_not_called()

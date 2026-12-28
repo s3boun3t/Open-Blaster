@@ -186,3 +186,160 @@ class PlaybackPageTest(unittest.TestCase):
                     if expanded:
                         self.assertTrue(scale.has_focus())
                     queue.assert_not_called()
+
+    def test_demo_label_button_sequence_stop_and_motion_preference(self):
+        from test_gtk_resize import pump_until
+
+        w = self.window
+        w.show_page("settings")
+        w.select_demo_card("ae7")
+        w.show_page("playback")
+        w.present()
+        plan = w.channel_plan
+        room = plan.room
+        settings = w.get_settings()
+        animations = settings.get_property("gtk-enable-animations")
+        self.addCleanup(settings.set_property, "gtk-enable-animations", animations)
+        settings.set_property("gtk-enable-animations", True)
+        pump_until(lambda: room.get_height() > 0 and not w.resize_animations_paused)
+        self.assertFalse(room.origins)
+        button = plan.buttons["FR"]
+        self.assertTrue(room.markers["FR"][1].is_ancestor(button))
+        self.assertTrue(button.grab_focus())
+        with patch.object(w, "queue_request") as queue:
+            button.emit("clicked")
+            pump_until(lambda: plan.stop.get_mapped() and room.timer)
+            self.assertEqual(room.levels, {"FR": None})
+            self.assertTrue(plan.stop.is_sensitive())
+            settings.set_property("gtk-enable-animations", False)
+            self.assertFalse(room.timer)
+            self.assertEqual(set(room.origins), {"FR"})
+            settings.set_property("gtk-enable-animations", True)
+            self.assertTrue(room.timer)
+            w.presentation_suspended = True
+            w.sync_path_visibility()
+            self.assertFalse(room.timer)
+            w.presentation_suspended = False
+            w.sync_path_visibility()
+            self.assertTrue(room.timer)
+            plan.stop.emit("clicked")
+            self.assertTrue(w.test_notice_timer)
+            self.assertFalse(room.origins)
+            self.assertFalse(room.timer)
+            self.assertFalse(plan.stop.get_visible())
+            plan.start.emit("clicked")
+            self.assertFalse(w.test_notice_timer)
+            self.assertEqual(set(room.origins), {"FL"})
+            pump_until(lambda: w.test_active == "FR")
+            self.assertEqual(set(room.origins), {"FR"})
+            w.show_page("settings")
+            self.assertFalse(room.timer or w.test_timer)
+            queue.assert_not_called()
+
+    def test_measured_channels_and_optical_are_independent(self):
+        from gi.repository import GLib
+        from test_ae9_outputs import with_playback
+        from test_gtk_resize import pump_until
+
+        w = self.window
+        channels = audio.ae9_card.SURROUND_CHANNELS
+        snap = with_playback(setup_sample(), 6, channels)
+        analog = audio.PlaybackMonitor(snap.card.pci, 120, "fixture", 1, snap.generation, channels=channels)
+        digital = replace(analog, serial=122, channels=("FL", "FR"))
+        snap = replace(snap, card=replace(snap.card, optical_pcm=((48000, 2), "S32_LE"),
+                       ae9_optical_pcm_audio=True, ae9_running_pcms=frozenset(("pcm0p", "pcm4p"))),
+                       session=replace(snap.session, monitor=analog, playback_active=True,
+                       optical_node=22, optical_sink="S/PDIF", optical_rate=48000, optical_format="S32LE",
+                       optical_running=True, ae9_optical_monitor=digital))
+        with patch.object(w.playback_meter, "start"), patch.object(w.optical_meter, "start"):
+            w.render(snap)
+            w.render(replace(snap))
+            w.show_page("playback")
+            w.present()
+            room, optical = w.channel_plan.room, w.optical_plan
+            pump_until(lambda: room.get_height() > 0 and not w.resize_animations_paused)
+            self.assertEqual(set(optical.markers), {"FL", "FR"})
+            self.assertFalse(any(isinstance(widget, Gtk.Button) for widget in descendants(optical)))
+            for meter, target, levels, notify in (
+                    (w.playback_meter, analog, (-9., -float("inf"), -12., -18., -24., -30.), w.playback_meter_changed),
+                    (w.optical_meter, digital, (-float("inf"), -15.), w.optical_meter_changed)):
+                self.assertEqual(meter.requested, target)
+                meter.target = target
+                meter.levels = levels
+                meter.sample_time = GLib.get_monotonic_time()
+                notify()
+            self.assertEqual(room.levels, {"FL": -9., "FC": -12., "LFE": -18., "RL": -24., "RR": -30.})
+            self.assertEqual(optical.levels, {"FR": -15.})
+            self.assertTrue(room.origins)
+            timer, expiry = room.timer, room.expiry
+            self.assertTrue(timer)
+            with patch.object(room.canvas, "queue_draw") as draw:
+                for i in range(10):
+                    w.playback_meter.levels = (-10. - i, -30. if i % 2 else -65., -12., -18., -24., -30.)
+                    w.playback_meter.sample_time = GLib.get_monotonic_time()
+                    w.playback_meter_changed()
+                self.assertEqual((room.timer, room.expiry), (timer, expiry))
+                draw.assert_not_called()
+                room.tick()
+                draw.assert_called_once_with()
+            pump_until(lambda: not room.origins)
+            self.assertFalse(room.timer)
+            meter = w.playback_meter
+            meter.sample_time = GLib.get_monotonic_time()
+            meter.target = replace(analog, generation=analog.generation + 1)
+            w.playback_meter_changed()
+            self.assertFalse(room.levels)
+            meter.target = analog
+            w.playback_meter_changed()
+            self.assertTrue(room.origins)
+            meter.peaks, meter.levels = meter.levels, (-float("inf"),) * 6
+            w.playback_meter_changed()
+            self.assertFalse(room.origins or room.timer)
+            self.assertEqual(optical.levels, {"FR": -15.})
+            w.render(replace(snap, card=replace(snap.card, ae9_optical_pcm_audio=False)))
+            self.assertFalse(w.optical_plan.get_visible())
+            self.assertFalse(optical.origins or optical.timer)
+
+
+class WaveGeometryTest(unittest.TestCase):
+    def test_native_speed_spacing_and_budget(self):
+        from ui.channel_plan import WaveState, WAVE_INTERVAL_MS
+
+        self.assertEqual(WAVE_INTERVAL_MS, 50)
+        for db, period in ((-59, 739220), (-30, 521739), (0, 400000), (6, 400000)):
+            wave = WaveState()
+            self.assertEqual(len(wave.advance(198, 0, db)), 1)
+            self.assertEqual(len(wave.advance(198, period - 5, db)), 1)
+            fronts = wave.advance(198, period + 5, db)
+            self.assertEqual(len(fronts), 2)
+            self.assertAlmostEqual(fronts[-1].radius, 68, places=2)
+            self.assertLess(fronts[-1].alpha, fronts[0].alpha)
+            for now in range(800000, 6100000, 50000):
+                fronts = wave.advance(198, now, db)
+                self.assertLessEqual(len(fronts), 4)
+                self.assertTrue(all(28 <= f.radius < 188 for f in fronts))
+            self.assertEqual(len(fronts), 4)
+
+    def test_integrated_motion_and_silence(self):
+        from ui.channel_plan import WaveState
+
+        wave = WaveState()
+        wave.advance(198, 0, -55)
+        old = 28
+        for i, db in enumerate([-55] * 4 + [0] * 9 + [-55] * 8, 1):
+            now = i * 50000
+            radius = wave.advance(198, now, db)[-1].radius
+            self.assertTrue(2.66 < radius - old <= 5.001)
+            self.assertEqual(wave.advance(198, now, -30)[-1].radius, radius)
+            if i == 5:
+                self.assertLess(radius - old, 3.5)
+            if i == 13:
+                self.assertGreater(radius - old, 4.7)
+            old = radius
+        for silent in (-float("inf"), float("nan"), -60):
+            self.assertFalse(wave.advance(198, 1100000, silent))
+            self.assertEqual(wave.advance(198, 1200000, 0)[0].radius, 28)
+        self.assertEqual(len(wave.advance(198, -1, -6)), 1)
+        self.assertFalse(wave.advance(38, 0, -6))
+        self.assertEqual(len(wave.advance(198, 0, None)), 1)
+        self.assertEqual(len(wave.advance(198, 510000, None)), 3)

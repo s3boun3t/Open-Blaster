@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Shared translated display of technical states."""
 from dataclasses import dataclass
+from functools import lru_cache
 
 import audio
-from i18n import gettext_text as tr
+from i18n import current_catalog, gettext_text as tr
 
 RATE_SAVE_ERROR = "Enregistrement de la préférence de fréquence impossible."
 
 
-def display_text(text):
-    # Technical route values remain untouched until they reach a widget.
-    translations = {
+@lru_cache(maxsize=1)
+def _display_translations(catalog):
+    # Cache only the fixed vocabulary, never text supplied by a stream.
+    tr = catalog.gettext
+    return {
         "Casque": tr("Headphones"), "Enceintes": tr("Speakers"),
         audio.zxr_card.ACM_DIRECT: tr("ACM Direct headphones"),
         "Carte · arrière": tr("Card · rear"),
@@ -123,6 +126,10 @@ def display_text(text):
         "Standard · 4/s": tr("Standard · 4/s"),
         "Économie · 2/s": tr("Economy · 2/s"),
     }
+
+
+def display_text(text):
+    # Technical route values remain untouched until they reach a widget.
     if not isinstance(text, str):
         return text
     if text.startswith(audio.RATE_PCM_INCOMPLETE):
@@ -130,7 +137,7 @@ def display_text(text):
     route = text.removesuffix(" · consigne ALSA")
     if route != text and route in ("Casque", "Enceintes"):
         return tr("{output} · ALSA setting").format(output=display_text(route))
-    return translations.get(text, text)
+    return _display_translations(current_catalog()).get(text, text)
 
 
 @dataclass(frozen=True)

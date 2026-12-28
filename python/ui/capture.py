@@ -145,10 +145,15 @@ def render_zxr_mic_equalizer(self, snapshot):
     return panel
 
 
-def capture_slider(self, parent, title, key, minimum, value, source=None, vertical=False):
+def capture_slider(self, parent, title, key, minimum, value, source=None, vertical=False, *, mute_context=None):
     capture_key = source or self.capture_key
     snapshot = self.snapshot
-    target = snapshot.capture_target(capture_key) if snapshot else None
+    # Keep the strip bound to this node while its external client comes and goes.
+    # Sensitivity and every submission still require a fresh writable target.
+    if vertical and capture_key == "optical" and snapshot and snapshot.card and snapshot.card.key == "zxr":
+        target = snapshot.identified_capture(capture_key)
+    else:
+        target = snapshot.capture_target(capture_key) if snapshot else None
 
     def submit(current):
         latest = self.snapshot
@@ -168,10 +173,11 @@ def capture_slider(self, parent, title, key, minimum, value, source=None, vertic
 
     mute = None
     if key == "volume":
-        mute = self.mute_button(lambda _button: self.capture_mute(target), "entrée")
+        mute = self.mute_button(lambda _button: self.capture_mute(target), "entrée", context=mute_context)
         mute.set_name(f"audio-control-capture-{capture_key}-mute")
-        self.capture_widgets.append((mute, bool(snapshot and audio.capture_session_controls(
-            snapshot, capture_key, "mute"))))
+        self.capture_widgets.append((mute, lambda snap: bool(
+            target and snap.capture_target(capture_key) == target
+            and audio.capture_session_controls(snap, capture_key, "mute"))))
 
         def update(snapshot):
             level = audio.capture_level(snapshot, capture_key)

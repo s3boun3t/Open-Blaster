@@ -4,6 +4,10 @@
 The caller supplies the existing context variables, observation and
 admission functions. Streams and cleanup retain their transaction lifetime.
 """
+from concurrent.futures import CancelledError
+from contextlib import nullcontext
+import fcntl
+import logging
 import os
 import re
 import struct
@@ -21,7 +25,7 @@ from cards.ae9 import ae9_master_basis
 from .card_readback import mixer_control
 from .effects import ae9_voice_basis
 from .profiles import ae9_setup_basis
-from .targets import capture_level, test_layout, testable_channels
+from .targets import capture_level, test_layout, testable_channels, zxr_test_basis, zxr_test_pcm_valid
 
 
 def ae9_listen_basis(snapshot):
@@ -183,7 +187,7 @@ def run_ae9_listen(target, mode, cancelled, expected, report, *, progress=None,
                     raise WriteRefused(refused)
                 cancelled.wait(.03)
         if cancelled.is_set() or writer.closing.is_set():
-            return observe(), None
+            raise CancelledError
         if mode == "hardware":
             if player and snap.card.processing != "DSP":
                 raise WriteRefused(refused)
@@ -226,30 +230,43 @@ def run_ae9_listen(target, mode, cancelled, expected, report, *, progress=None,
                 progress(snap)
                 next_report = time.monotonic() + .4
             cancelled.wait(.05)
+    except CancelledError:
+        pass
     except (OSError, ValueError) as exc:
         error = str(exc)
     finally:
         expiry = 0.
         done.set()
-        for proc in (player, recorder):
-            if proc and proc.poll() is None:
-                proc.kill()
-            if proc:
-                proc.wait()
-        if feeder:
-            feeder.join()
-        for proc, stream in ((player, "stdin"), (recorder, "stdout")):
-            if proc:
-                getattr(proc, stream).close()
-        TEST_TOKEN.reset(marker)
-        if handle:
+
+        def finish(operation, *args):
+            nonlocal error
             try:
-                if owned:
-                    stop_owned_monitor(handle, card, target, first.card)
-            except OSError as exc:
-                error = str(exc)
-            finally:
-                handle.close()
+                operation(*args)
+            except Exception as exc:
+                # A failed cleanup must never skip another release or hide
+                # the original failure (especially an unconfirmed stop).
+                logging.getLogger(__name__).exception("Fin de l’écoute micro")
+                error = "\n".join(filter(None, (error, str(exc) or type(exc).__name__)))
+
+        # A buffered pipe can still raise EPIPE on close after the player
+        # was killed. Release our hardware activation before draining it.
+        finish(TEST_TOKEN.reset, marker)
+        if handle is not None:
+            if owned:
+                finish(stop_owned_monitor, handle, card, target, first.card)
+            finish(handle.close)
+        for proc in (player, recorder):
+            if proc is not None:
+                finish(proc.kill)
+        for proc in (player, recorder):
+            if proc is not None:
+                finish(proc.wait)
+        if feeder is not None and feeder.ident is not None:
+            finish(feeder.join)
+        if player is not None:
+            finish(player.stdin.close)
+        if recorder is not None:
+            finish(recorder.stdout.close)
     return observe(), error
 
 
@@ -262,17 +279,47 @@ def channel_block(layout, channel, start, *, _producer=None):
     return producer(layout, channel, start)
 
 
+def zxr_pcm(card):
+    if card.pcm:
+        return card.pcm_endpoint, card.pcm_started, card.pcm, card.pcm_format
+
+
+def channel_test_basis(snapshot):
+    if snapshot.card and snapshot.card.key == "zxr":
+        basis = zxr_test_basis(snapshot)
+        return (basis, zxr_pcm(snapshot.card)) if basis else None
+    return ae9_setup_basis(snapshot)
+
+
 def test_channels(target, channels, cancelled, on_channel, *, expected=None,
                   observe, session_environment, Thread, TEST_TOKEN):
     """Start silent. Require the exact client links and PCM before every short lease."""
-    refused = tr("Channel test unavailable: the stream destination could not be guaranteed.")
+    refused = (tr("Test canceled: output or settings changed.") if target and target.model == "zxr"
+               else tr("Channel test unavailable: the stream destination could not be guaranteed."))
     writer = CURRENT.get()
     first = observe()
     if (not writer or not cancelled or cancelled.is_set() or not channels or not expected
-            or first.playback_target() != target or ae9_setup_basis(first) != expected
+            or writer.closing.is_set() or not target or first.playback_target() != target
+            or channel_test_basis(first) != expected or len(set(channels)) != len(channels)
             or not all(ch in testable_channels(first) for ch in channels)):
         return first, refused
+    route = target.route
+    binding = (writer.bound(target.generation, route.node_id, route.serial, route.device_id, route.device_serial)
+               if target.model == "zxr" else nullcontext())
+    try:
+        with binding:
+            return stream_channels(first, target, channels, cancelled, on_channel, expected, writer,
+                                   refused, observe, session_environment, Thread, TEST_TOKEN)
+    except OSError as exc:
+        return first, str(exc)
+
+
+def stream_channels(first, target, channels, cancelled, on_channel, expected, writer,
+                    refused, observe, session_environment, Thread, TEST_TOKEN):
     layout = test_layout(first)
+    zxr = target.model == "zxr"
+    pcm = expected[1] if zxr else None
+    stream = ()
     try:
         producer = NativeTone()
     except (OSError, AttributeError) as error:
@@ -284,67 +331,156 @@ def test_channels(target, channels, cancelled, on_channel, *, expected=None,
             "{ node.dont-fallback=true node.dont-move=true node.dont-reconnect=true "
             "stream.dont-remix=true openblaster.test.token=" + token + " }", "-"]
     try:
-        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, env=session_environment())
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=session_environment(), bufsize=0, pipesize=4096)
     except OSError:
-        return first, refused
+        return first, tr("Test unavailable: player could not start.")
     lease = (None, 0)
+    consumed = (None, 0)
+    emitted = False
     done = Event()
+    incomplete = tr("Speaker test incomplete: playback data not confirmed.")
+    duration = 28800
+    period = FRAMES / 48000
 
     def feed():
-        previous, cursor = None, 0
+        nonlocal consumed, emitted
+        previous = None
+        cursor = sent = 0
         try:
+            fd = proc.stdin.fileno()
+            os.set_blocking(fd, False)
+            capacity = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)
+            next_block = time.monotonic()
             while not (done.is_set() or cancelled.is_set() or writer.closing.is_set()):
+                # Pace even the silent pre-roll. Never fill a large pipe ahead of playback.
+                if done.wait(max(0, next_block - time.monotonic())):
+                    break
                 channel, until = lease
                 if channel != previous:
-                    previous, cursor = channel, 0
-                play = channel if cursor < 28800 and time.monotonic() < until else None
-                proc.stdin.write(channel_block(layout, play, cursor, _producer=producer))
-                proc.stdin.flush()
-                cursor += 240
+                    previous, cursor, sent = channel, 0, 0
+                play = channel if cursor < duration and time.monotonic() < until else None
+                block = channel_block(layout, play, cursor, _producer=producer)
+                if done.is_set() or cancelled.is_set() or writer.closing.is_set():
+                    break
+                now = time.monotonic()
+                if channel != lease[0] or (play and now >= until):
+                    continue
+                if play and not any(block):
+                    break
+                # Both layouts fit in PIPE_BUF. A full nonblocking pipe accepts nothing.
+                written = proc.stdin.write(block)
+                if written is None:
+                    done.wait(.002)
+                    continue
+                if written != len(block):
+                    break
+                next_block = max(now, next_block + period)
+                if play:
+                    emitted = True
+                    cursor += FRAMES
+                if play or cursor == duration:
+                    # Only bytes beyond the pipe capacity must have been read by pw-play.
+                    # Trailing silence proves consumption of the last tone block.
+                    sent += written
+                    consumed = channel, min(cursor, max(0, sent - capacity) // (2 * len(layout)))
         except (OSError, ValueError):
             pass
         finally:
             done.set()
 
+    # The first full tone block can precede the channel announcement.
+    changed = WriteRefused(refused)
     feeder = Thread(target=feed, daemon=True)
     marker = TEST_TOKEN.set(token)
-    feeder.start()
     error = None
     try:
+        feeder.start()
         for channel in channels:
             start = None
+            announced = False
             deadline = time.monotonic() + 2
             while not cancelled.is_set() and not writer.closing.is_set():
+                observed_at = time.monotonic()
                 snap = observe()
                 now = time.monotonic()
-                if (done.is_set() or proc.poll() is not None or snap.playback_target() != target
-                        or ae9_setup_basis(snap) != expected or test_layout(snap) != layout):
-                    raise WriteRefused(refused)
-                if (snap.session.ae9_test_links != tuple(sorted(layout)) or not snap.card.pcm
-                        or snap.card.pcm_endpoint != "pcm0p" or not snap.card.processing):
-                    if start is not None or now > deadline:
+                if cancelled.is_set() or writer.closing.is_set():
+                    break
+                if done.is_set() or proc.poll() is not None:
+                    raise WriteRefused(incomplete)
+                if zxr and now >= observed_at + .18:
+                    raise WriteRefused(tr("Test interrupted: check exceeded 180 ms."))
+                if snap.playback_target() != target or test_layout(snap) != layout:
+                    raise changed
+                linked = snap.session.ae9_test_links == tuple(sorted(layout))
+                if zxr:
+                    current = zxr_pcm(snap.card)
+                    links = snap.session.zxr_test_stream
+                    if not writer.matches(target.generation) or zxr_test_basis(snap) != expected[0]:
+                        raise changed
+                    if pcm and current != pcm:
+                        raise WriteRefused(tr("Test interrupted: PCM changed."))
+                    if stream and links != stream:
+                        raise WriteRefused(tr("Test interrupted: playback stream changed."))
+                    pcm = current
+                    ready = linked and pcm and links and snap.session.playback_active
+                    if ready:
+                        stream = links
+                else:
+                    if ae9_setup_basis(snap) != expected:
                         raise WriteRefused(refused)
+                    ready = linked and snap.card.pcm and snap.card.pcm_endpoint == "pcm0p" and snap.card.processing
+                if start is None and now >= deadline:
+                    raise WriteRefused(tr("Test unavailable: playback not ready in 2 s."))
+                if not ready:
+                    if stream or start is not None:
+                        raise WriteRefused(tr("Test interrupted: channel links lost.") if not linked else
+                                           tr("Test interrupted: playback stopped."))
                 else:
                     if start is None:
                         start = now
+                    lane, frames = consumed
+                    if not announced and lane == channel and frames >= FRAMES:
                         on_channel(channel)
-                    if now - start > .85:
+                        announced = True
+                    if now - start >= .85:
+                        if lane != channel or frames != duration:
+                            raise WriteRefused(incomplete)
                         break
-                    lease = (channel, now + .18)
+                    lease = (channel, min(start + .85, (observed_at if zxr else now) + .18))
                 cancelled.wait(.03)
             lease = (None, 0)
             if cancelled.is_set() or writer.closing.is_set():
                 break
     except OSError as exc:
-        error = str(exc)
+        error = exc
     finally:
         TEST_TOKEN.reset(marker)
         done.set()
         proc.kill()
         proc.wait()
-        feeder.join()
+        if feeder.ident is not None:
+            feeder.join()
         try:
             proc.stdin.close()
         except OSError:
             pass
-    return observe(), error
+    if error is not None:
+        error = (tr("Test interrupted: output or settings changed.")
+                 if zxr and emitted and error is changed else str(error))
+    final = observe()
+    if writer.closing.is_set():
+        cancelled.set()
+    if not error and not cancelled.is_set() and zxr:
+        # The player consumed every channel before shutdown. Its PCM may now
+        # be between running and closed. Keep the final check independent.
+        if not writer.matches(target.generation) or final.playback_target() != target:
+            error = tr("Test sent. Output unconfirmed.")
+        elif (basis := zxr_test_basis(final)) != expected[0]:
+            if basis:
+                error = tr("Test sent. Settings changed.")
+            elif not zxr_test_pcm_valid(final.card, final.session, final.session.analog_pcm == "1"):
+                error = tr("Test sent. PCM unconfirmed.")
+            else:
+                error = tr("Test sent. Final check inconclusive.")
+    return final, error

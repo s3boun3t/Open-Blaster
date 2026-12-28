@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | `guides.svg`, `headphone.svg`, `listener.svg`, `screen.svg`, `speaker.svg`, `sub.svg` | Speaker plan in Open Blaster V19.5, `speaker-plan.js`. The paths or shape coordinates match the local kit and HTML. | Project source identified. The checked local source carries no individual credit or inherited notice. |
 | `scout-v19.5.svg` | Radar in Open Blaster V19.5, `treatment-modes.js`. The four paths and dial structure match. | Project source identified. The checked local source carries no individual credit or inherited notice. |
-| `signal-graph.svg`, `signal-pcm.svg`, `signal-speakers.svg` | Three original Open Blaster pictograms drawn for this candidate. They retain the existing view box and theme accent. | The replacement SVGs carry SPDX GPL-2.0-only identifiers. |
+| `signal-graph.svg`, `signal-pcm.svg`, `signal-speakers.svg`, `signal-unknown-app.svg` | Four original Open Blaster pictograms drawn for this candidate. They retain the existing view box and theme accent. | The SVGs carry SPDX GPL-2.0-only identifiers. |
 
 The card, ACM and connector illustrations and the official Open Blaster icon (`assets/icons/open-blaster.svg`) were generated with the assistant during the project. Connector markers use the Creative guides as reference. These credits describe provenance. Any third-party rights or trademarks require their own verification. The Creative PDFs, original app logos and full mockups are outside the candidate. Running-app icons and fonts come from the installed desktop and applications.
 
@@ -46,7 +46,7 @@ Python, GTK4, PyGObject, Pillow, Cairo, ALSA, PipeWire, WirePlumber and the comp
 | --- | --- | --- |
 | `guides.svg`, `headphone.svg`, `listener.svg`, `screen.svg`, `speaker.svg`, `sub.svg` | Plan d’écoute Open Blaster V19.5, `speaker-plan.js`. Les tracés ou les coordonnées des formes concordent avec le kit local et le HTML. | Source du projet identifiée. La source locale consultée ne porte pas de crédit individuel ni de mention héritée. |
 | `scout-v19.5.svg` | Radar Open Blaster V19.5, `treatment-modes.js`. Les quatre tracés et la structure du cadran concordent. | Source du projet identifiée. La source locale consultée ne porte pas de crédit individuel ni de mention héritée. |
-| `signal-graph.svg`, `signal-pcm.svg`, `signal-speakers.svg` | Trois pictogrammes Open Blaster originaux dessinés pour ce candidat. Ils gardent le cadrage et la couleur des thèmes. | Les SVG de remplacement portent l’identifiant SPDX GPL-2.0-only. |
+| `signal-graph.svg`, `signal-pcm.svg`, `signal-speakers.svg`, `signal-unknown-app.svg` | Quatre pictogrammes Open Blaster originaux dessinés pour ce candidat. Ils gardent le cadrage et la couleur des thèmes. | Les SVG portent l’identifiant SPDX GPL-2.0-only. |
 
 Python, GTK4, PyGObject, Pillow, Cairo, ALSA, PipeWire, WirePlumber et le pilote compatible sont des dépendances installées séparément.
 

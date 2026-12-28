@@ -16,7 +16,7 @@ import sys
 from tempfile import NamedTemporaryFile
 
 from meson_stage import APP, distribution_files
-from runtime import APP_ID, DESKTOP, ICON, runtime_dependencies
+from runtime import APP_ID, APPLET, APPLET_FILES, DESKTOP, ICON, runtime_dependencies
 
 
 MANIFEST = ".installed-files.json"
@@ -88,6 +88,7 @@ def apply_changes(changes):
 
 def destinations(data, launcher, keys):
     result = {"launcher": launcher, "desktop": data / DESKTOP, "icon": data / ICON}
+    result.update({f"applet/{name}": data / APPLET / name for name in APPLET_FILES})
     for key in keys:
         if key in result:
             continue
@@ -165,6 +166,8 @@ def operate(action, data, launcher, build=None):
         apply_changes(changes)
         if action == "uninstall":
             parents = {parent for key in owned for parent in paths[key].parents if parent.is_relative_to(app)}
+            if any(key.startswith("applet/") for key in owned):
+                parents.add(data / APPLET)
             for path in sorted(parents, key=lambda item: (-len(item.parts), item)):
                 try:
                     path.rmdir()

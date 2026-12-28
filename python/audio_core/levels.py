@@ -78,6 +78,8 @@ def level_readback(snapshot, target, key):
     elif isinstance(target, CaptureTarget):
         if snapshot.capture_target(target.source) != target:
             return None
+        if target.model == "zxr" and target.source in ("what_u_hear", "optical") and key in ("volume", "mute"):
+            return capture_mixer_level(snapshot, target)
         if key == "mute":
             level = capture_level(snapshot, target.source)
             return (level[1],) if level else None
@@ -146,7 +148,10 @@ def change_mixer(target, key, value, read, *, expected_level=None, observe):
         scope = {"ae9_scope": "capture_stream"}
     try:
         with writer.bound(target.generation, target.node_id, target.serial, *parent, **scope) as connection:
-            revision = writer.watch_mixer(connection, on_route=on_route, watch_links=2 if capture_stream else binding is None)
+            # A TOSLINK source, like a playback stream, owns outgoing links.
+            optical_input = isinstance(target, CaptureTarget) and target.model == "zxr" and target.source == "optical"
+            revision = writer.watch_mixer(connection, on_route=on_route,
+                                          watch_links=2 if capture_stream else binding is None or optical_input)
             fresh = observe()
             if read(fresh) != initial:
                 return fresh, tr("The level, mute state, or target changed in the meantime.")
@@ -267,6 +272,11 @@ def change_capture(target, *, key, value, expected_level=None, voice_expected=No
             expected = ae9_voice_basis(before) if group else before.card.capture_settings[key]
             return change_ae9_scalar(before, target, key, value, expected)
     if target and target.model == "zxr":
+        if target.source in ("what_u_hear", "optical"):
+            if key not in ("volume", "mute"):
+                return observe(), tr("Setting unavailable on this mixer strip.")
+            return change_mixer(target, key, value, lambda snap: capture_mixer_level(snap, target),
+                                expected_level=expected_level)
         return change_zxr_capture(target, key, value, expected_level=expected_level)
     if key in ("mute", "volume", "balance"):
         return change_mixer(target, key, value, lambda snapshot: capture_mixer_level(snapshot, target),

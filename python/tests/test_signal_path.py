@@ -58,10 +58,71 @@ class SignalPathTest(unittest.TestCase):
         self.assertEqual(source.get_accessible_role(), Gtk.AccessibleRole.GROUP)
         window.render(replace(base, session=replace(session, applications=(first, second), node_format=None)))
         self.assertEqual(graph.bits.get_label(), "? b")
+        self.assertEqual(source.heading.get_label(), localized("2 applis", "2 apps"))
         self.assertEqual(source.rate.get_label(), "≠ kHz")
         self.assertNotEqual(source.icon.get_icon_name(), first.icon_name)
         for entry in (first, second):
             self.assertIn(entry.title, source.get_tooltip_text())
+
+        idle = replace(session, applications=(), streams=(), playback_active=False)
+        window.render(replace(base, session=idle))
+        self.assertEqual(source.heading.get_label(), localized("Aucun flux", "No stream"))
+        self.assertEqual(source.get_tooltip_text(), localized("Aucun flux identifié", "No stream identified"))
+        for active in (replace(idle, playback_active=True),
+                       replace(idle, playback_active=True, applications=(replace(first, media_role="event"),))):
+            window.render(replace(base, session=active))
+            self.assertEqual(source.heading.get_label(), localized("Appli inconnue", "Unknown app"))
+            self.assertEqual(source.icon.ob_svg, ("signal-unknown-app", False))
+            self.assertEqual(source.get_tooltip_text(), localized("Sortie active · application non identifiée",
+                                                                  "Output active · application not identified"))
+            self.assertEqual(window.path_status.get_label(), localized("Sortie active", "Output active"))
+            self.assertFalse(window.path_diagram.active)
+        for missing in (replace(idle, analog_node=None), replace(session, analog_node=None), None):
+            window.render(replace(base, session=missing))
+            stage = window.path_diagram.stages[0]
+            self.assertEqual(stage.heading.get_label(), localized("État inconnu", "Unknown state"))
+            self.assertEqual(stage.get_tooltip_text(), localized("Sortie non confirmée", "Output unconfirmed"))
+            self.assertIsNone(getattr(stage.icon, "ob_svg", None))
+        window.render(replace(base, session=session))
+        source = window.path_diagram.stages[0]
+        self.assertEqual(source.icon.get_icon_name(), first.icon_name)
+        self.assertFalse(source.heading.get_wrap())
+        self.assertEqual(source.heading.get_label(), first.title)
+
+        window.render(audio.demo("ae9"))
+        self.assertEqual(window.path_diagram.titles[3].get_label(), localized("Mode inconnu", "Unknown mode"))
+        window.render(audio.Snapshot(None, "Unavailable"))
+        window.show_page("recording")
+        self.assertEqual(window.path_diagram.titles[3].get_label(), localized("Lien non vérifié", "Link unverified"))
+
+    def test_unknown_app_optical_state_and_icon_fallback(self):
+        app = Gtk.Application(application_id="org.openblaster.TestUnknownApp",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1080, 780))
+        self.addCleanup(window.close)
+        base = state()
+        session = replace(base.session, analog_node=21, optical_sink="Digital", optical_node=25,
+                          playback_active=False, optical_running=True)
+        window.render(replace(base, session=session))
+        window.show_page("playback")
+        window.present()
+        window.path_buttons["optical"].emit("clicked")
+        stage = window.path_diagram.stages[0]
+        pump_until(stage.icon.get_mapped)
+        self.assertEqual(stage.heading.get_label(), localized("Appli inconnue", "Unknown app"))
+        self.assertFalse(window.path_diagram.active)
+        from appearance import refresh_svg
+        with patch("appearance.svg", side_effect=FileNotFoundError):
+            refresh_svg(stage.icon)
+            self.assertEqual(stage.icon.get_icon_name(), "audio-x-generic-symbolic")
+        refresh_svg(stage.icon)
+        self.assertIsNotNone(stage.icon.get_paintable())
+        window.path_buttons["analog"].emit("clicked")
+        self.assertEqual(stage.heading.get_label(), localized("Aucun flux", "No stream"))
+        self.assertIsNone(stage.icon.ob_svg)
+        window.render(audio.Snapshot(None, "Unavailable"))
+        self.assertEqual(window.path_diagram.titles[0].get_label(), localized("État inconnu", "Unknown state"))
 
     def test_playback_distinguishes_requested_processing_and_reported_direct(self):
         app = Gtk.Application(application_id="org.openblaster.TestSignalProcessing",
@@ -137,7 +198,7 @@ class SignalPathTest(unittest.TestCase):
             self.assertIn(pcm_label, self.details(diagram))
             self.assertEqual(diagram.active, key == "what_u_hear")
         self.assertIn(localized("Application reliée", "Connected application"), self.details(diagram))
-        self.assertEqual(window.path_status.get_label(), localized("Capture active · signal non mesuré", "Capture active · signal not measured"))
+        self.assertEqual(window.path_status.get_label(), localized("Capture sans mesure", "Capturing · unmetered"))
         window.render(replace(snapshot, session=replace(snapshot.session, capture_client_nodes=())))
         self.assertFalse(diagram.active)
         self.assertIn(localized("Aucune liaison", "No link"), self.details(diagram))
@@ -277,7 +338,7 @@ class SignalPathTest(unittest.TestCase):
                 self.assertEqual(diagram.stages[0].icon.get_icon_name(), new_stream.icon_name)
                 self.assertTrue(diagram.tick_id)
                 self.assertIn(localized("Format PCM non relevé", "PCM format not observed"), self.details(diagram))
-                self.assertEqual(window.path_status.get_label(), localized("Flux actif · signal non mesuré", "Stream active · signal not measured"))
+                self.assertEqual(window.path_status.get_label(), localized("Flux actif sans mesure", "Streaming · unmetered"))
 
                 moved = replace(playing, session=replace(session, optical_node=26, optical_silent=True,
                                 applications=(replace(new_stream, sink_nodes=(26,)),)))

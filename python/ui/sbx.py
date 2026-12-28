@@ -105,7 +105,11 @@ def render_sbx(self, snapshot, *, panel, stat, selected_output, display_text, pr
     reset.add_css_class("playback-button")
     self.ui_callbacks.connect(reset, "clicked", lambda *_: self.request_profile("Default", profiles["Default"]))
     self.capture_widgets.append((reset, lambda snap: "Default" in profile_selection(snap)[1]))
-    controls.append(self.detail_grid((toggle, fields, reset), ((530, 3), (300, 2)), (1, 2, 1)))
+    # The translated reset button must not set the minimum width of all
+    # four columns, including both columns occupied by the profile.
+    toolbar = self.detail_grid((toggle, fields, reset), ((530, 3), (300, 2)), (1, 2, 1))
+    toolbar.set_column_homogeneous(False)
+    controls.append(toolbar)
     def control_note(snap):
         _, scout, view, direct, _, scouting, _ = self.sbx_state(snap)
         if direct:
@@ -298,7 +302,7 @@ def render_sbx(self, snapshot, *, panel, stat, selected_output, display_text, pr
     details.set_child(path)
     controls.append(details)
     games = panel("Profils de jeux", template=True)
-    games.append(label(tr("Game profiles are not available yet."), "ob-subtle"))
+    games.append(label(tr("Not yet available"), "ob-subtle"))
     return controls, engine, games
 
 

@@ -225,7 +225,7 @@ def check_surround_monitor():
     print("Moniteur 5.1 privé : lecteur et temporisateurs retirés.", flush=True)
 
 
-def check_ae9_capture_monitor():
+def check_ae9_capture_monitor(writer, generation, hub):
     import gi
     from unittest.mock import patch
 
@@ -311,10 +311,27 @@ def check_ae9_capture_monitor():
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as reader:
                     try:
                         wait_for(lambda rows: linked(rows, "acm-test"))
+                        # TOSLINK watches the source's outgoing links. Keep a
+                        # second client running so the node itself stays live.
+                        parent = hub.create("device", "mixer-capture-device")
+                        with writer.bound(generation, ident, serial, *parent) as connection:
+                            revision = writer.watch_mixer(connection, on_route=False, watch_links=True)
+                            writer.enqueue_mixer(connection, revision, 0, 7, gains=None, muted=False)
+                            writer.finish(connection)
+                        assert props((ident, serial))["mute"] is False
+                        with writer.bound(generation, ident, serial, *parent) as connection:
+                            revision = writer.watch_mixer(connection, on_route=False, watch_links=True)
+                            reader.terminate()
+                            reader.wait(timeout=3)
+                            wait_for(lambda rows: not readers(rows, "acm-test"))
+                            refuse(lambda: writer.enqueue_mixer(connection, revision, 0, 7,
+                                                                gains=None, muted=True))
+                            assert props((ident, serial))["mute"] is False
+                            print("Source virtuelle : commande admise, puis refus après retrait du lien sortant.")
                     finally:
-                        reader.terminate()
-                        reader.wait(timeout=3)
-                wait_for(lambda rows: not readers(rows, "acm-test"))
+                        if reader.poll() is None:
+                            reader.terminate()
+                            reader.wait(timeout=3)
                 assert named(json.loads(call("pw-dump").stdout), name)["info"]["state"] == "running"
                 assert other_client.poll() is None
             finally:
@@ -528,7 +545,7 @@ def main():
             print("Changement de destination du même flux : écriture refusée.")
 
             check_optical(writer, generation, hub)
-            check_ae9_capture_monitor()
+            check_ae9_capture_monitor(writer, generation, hub)
             check_surround_monitor()
             # Bind a synthetic Device and the real null sink. The stand-in
             # ioctl must not run when an incoming stream leaves that sink.

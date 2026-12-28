@@ -17,7 +17,7 @@ writer = shared_module('pipewire_writer', [native_inputs[0], native_inputs[1], n
   name_prefix: '',
   # Distribute the same stripped module that the release tests exercise.
   link_args: get_option('buildtype') == 'release' ? ['-Wl,-s'] : [],
-  dependencies: [dependency('libpipewire-0.3', method: 'pkg-config'),
+  dependencies: [dependency('libpipewire-0.3', version: '>=1.6.2', method: 'pkg-config'),
                  meson.get_compiler('c').find_library('m')],
   c_args: ['-fno-fast-math', '-ffp-contract=off', '-ffile-prefix-map=' + meson.project_source_root() + '=.'])
 

@@ -108,6 +108,23 @@ class FreshTest(unittest.TestCase):
 
 
 class ReaderTest(unittest.TestCase):
+    def test_pipewire_minimum_accepts_newer_versions(self):
+        for version in ((1, 6, 1), (1, 6, 2), (1, 6, 3), (1, 10, 0), (2, 0, 0)):
+            with self.subTest(version=version):
+                lib = Mock()
+                lib.pw_check_library_version.side_effect = lambda *minimum: version >= minimum
+                lib.pw_get_library_version.return_value = b"1.6.1"
+                if version < (1, 6, 2):
+                    with self.assertRaisesRegex(OSError, r"1\.6\.2.*1\.6\.1"):
+                        pipewire_native.require_pipewire(lib)
+                else:
+                    pipewire_native.require_pipewire(lib)
+                lib.pw_check_library_version.assert_called_once_with(1, 6, 2)
+
+    def test_missing_version_check_is_refused(self):
+        with self.assertRaisesRegex(OSError, "1.6.2"):
+            pipewire_native.require_pipewire(Mock(spec=[]))
+
     def test_library_without_reader_is_an_os_error(self):
         with patch.object(pipewire_native, "load", side_effect=AttributeError("ob_graph_abi_v1")), \
                 self.assertRaises(OSError):

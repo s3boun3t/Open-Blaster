@@ -703,9 +703,67 @@ def observe_optical(card, pci, analog, optical, devices, default, sinks, *, pcm_
                        passthrough=passthrough), levels
 
 
+def zxr_test_levels(sink, device, route):
+    """Keep the exact stereo gains for consent. A scalar wpctl result cannot prove either channel."""
+    gains = stereo_test_gains(sink)
+    if not gains:
+        return ()
+    routes = device_params(device, "Route")[0]
+    active = [r for r in routes if r.get("direction") == "Output" and r.get("index") == route.active_index
+              and r.get("name") == route.name and str(r.get("device")) == str(route.profile_device)]
+    if len(active) != 1 or not isinstance(active[0].get("props"), dict):
+        return ()
+    port = active[0]["props"]
+    if port.get("mute") is not False:
+        return ()
+    route_gains = ()
+    if "channelVolumes" in port or "channelMap" in port:
+        route_gains, _, channel_map = mixer_levels(port)
+        if channel_map != ("FL", "FR") or not all(0 < v <= 1 for v in route_gains):
+            return ()
+    return gains + route_gains
+
+
+def stereo_test_gains(node):
+    props = node_mixer_props(node)
+    gains, muted, order = mixer_levels(props)
+    soft = props.get("softVolumes")
+    if (order != ("FL", "FR") or muted is not False or props.get("softMute") is not False
+            or not isinstance(soft, list) or len(soft) != 2):
+        return ()
+    values = gains + tuple(soft)
+    if not all(type(v) in (float, int) and 0 < v <= 1 for v in values):
+        return ()
+    return values
+
+
+def zxr_test_stream(token, nodes, channel_links, counts, sink, ports):
+    """Identify both active links and reject any extra destination, including paused links."""
+    sources = [n for n in nodes if n.props.get("openblaster.test.token") == token]
+    if not sink or len(sources) != 1:
+        return ()
+    source = sources[0]
+    serial = source.props.get("object.serial")
+    gains = stereo_test_gains(source)
+    if (not gains or negotiated_format(source) != (48000, 2, "S16LE")
+            or ae9_playback_layout(source) != (("FL", "FR"), ("FL", "FR"))
+            or not object_serial(serial) or sum(n.props.get("object.serial") == serial for n in nodes) != 1
+            or counts.get(source.id) != 2
+            or source.props.get("stream.dont-remix") is not True):
+        return ()
+    links = [(ports.get(out_port), out_port, in_port) for src, dst, out_port, in_port in channel_links
+             if src == source.id and dst == sink.id and graph_index(out_port) and graph_index(in_port)
+             and ports.get(out_port) in ("FL", "FR")]
+    if len(links) != 2:
+        return ()
+    return source.id, serial, tuple(sorted(links)), gains
+
+
 def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical, test_token, upstream_output=None):
     nodes, devices, links, topology = [], {}, {}, {}
     ports, channel_links, port_nodes = {}, [], {}
+    token = test_token()
+    test_counts = {}
     defaults = []
     clock = {}
     settings_objects = 0
@@ -739,6 +797,8 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
             if not graph_index(output) or not graph_index(input_):
                 return None
             topology.setdefault(output, set()).add(input_)
+            if token:
+                test_counts[output] = test_counts.get(output, 0) + 1
             if info.get("state") == "active":
                 links.setdefault(output, set()).add(input_)
                 if card:
@@ -936,7 +996,15 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
         clock.clear()
     linked_streams = ()
     dbpro_links = ()
+    test_levels = test_stream = ()
+    test_format = False
     if card.key == "zxr" and sink:
+        if route:
+            test_levels = zxr_test_levels(sink, devices[str(route.device_id)], route)
+            test_format = (sink.info.get("state") == "running"
+                           and ae9_playback_layout(sink) == (("FL", "FR"), ("FL", "FR")))
+            if token:
+                test_stream = zxr_test_stream(token, nodes, channel_links, test_counts, sink, ports)
         linked_streams = tuple(
             app.serial for app in applications if app.serial is not None and app.sink_nodes == (sink.id,)
             and any(topology.get(node.id) == {sink.id}
@@ -966,8 +1034,9 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
         ae9_analog_route=ae9_analog_route,
         ae9_route_levels=ae9_levels,
         ae9_device=((parent[0], parent[2], parent[1], parent[3]) if card.key == "ae9" and parent else None),
-        ae9_test_links=test_links(test_token(), sink, nodes, channel_links, topology, ports, port_nodes),
-        ae9_mic_feedback=mic_feedback(inputs, nodes, topology, sinks, test_token()) if card.key == "ae9" else False,
+        zxr_test_levels=test_levels, zxr_test_format=test_format, zxr_test_stream=test_stream,
+        ae9_test_links=test_links(token, sink, nodes, channel_links, topology, ports, port_nodes),
+        ae9_mic_feedback=mic_feedback(inputs, nodes, topology, sinks, token) if card.key == "ae9" else False,
         ae9_analog_channels=(ae9_graph_channels(sink, nodes, channel_links, ports, port_nodes)
                              if card.key == "ae9" else None),
         ae9_defaults=(tuple(default_names(entries, key) for key in (
@@ -1080,7 +1149,7 @@ def zxr_stereo_mix(node, devices, all_nodes):
 
 
 def zxr_dbpro_meter_binding(node, devices, key, all_nodes):
-    """Confirm an independent DBpro input for observation, without mixer rights."""
+    """Keep the optical binding across idle periods. Only raw stereo may run."""
     mapping = {"line": "rear_line_in", "optical": "optical_in"}[key]
     props = node.props
     device = devices.get(str(props.get("device.id")), {})
@@ -1090,13 +1159,48 @@ def zxr_dbpro_meter_binding(node, devices, key, all_nodes):
             or profiles[0][0].get("name") not in (f"input:{mapping}", f"output:stereo-fallback+input:{mapping}")
             or props.get("device.profile.name") != mapping
             or props.get("api.alsa.pcm.stream") != "capture"
-            or not formats or len(formats[0]) != 1
-            or formats[0][0].get("mediaSubtype") != "raw"
-            or formats[0][0].get("position") != ["FL", "FR"]
-            or negotiated_format(node) != (48000, 2, "S32LE")
+            or not formats
             or sum(n.props.get("object.serial") == props.get("object.serial") for n in all_nodes) != 1):
         return None
+    # PipeWire may publish the running state before Format. Retain identity
+    # only: without a negotiated format neither reader nor writer can start.
+    pending = key == "optical" and not formats[0]
+    if not pending and (len(formats[0]) != 1 or formats[0][0].get("mediaSubtype") != "raw"
+                     or formats[0][0].get("position") != ["FL", "FR"]
+                     or negotiated_format(node) != (48000, 2, "S32LE")):
+        return None
     binding, _ = capture_binding(node, devices, key, ae9_input=True)
+    return binding
+
+
+def zxr_node_binding(node, devices, all_nodes, key):
+    """Admit only an independent stereo capture node, never an ACP route."""
+    mapping = {"what_u_hear": "what_u_hear", "optical": "optical_in"}[key]
+    binding, props = capture_binding(node, devices, key, ae9_input=True)
+    if (not binding or binding.route is not None or not isinstance(node.name, str) or not node.name.strip()
+            or node.props.get("device.profile.name") != mapping
+            or node.props.get("audio.channels") != 2
+            or node.props.get("audio.position") not in (None, "FL,FR", "[ FL, FR ]", ["FL", "FR"])
+            or sum(n.name == node.name for n in all_nodes) != 1
+            or sum(str(n.props.get("device.id")) == str(binding.device_id)
+                   and str(n.props.get("card.profile.device")) == str(binding.slot) for n in all_nodes) != 1):
+        return None
+    routes = devices[str(binding.device_id)]["params"].get("Route")
+    if routes is None or any(str(route.get("device")) == str(binding.slot) for route in routes):
+        return None
+    gains, muted, channels = mixer_levels(props)
+    # The independent software stage stays at unity when channelVolumes changes.
+    soft = props.get("softVolumes")
+    if (channels != ("FL", "FR") or muted is None or max(gains) > 1
+            or props.get("softMute") is not False
+            or not isinstance(soft, list) or not all(type(v) in (float, int) for v in soft)
+            or soft != [1., 1.]):
+        return None
+    formats = node.info["params"].get("Format")
+    if formats and (len(formats) != 1 or formats[0].get("mediaType", "audio") != "audio"
+                    or formats[0].get("mediaSubtype") != "raw"
+                    or formats[0].get("format") != "S32LE" or formats[0].get("position") != ["FL", "FR"]):
+        return None
     return binding
 
 
@@ -1131,7 +1235,15 @@ def capture_sources(card, pci, nodes, devices, all_nodes):
         gains, muted, channels = mixer_levels(props if binding else node_props)
         if card.key == "zxr" and key in ("line", "optical"):
             binding = zxr_dbpro_meter_binding(node, devices, key, all_nodes)
+        mix = card.key == "zxr" and key == "what_u_hear" and zxr_stereo_mix(node, devices, all_nodes)
+        writable = None
+        if mix or (card.key == "zxr" and key == "optical" and binding):
+            writable = zxr_node_binding(node, devices, all_nodes, key)
+            if mix:
+                binding = writable
         target = CaptureTarget(card.id, pci, key, node.id, serial, binding=binding, model=card.key)
+        if writable:
+            target = replace(target, name=node.name)
         if card.key == "ae9":
             # ACP can expose a six-position map with only two gain values.
             # The PCM map and gain capabilities are independent.
@@ -1159,7 +1271,7 @@ def capture_sources(card, pci, nodes, devices, all_nodes):
             target, node.title,
             node.info.get("state", ""), gains or None, muted, channels,
             negotiated_format(node) if card.key != "ae7" else (None, None, None),
-            stereo_mix=card.key == "zxr" and key == "what_u_hear" and zxr_stereo_mix(node, devices, all_nodes),
+            stereo_mix=mix,
         )
     return sources
 

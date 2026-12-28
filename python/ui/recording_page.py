@@ -352,11 +352,15 @@ def render_details(self, snapshot, level, microphone, shared_volume, mic_volume_
             self.capture_control(group, snapshot, key, title, hint=hint)
             presets.append(group)
         detail.append(self.detail_grid(presets, ((420, 2),)))
-        detail.append(self.live_label(lambda snap: (
-            tr("Effects are remembered while Voice Clarity is off.")
-            if (control := snap.card.capture_settings.get("voice") if snap.card else None)
-               and not control.value else tr("Voice processing applies to the compatible stream.")),
-            "ob-subtle"))
+        reminder = label(tr("Effects are remembered while Voice Clarity is off."), "ob-subtle")
+
+        def update_reminder(snap):
+            control = snap.card.capture_settings.get("voice") if snap.card else None
+            reminder.set_visible(bool(control and not control.value))
+
+        update_reminder(snapshot)
+        self.live_updates.append(update_reminder)
+        detail.append(reminder)
         details.append(detail)
         details.append(label(tr("Hardware mic monitoring and 48 V are unavailable on the AE-7."), "ob-subtle"))
     return details
@@ -392,7 +396,7 @@ def render_capture(self, snapshot, *, panel, stat, display_text, capture_labels,
         levels.append(button)
     if source and not session_control and not mic_volume_in_details:
         levels.append(label(tr("Read-only session volume"), "ob-subtle"))
-    if not microphone:
+    if not microphone and not (zxr and self.capture_key in ("what_u_hear", "optical") and session_control):
         balance = audio.capture_balance(snapshot, self.capture_key)
         self.capture_slider(levels, tr("Left / right balance"), "balance", -100, balance)
 

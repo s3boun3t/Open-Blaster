@@ -78,7 +78,7 @@ def build_footer(self, *, display_text):
     self.ui_callbacks.connect(self.mute, "clicked", self.toggle_mute)
     self.set_mute_icon(self.mute, None, "sortie")
     self.scale = get("scale")
-    self.scale.update_property([Gtk.AccessibleProperty.LABEL], [tr("Analog volume")])
+    self.footer_volume_label = None
     self.ui_callbacks.connect(self.scale, "value-changed", self.volume_changed)
     self.percent = get("percent")
 
@@ -250,6 +250,17 @@ def sync_footer(self, snapshot, busy, target, *, selected_output, processing_vie
     volume_target = self.drag_target if self.dragging else None if self.switching else self.footer_volume_target()
     self.scale.set_sensitive(bool(isinstance(volume_target, audio.OpticalPath)
                                   or volume_target and volume_target.volume and audio.route_binding(volume_target)))
+    if isinstance(volume_target, audio.OpticalPath):
+        volume_label = tr("S/PDIF software volume")
+    elif self.scale.get_sensitive():
+        volume_label = tr("Analog volume")
+    elif self.optical_default():
+        volume_label = tr("S/PDIF volume unavailable")
+    else:
+        volume_label = tr("Volume unavailable")
+    if volume_label != self.footer_volume_label:
+        self.scale.update_property([Gtk.AccessibleProperty.LABEL], [volume_label])
+        self.footer_volume_label = volume_label
     self.mute.set_sensitive(self.optical_mute_available(snapshot) if self.optical_default() else
                             bool(target and self.footer_volume_target() == target
                                  and target.mute and audio.route_binding(target)))

@@ -618,7 +618,11 @@ msgid "Test stopped."
 msgstr ""
 
 #: python/overview.py:997
-msgid "Test complete."
+msgid "Preparing test…"
+msgstr ""
+
+#: python/overview.py
+msgid "Test sent to player."
 msgstr ""
 
 #: python/overview.py:1026
@@ -934,6 +938,10 @@ msgstr ""
 
 #: python/overview.py:2388
 msgid "Output monitor unavailable"
+msgstr ""
+
+#: python/overview.py:2090
+msgid "Monitor unavailable"
 msgstr ""
 
 #: python/overview.py:2390
@@ -1616,10 +1624,6 @@ msgstr ""
 msgid "Signal measured in PipeWire"
 msgstr ""
 
-#: python/overview.py:3649
-msgid "Capture active · signal not measured"
-msgstr ""
-
 #: python/overview.py:3651 python/overview.py:4183
 msgid "Waiting for measurement"
 msgstr ""
@@ -1638,10 +1642,6 @@ msgstr ""
 
 #: python/overview.py:3676
 msgid "No streams playing"
-msgstr ""
-
-#: python/overview.py:3681
-msgid "Stream active · signal not measured"
 msgstr ""
 
 #: python/overview.py:3694 python/overview.py:3699
@@ -2084,10 +2084,6 @@ msgstr ""
 msgid "Effects are remembered while Voice Clarity is off."
 msgstr ""
 
-#: python/overview.py:4594
-msgid "Voice processing applies to the compatible stream."
-msgstr ""
-
 #: python/overview.py:4597
 msgid "Hardware mic monitoring and 48 V are unavailable on the AE-7."
 msgstr ""
@@ -2128,6 +2124,10 @@ msgstr ""
 
 #: python/overview.py:4729
 msgid "RCA input unverified"
+msgstr ""
+
+#: python/ui/mixer.py
+msgid "Deselect"
 msgstr ""
 
 #: python/overview.py:4749
@@ -2338,10 +2338,6 @@ msgid ""
 "The sliders can be adjusted with the keyboard. “Flatten” preserves pre-gain."
 msgstr ""
 
-#: python/overview.py:5276
-msgid "Listening profiles unavailable."
-msgstr ""
-
 #: python/overview.py:5287
 msgid "Hardware setting read back"
 msgstr ""
@@ -2538,10 +2534,6 @@ msgstr ""
 
 #: python/overview.py:5493
 msgid "Could not remove the profile."
-msgstr ""
-
-#: python/overview.py:5508
-msgid "Game profiles are not available yet."
 msgstr ""
 
 #: python/overview.py:5528
@@ -3898,6 +3890,66 @@ msgstr ""
 msgid "The requested setting could not be confirmed."
 msgstr ""
 
+#: python/overview.py
+msgid "Test canceled."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test interrupted: output or settings changed."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test canceled: output or settings changed."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test unavailable: player could not start."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test interrupted: check exceeded 180 ms."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test interrupted: PCM changed."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test interrupted: playback stream changed."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test unavailable: playback not ready in 2 s."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test interrupted: channel links lost."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test interrupted: playback stopped."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test sent. Output unconfirmed."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test sent. PCM unconfirmed."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test sent. Final check inconclusive."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Test sent. Settings changed."
+msgstr ""
+
+#: python/audio_core/listening.py
+msgid "Speaker test incomplete: playback data not confirmed."
+msgstr ""
+
 #: python/audio.py:3442
 msgid ""
 "Channel test unavailable: the stream destination could not be guaranteed."
@@ -5013,8 +5065,12 @@ msgstr ""
 msgid "32-bit container"
 msgstr ""
 
-msgid "Multiple applications"
-msgstr ""
+#: python/overview.py
+#, python-brace-format
+msgid "{count} app"
+msgid_plural "{count} apps"
+msgstr[0] ""
+msgstr[1] ""
 
 msgid "Level meter"
 msgstr ""
@@ -5032,4 +5088,78 @@ msgid "ACM headphones · Active audio stream · Connection undetermined"
 msgstr ""
 
 msgid "ACM headphones · Connection undetermined"
+msgstr ""
+
+msgid "Open Open Blaster"
+msgstr ""
+
+msgid "show the standalone sound controls"
+msgstr ""
+
+#: python/audio_core/targets.py
+msgid "Test unavailable: ZxR driver or card identity unconfirmed."
+msgstr ""
+
+#: python/audio_core/targets.py
+msgid "ZxR test unavailable in 5.1: only stereo FL/FR is qualified."
+msgstr ""
+
+#: python/audio_core/targets.py
+msgid "Test requires confirmed analog stereo speakers as the default output."
+msgstr ""
+
+#: python/audio_core/targets.py
+msgid "Test unavailable: optical mirroring is on or unconfirmed."
+msgstr ""
+
+#: python/audio_core/targets.py
+msgid "Check both speaker levels, mute and FL/FR channel order."
+msgstr ""
+
+#: python/audio_core/targets.py
+msgid "Test unavailable: stereo PCM format or route unconfirmed."
+msgstr ""
+
+#: python/ui/peq_editor.py
+msgid "APO filters"
+msgstr ""
+
+#: python/ui/sbx.py
+msgid "Not yet available"
+msgstr ""
+
+#: python/overview.py
+msgid "Linked app"
+msgstr ""
+
+#: python/overview.py
+msgid "Capturing · unmetered"
+msgstr ""
+
+#: python/overview.py
+msgid "Streaming · unmetered"
+msgstr ""
+
+#: python/overview.py
+msgid "Unknown app"
+msgstr ""
+
+#: python/overview.py
+msgid "Unknown state"
+msgstr ""
+
+#: python/overview.py
+msgid "Output active"
+msgstr ""
+
+#: python/overview.py
+msgid "Output active · application not identified"
+msgstr ""
+
+#: python/overview.py
+msgid "No stream"
+msgstr ""
+
+#: python/overview.py
+msgid "Link unverified"
 msgstr ""

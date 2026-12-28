@@ -19,6 +19,7 @@ data/playback-icons/screen.svg
 data/playback-icons/signal-graph.svg
 data/playback-icons/signal-pcm.svg
 data/playback-icons/signal-speakers.svg
+data/playback-icons/signal-unknown-app.svg
 data/playback-icons/speaker.svg
 data/playback-icons/sub.svg
 data/style.css
@@ -75,6 +76,7 @@ python/ui/identity.py
 python/ui/widgets.py
 python/ui/components/navigation.py
 python/ui/footer.py
+python/ui/sound.py
 python/ui/connections.py
 python/ui/overview_page.py
 python/ui/text.py
