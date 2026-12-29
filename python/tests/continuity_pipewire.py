@@ -13,8 +13,8 @@ from unittest.mock import patch
 import numpy as np
 
 import audio
-from audio_writer import AudioWriter
-from banc import Probe, RT, call, env, event, launch, param, wait_socket
+from audio_writer import AudioWriter, Operation
+from banc import Probe, RT, call, env, event, launch, obj, param, wait_socket
 from rate_pipewire import configure_wp, wait_metadata
 from recording_meter import meter_arguments
 
@@ -176,6 +176,7 @@ class Session:
         route = self.base.session.ae9_analog_route or self.base.session.playback_route
         for key, index in (("Route", route.active_index), ("Profile", route.profile)):
             call("pw-cli", "set-param", str(self.device[0]), key, f"{{ index: {index} }}")
+        self.confirm_device(route)
         self.sink_name = "analog"
         self.sink = self.hub.create("node", self.sink_name)
         self.monitor = Monitor(stack, self.sink)
@@ -184,7 +185,25 @@ class Session:
         self.marker = -1
         self.stream = None
         self.previous_monitor = self.monitor
+        self.confirm_device(route)
         self.check("start", time.monotonic_ns())
+
+    def confirm_device(self, route):
+        # The fixture describes the intended profile. Read the device itself
+        # and its owner, independently of the simulated card snapshot.
+        device = obj(self.device[0])
+        params = device["info"]["params"]
+        actual = (params["Profile"][0]["index"], params["Route"][0]["index"])
+        owner = self.hub.send("query", "private-device")
+        expected = (route.profile, route.active_index)
+        if self.model == "zxr" and self.direct:
+            # The simulated Direct port is inferred from the profile. The
+            # private device retains the last explicitly written DSP route.
+            expected = (route.profile, int(self.phones))
+        if (identity(device) != self.device or actual != expected
+                or tuple(map(int, owner.split()[1:3])) != expected):
+            raise AssertionError((self.device, expected, actual, owner, (RT / "hub.log").read_text()[-1500:]))
+        event("device-confirmed", device=self.device, profile=actual[0], route=actual[1])
 
     def graph(self):
         graph = json.loads(call("pw-dump").stdout)
@@ -283,11 +302,41 @@ class Session:
             return replace(snap, clock_observation=None)
         return replace(snap, clock_observation=self.writer.read_clock(target))
 
-    def switch(self, value, destination="analog"):
+    def settled_route(self, operation):
+        # A replacement sink may already play while WirePlumber is still
+        # publishing route events. Wait before requesting a new switch.
         before = self.observe()
-        target = before.playback_target()
+        route = before.playback_target().route
+        deadline = time.monotonic() + 2
+        scope = "output" if self.model == "ae9" else None
+        with self.writer.bound(self.generation, *self.sink, *self.device, ae9_scope=scope) as connection:
+            revision = self.writer.watch_route(connection, operation)
+            while time.monotonic() < deadline:
+                current = self.writer.wait_route_event(connection, revision)
+                if current == revision:
+                    break
+                event("route-event", serial=self.sink[1], previous=revision, current=current)
+                revision = current
+            else:
+                raise AssertionError("Route events did not settle")
+        fresh = self.observe()
+        basis = audio.ae9_switch_basis if self.model == "ae9" else audio.mint_context
+        assert basis(fresh) == basis(before)
+        if self.model == "zxr":
+            assert fresh.session.zxr_linked_streams == (self.stream[1],)
+        self.confirm_device(route)
+        return fresh
+
+    def switch(self, value, destination="analog"):
         mode = value in ("DSP", "Direct")
         profile = mode and self.model == "zxr"
+        if profile:
+            before = self.settled_route(Operation.PROFILE)
+        elif not mode:
+            before = self.settled_route(Operation.AE9_ROUTE if self.model == "ae9" else Operation.ROUTE)
+        else:
+            before = self.observe()
+        target = before.playback_target()
         event("switch", model=self.model, value=value, mode=audio.requested_processing(before.card),
               outputs=audio.choices_for(before, "output"), route=str(target.route), pcm=before.card.pcm)
         if profile or not mode:
