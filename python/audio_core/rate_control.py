@@ -19,7 +19,7 @@ from cards.zxr import uses_pcm1, zxr_speaker_layout_clock_blocked
 from .routes import ae9_switch_basis
 from .targets import (
     PROCESSING_MODES, ae9_format_ready, dsp_waiting_rate, playable_now,
-    processing_mode, rate_card_key, rate_choices, requested_processing, zxr_rate_ready,
+    processing_mode, rate_card_key, rate_choices, requested_processing, zxr_rate_ready, zxr_direct_clock_ready,
 )
 
 RATE_AWAITING_PCM = "Horloge réglée · fréquence matérielle à confirmer à la prochaine lecture."
@@ -77,6 +77,45 @@ def zxr_rate_scope(snapshot, plan):
     if mode in ("DSP", "SBX") and plan.rate > max(rates.ZXR_DSP):
         scope.append(zxr_card.speaker_layout(card))
     return rates.digest(scope)
+
+
+def zxr_auto_direct_release(snapshot):
+    """Only a persistent Auto ceiling owned on the departing PCM 0 can follow the switch."""
+    policy, owner = snapshot.rate_policy, snapshot.clock_owner
+    if (not policy or not owner or policy.conflict or policy.pending_removal
+            or policy.preference.rate != 0 or not policy.preference.restore_at_start
+            or not zxr_rate_ready(snapshot) or requested_processing(snapshot.card) not in ("DSP", "SBX")):
+        return False
+    target, clock = snapshot.playback_target(), snapshot.session.graph_clock
+    if not rates.confirmed_owner(owner, target, snapshot.clock_observation, clock):
+        return False
+    plan = owner.observation[1]
+    return bool(plan.rate and plan.rate == zxr_card.automatic_layout_limit(snapshot.card, clock)
+                and policy.key == rate_card_key(snapshot.card)
+                and policy.scope == zxr_rate_scope(snapshot, plan)
+                and rate_request_plan(snapshot, policy.preference, owner=owner)[0] == plan)
+
+
+def release_zxr_direct_limit(before, after, *, observe, apply_rate_plan):
+    """The profile replaces the node. Carry the original revision only through this command."""
+    writer = CURRENT.get()
+    expected = before.clock_observation
+    target = after.playback_target()
+    try:
+        if (not zxr_direct_clock_ready(after) or after.clock_observation != expected
+                or after.core_generation != before.core_generation or after.rate_policy != before.rate_policy
+                or after.session.graph_clock != before.session.graph_clock
+                or zxr_card.speaker_layout(after.card) != zxr_card.speaker_layout(before.card)
+                or (writer.clock_owner is not None and writer.clock_owner != before.clock_owner)):
+            raise WriteRefused(RATE_PREVIEW_CHANGED)
+        plan = replace(expected[1], rate=0)
+        confirmed = apply_rate_plan(target, after, expected, plan, mode="Direct")
+        fresh = observe()
+        if fresh.playback_target() != target or fresh.clock_observation != confirmed:
+            raise WriteRefused(tr("Clock write unconfirmed or changed concurrently."))
+        return fresh, None
+    except WriteRefused as error:
+        return observe(), tr("Direct selected. Automatic rate release unconfirmed. {error}").format(error=error)
 
 
 def startup_rate_plan(snapshot, preference):
@@ -210,11 +249,15 @@ def apply_rate_plan(target, snapshot, expected, plan, *, mode, auto_before_limit
             if not compatible:
                 raise WriteRefused(RATE_PREVIEW_CHANGED)
         current_clock = fresh.session.graph_clock
+        direct_release = (target.model == "zxr" and mode == "Direct" and not plan.rate
+                          and zxr_direct_clock_ready(fresh) and fresh.clock_observation == expected
+                          and fresh.core_generation == snapshot.core_generation
+                          and zxr_rate_context(fresh) == zxr_rate_context(snapshot))
         if (replace(current_clock, forced_rate=clock.forced_rate, forced_quantum=clock.forced_quantum) != clock
                 or not rates.quantum_allowed(current_clock, plan.quantum)
                 or (plan.rate and (plan.rate not in current_clock.allowed_rates
                                    or plan.rate not in playable_now(fresh.card, fresh.session.channels, mode)))
-                or not rate_mode_matches(fresh, mode)
+                or not (direct_release or rate_mode_matches(fresh, mode))
                 or (target.model == "zxr" and (fresh.rate_policy != snapshot.rate_policy
                     or zxr_card.speaker_layout(fresh.card) != zxr_card.speaker_layout(snapshot.card)
                     or zxr_rate_scope(fresh, plan) != zxr_rate_scope(snapshot, plan)))):
@@ -253,8 +296,10 @@ def wait_rate(target, expected, plan, *, mode, active, report, allow_release=Fal
         snapshot = observe()
         check_clock(target, snapshot, expected)
         card, session = snapshot.card, snapshot.session
+        direct = target.model == "zxr" and mode == "Direct" and uses_pcm1(snapshot)
         if target.model == "zxr":
-            if requested_processing(card) != mode or card.requested_output != target.route.output:
+            port_matches = zxr_direct_clock_ready(snapshot) if direct else card.requested_output == target.route.output
+            if requested_processing(card) != mode or not port_matches:
                 raise WriteRefused(tr("The ZxR mode or port changed during adjustment."))
         elif not rate_mode_matches(snapshot, mode):
             raise WriteRefused(tr("The requested Direct mode changed during the sample rate adjustment."))
@@ -266,8 +311,8 @@ def wait_rate(target, expected, plan, *, mode, active, report, allow_release=Fal
                 if target.model == "ae9":
                     path_ready = bool(snapshot.ae9_playback_pcm() and frequency == session.node_rate)
                 elif target.model == "zxr":
-                    # PCM 0 confirms the negotiated rate, never the converter.
-                    path_ready = zxr_rate_ready(snapshot)
+                    # The PCM confirms the negotiated rate, never the converter.
+                    path_ready = direct or zxr_rate_ready(snapshot)
                 else:
                     path = ae7_reported_path(card)
                     path_ready = path == "Direct" if mode == "Direct" else path in ("DSP", "DSP · SBX actif")

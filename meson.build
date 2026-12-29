@@ -28,7 +28,7 @@ test_root = custom_target('test-root',
 test('build-products', py, args: [prepare, 'check-products'], depends: test_root)
 
 cases = {'smoke': ['demo'], 'gtk': ['fr-noto', 'en-noto', 'fr-dejavu', 'en-dejavu'],
-         'pipewire': ['route', 'mixer', 'rate', 'metadata']}
+         'pipewire': ['route', 'mixer', 'rate', 'metadata', 'continuity']}
 fs = import('fs')
 if fs.is_file('SbAe9-Kit-main.zip') and fs.is_file('SbAe9-SBC-main.zip')
   cases += {'kit': ['manifest']}

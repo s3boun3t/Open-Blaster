@@ -339,9 +339,11 @@ def render_scout(self, snapshot, *, panel, selected_output, display_text, scout_
     treatments.append(label(tr("When Scout is turned off, the driver restores EQ and Smart Volume."), "ob-subtle"))
 
     availability = panel("Disponibilité", template=True)
+    output = self.live_label(lambda snap: display_text(selected_output(snap)), "ob-value")
+    output.set_xalign(1)
     for title, value in (
         (tr("Selected card"), card.name.removeprefix("Sound Blaster ") if card else tr("Not identified")),
-        (tr("Analog output"), display_text(selected_output(snapshot))),
+        (tr("Analog output"), output),
         (tr("Manufacturer feature"), tr("Documented")),
         (tr("Linux support"), tr("ALSA control observed") if reading else tr("Control not observed")),
     ):

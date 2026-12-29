@@ -2,7 +2,9 @@
 .github/ISSUE_TEMPLATE/bug.yml	.github/ISSUE_TEMPLATE/bug.yml
 .github/ISSUE_TEMPLATE/feature.yml	.github/ISSUE_TEMPLATE/feature.yml
 .github/ci/Dockerfile	.github/ci/Dockerfile
+.github/ci/apt-install.sh	.github/ci/apt-install.sh
 .github/ci/check-links.py	.github/ci/check-links.py
+.github/ci/check_release.py	.github/ci/check_release.py
 .github/ci/check_test_parity.py	.github/ci/check_test_parity.py
 .github/ci/container.sh	.github/ci/container.sh
 .github/ci/run.sh	.github/ci/run.sh
@@ -121,6 +123,7 @@ python/tests/ae9_controls.json	python/tests/ae9_controls.json
 python/tests/check_build.py	python/tests/check_build.py
 python/tests/check_build_proof.py	python/tests/check_build_proof.py
 python/tests/check_installed_catalog.py	python/tests/check_installed_catalog.py
+python/tests/continuity_pipewire.py	python/tests/continuity_pipewire.py
 python/tests/expected_text.py	python/tests/expected_text.py
 python/tests/fixtures/pipewire/alsa-null.conf	python/tests/fixtures/pipewire/alsa-null.conf
 python/tests/fixtures/pipewire/banc.py	python/tests/fixtures/pipewire/banc.py

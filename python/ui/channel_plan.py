@@ -59,6 +59,24 @@ def wave_calculator():
     return calculate
 
 
+def draw_bass_rings(cr, color, x, y, width, height, phase):
+    """Keep the rings inside the plan, even when the cabinet is near an edge."""
+    limit = min(x, width - x, y, height - y) - 3
+    if limit <= 15:
+        return
+    fractions = (.55,) if phase is None else ((phase + ring / 3) % 1 for ring in range(3))
+    for fraction in fractions:
+        radius = 15 + fraction * (limit - 15)
+        alpha = min(1., fraction * 7) * (1 - fraction ** 2)
+        cr.arc(x, y, radius, 0, math.tau)
+        cr.set_source_rgba(*color, alpha * .12)
+        cr.set_line_width(7)
+        cr.stroke_preserve()
+        cr.set_source_rgba(*color, alpha * .95)
+        cr.set_line_width(2.4 - fraction * 1.2)
+        cr.stroke()
+
+
 def draw_speaker(area, cr, width, height):
     """The cabinet front points down before rotation toward the listening spot."""
     center, bass = area.channel == "FC", area.channel == "LFE"
@@ -163,6 +181,7 @@ class SpeakerRoom(Gtk.Overlay):
             self.markers[channel] = marker, caption, icon
         self.test_ended = 0
         self.levels = {}
+        self.stereo_activity = False
         self.origins = {}
         self.deadline = self.timer = self.expiry = 0
         self.canvas.connect("resize", SpeakerRoom.place)
@@ -207,8 +226,17 @@ class SpeakerRoom(Gtk.Overlay):
         cr.arc(cx, cy, height * .42, 0, math.tau)
         cr.stroke()
         cr.set_dash([])
+        if room.stereo_activity and room.origins:
+            # Use the shared frame time, independent of which stereo channel is active.
+            frame = next(iter(room.origins.values()))
+            x, y = room.positions["LFE"][:2]
+            phase = frame.last_us / 1_500_000 if room.timer else None
+            draw_bass_rings(cr, colors["red"], x, y, width, height, phase)
         for key, wave in room.origins.items():
             x, y, angle, _ = room.positions[key]
+            if key == "LFE":
+                draw_bass_rings(cr, colors["red"], x, y, width, height, wave.phase if room.timer else None)
+                continue
             for front in wave.fronts:
                 cr.arc(x, y, front.radius, angle - front.spread, angle + front.spread)
                 cr.set_source_rgba(*colors["accent"], front.glow)
@@ -242,6 +270,7 @@ class SpeakerRoom(Gtk.Overlay):
 
     def present_levels(self, meter=None, testing=None):
         levels = {}
+        stereo_activity = False
         deadline = 0
         if testing is None and None in self.levels.values():
             # Never reinterpret a sample from the test as ordinary playback.
@@ -254,11 +283,14 @@ class SpeakerRoom(Gtk.Overlay):
             if len(channels) == len(meter.levels) and len(set(channels)) == len(channels):
                 levels = {key: db for key, db in zip(channels, meter.levels)
                           if key in self.markers and math.isfinite(db) and db > -60}
+                stereo_activity = (bool(levels) and tuple(self.markers) == SPEAKER_LAYOUTS["2.1"]
+                                   and set(channels) == {"FL", "FR"})
                 deadline = meter.sample_time + meter.sample_interval + 125_000
-        if (levels, deadline) != (self.levels, self.deadline):
+        if (levels, deadline, stereo_activity) != (self.levels, self.deadline, self.stereo_activity):
             if bool(self.deadline) != bool(deadline):
                 self.stop()
             self.levels, self.deadline = levels, deadline
+            self.stereo_activity = stereo_activity
             self.sync_animation()
 
     def sync_animation(self, *_):
@@ -420,7 +452,12 @@ class ChannelPlan(Gtk.Box):
             button.update_state([Gtk.AccessibleState.PRESSED], [
                 int(Gtk.AccessibleTristate.TRUE if channel == selected else Gtk.AccessibleTristate.FALSE),
             ])
-            button.set_tooltip_text(None if channel in available else tr("Test unavailable for this channel"))
+            if channel == "LFE" and self.configuration == "2.1" and channel not in available:
+                hint = tr("Stereo activity only. No separate subwoofer measurement or test.")
+                button.set_tooltip_text(hint)
+                button.update_property([Gtk.AccessibleProperty.DESCRIPTION], [hint])
+            else:
+                button.set_tooltip_text(None if channel in available else tr("Test unavailable for this channel"))
             button.set_sensitive(not running)
         self.start.set_sensitive(bool(available) and not running)
         focused = self.stop.has_focus()

@@ -13,7 +13,7 @@ PLAN = {
     "demo": [("smoke", "demo")],
     "dejavu": [("gtk", "fr-dejavu"), ("gtk", "en-dejavu")],
     "noto": [("gtk", "fr-noto"), ("gtk", "en-noto")],
-    **{name: [("pipewire", name)] for name in ("route", "mixer", "rate", "metadata")},
+    **{name: [("pipewire", name)] for name in ("route", "mixer", "rate", "metadata", "continuity")},
     # Package validation is not a Meson test.
     "package": [],
 }

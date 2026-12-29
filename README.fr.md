@@ -4,7 +4,7 @@
 
 Open Blaster est un gestionnaire audio libre pour les cartes Creative Sound Blaster sous Linux. Il reprend la logique éprouvée de [SbAe9-SBC](https://github.com/3xHelix/SbAe9-SBC) et de [SbAe9-Kit](https://github.com/3xHelix/SbAe9-Kit), avec une interface GTK4 native et des adaptations pour le bureau Linux.
 
-**0.2.0-alpha.2** · [Téléchargements](#installer-ou-essayer) · [Changements à paraître](CHANGELOG.md#à-paraître)
+**0.2.0-alpha.3** · [Téléchargements](#installer-ou-essayer) · [Notes de version](CHANGELOG.md#020-alpha3-1)
 
 ## Notre vision
 
@@ -15,12 +15,14 @@ Open Blaster est un gestionnaire audio libre pour les cartes Creative Sound Blas
 
 ## Fonctionnalités
 
+Sur ZxR, Open Blaster vérifie la reprise de la lecture après une bascule entre DSP et RCA Direct. Le mélangeur permet de régler le volume et la sourdine de What U Hear et de l’entrée optique DBpro sur les trajets confirmés.
+
 - Vue d’ensemble de la carte, de la connectique, des niveaux en direct et des applications qui jouent du son.
 - Lecture : casque ou enceintes, configurations stéréo et multicanales selon le modèle, réglages audio, calibration et test des voies disponibles. Les ondes du plan des enceintes suivent les niveaux mesurés par voie.
 - Enregistrement : sélection des entrées, niveaux, vumètres et effets microphone selon les capacités de la carte.
 - Mélangeur : volumes et sourdines des applications et des trajets confirmés. Les sons système identifiés comme notifications ne sont pas affichés comme applications de lecture.
 - Égaliseur, effets SBX, Scout Mode et encodeur optique selon le pilote et le mode actif. Les réglages non disponibles sont désarmés.
-- Diagnostic, mode démonstration sans accès au matériel, interface française et anglaise, thèmes clair et sombre. Les fonctions décrites ici correspondent au code de la branche de développement. Voir les [notes de la version 0.2.0-alpha.2](CHANGELOG.md#020-alpha2-1).
+- Diagnostic, mode démonstration sans accès au matériel, interface française et anglaise, thèmes clair et sombre. Voir les [notes de la version 0.2.0-alpha.3](CHANGELOG.md#020-alpha3-1).
 
 ## Captures d’écran
 
@@ -38,7 +40,7 @@ Linux Mint 27 Cinnamon est le bureau de référence. Ubuntu 26.04 LTS est égale
 | --- | --- | --- | --- |
 | **Sound Blaster ZxR** | **Essais matériels.** Les parcours analogiques Enceintes et casque ACM sur PCM 0, RCA Direct stéréo sur PCM 1 et S/PDIF PCM stéréo sur PCM 4 ont été exercés au fil des séances matérielles. L’optique et les dernières corrections de bascule de profil disposent aussi d’essais isolés. | Le micro ACM et What U Hear ont été exercés. La mesure exige un trajet identifié. Les entrées DBpro, le multicanal, le passthrough et la lecture via l’encodeur restent à qualifier séparément. | Les bascules entre DSP ou SBX sur PCM 0 et Direct sur PCM 1 et certains effets sont couverts sur matériel ou en isolation selon l’opération. Les effets et dispositions d’enceintes dépendent du pilote et du profil. |
 | **Sound Blaster AE-7** | **Validation matérielle partielle.** Le maître analogique stéréo, la sourdine et les commandes de mixage par flux ont été essayés sous Cinnamon. | Certains gains et sourdines d’entrée ont été testés sur la session réelle. Les vumètres de lecture et de capture disposent aussi de tests isolés. | Les transitions DSP, SBX et Direct disposent de régressions. La validation se limite aux trajets et réglages essayés. |
-| **Sound Blaster AE-9** | **Validation partielle.** Sur l’AE-9 standard 0071, le maître analogique et la sourdine ont été essayés sur Cinnamon dans les profils stéréo et 5.1 qualifiés. La stabilisation alpha.3 a aussi exercé les bascules casque/enceintes, la synchronisation du volume dans les deux sens et les trois modes à 48 kHz sur le témoin matériel M6E. | Les chemins de capture PCM 0 et PCM 3 et le moniteur analogique ont fait l’objet d’observations sur la carte. Les autres trajets et états sont couverts par des tests isolés selon leur périmètre. | Les commandes exigent une identité et un trajet qualifiés. La validation matérielle des autres réglages, du multicanal à l’écoute et des transitions reste à poursuivre. L’AE-9PE est hors périmètre. |
+| **Sound Blaster AE-9** | **Validation partielle.** Sur l’AE-9 standard 0071, le maître analogique et la sourdine ont été essayés sur Cinnamon dans les profils stéréo et 5.1 qualifiés. La stabilisation de la version 0.1.0-alpha.3 a aussi exercé les bascules casque/enceintes, la synchronisation du volume dans les deux sens et les trois modes à 48 kHz sur le témoin matériel M6E. | Les chemins de capture PCM 0 et PCM 3 et le moniteur analogique ont fait l’objet d’observations sur la carte. Les autres trajets et états sont couverts par des tests isolés selon leur périmètre. | Les commandes exigent une identité et un trajet qualifiés. La validation matérielle des autres réglages, du multicanal à l’écoute et des transitions reste à poursuivre. L’AE-9PE est hors périmètre. |
 | **Autres modèles** | Aucune commande prise en charge pour cette alpha. | Aucune qualification. | Voir la [feuille de route](ROADMAP.md#français). |
 
 Sur AE-7 et AE-9, Open Blaster accepte le pilote 0.15.1 de 3xHelix et le fork 0.15.1-zxr1. La ZxR exige un pilote qui prend en charge cette carte. La version 0.15.1 de 3xHelix ne la prend pas encore en charge. Pour les pilotes ZxR à PCM séparés, le minimum est 0.15.0-zxr5. Le bandeau indique le seuil requis si le pilote est trop ancien.
@@ -49,18 +51,20 @@ Sur la ZxR, les tests d’enceintes sont disponibles en stéréo analogique sur 
 
 ## Installer ou essayer
 
-[open-blaster_0.2.0.alpha.2_amd64.deb](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.2/open-blaster_0.2.0.alpha.2_amd64.deb) · [SHA256SUMS](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.2/SHA256SUMS)
+[open-blaster_0.2.0.alpha.3_amd64.deb](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.3/open-blaster_0.2.0.alpha.3_amd64.deb) · [SHA256SUMS](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.3/SHA256SUMS)
 
-Après publication, téléchargez les deux fichiers dans le même dossier. Sur un système compatible amd64, vérifiez l’empreinte du paquet avant de l’installer.
+Téléchargez les deux fichiers publiés dans le même dossier. Sur un système compatible amd64, vérifiez l’empreinte du paquet avant de l’installer.
 
 ```sh
-grep -F "  open-blaster_0.2.0.alpha.2_amd64.deb" SHA256SUMS | sha256sum --check &&
-  sudo apt install ./open-blaster_0.2.0.alpha.2_amd64.deb
+grep -F "  open-blaster_0.2.0.alpha.3_amd64.deb" SHA256SUMS | sha256sum --check &&
+  sudo apt install ./open-blaster_0.2.0.alpha.3_amd64.deb
 open-blaster --version
 open-blaster --demo
 ```
 
 Le pilote Sound Core3D compatible s’installe séparément. La démo ne nécessite aucune carte. Pour retirer le paquet, utilisez `sudo apt remove open-blaster`.
+
+**Diagnostic** indique le chemin et la version de l’application lancée et signale la coexistence des installations utilisateur et système. Consultez les [étapes de migration](BUILD.md#changer-de-mode-dinstallation) avant de changer de mode. Les deux installateurs préservent les préférences et laissent les fichiers de l’autre en place.
 
 ### Construire depuis les sources
 

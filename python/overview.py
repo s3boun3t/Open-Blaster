@@ -454,6 +454,7 @@ class Overview(Gtk.ApplicationWindow):
         self.capture_source_buttons = {}
         self.path_buttons = {}
         self.detail_grids = []
+        self.panel_layout_pending = False
         self.overview_details_pending = False
         self.mixer_strips = ()
         self.mixer_instruments = []
@@ -1215,12 +1216,20 @@ class Overview(Gtk.ApplicationWindow):
         self.restore_mixer_offset()
         # A second allocation in this frame can change the available width
         # of the detail rows after their parent has changed columns.
-        if self.overview_details_pending and self.page == "overview":
+        if self.panel_layout_pending:
+            # Newly bound controls have their first real widths now. Apply
+            # responsive requests in GTK's layout phase, before it paints.
+            self.panel_layout_pending = False
+            self.overview_details_pending = False
+            allocated_width = self.get_width()
+            self.reflow_allocated_panels(allocated_width)
+            self.size_meter_rails(allocated_width)
+        elif self.overview_details_pending and self.page == "overview":
             # A short-lived desktop sound can arrive after the resize pause.
             # Lay out new application rows in their first allocated frame.
             self.overview_details_pending = False
             self.place_detail_grids()
-        elif self.resize_animations_paused:
+        elif self.resize_animations_paused or self.mixer_strips:
             self.reflow_allocated_panels(self.get_width())
 
     def reflow_signal_path(self, width):
@@ -1229,10 +1238,13 @@ class Overview(Gtk.ApplicationWindow):
             height = self.scroll.get_height() if stacked else -1
             if self.identity_column.get_size_request()[1] != height:
                 self.identity_column.set_size_request(-1, height)
-            style = self.identity.get_style_context()
-            padding, border = style.get_padding(), style.get_border()
-            available = self.layout.identity - padding.left - padding.right - border.left - border.right
-            self.path_diagram.reflow(max(1, available))
+            self.reflow_path_stages()
+
+    def reflow_path_stages(self):
+        style = self.identity.get_style_context()
+        padding, border = style.get_padding(), style.get_border()
+        available = self.layout.identity - padding.left - padding.right - border.left - border.right
+        self.path_diagram.reflow(max(1, available))
 
     sync_window_layout = ui_layout.sync_window_layout
 
@@ -1403,6 +1415,12 @@ class Overview(Gtk.ApplicationWindow):
                             muted=False if entry.muted is not None else None)
                     for entry in applications),
             )
+        if card and card.key == "ae7" and self.page == "overview":
+            # PCM activity and monitor lifetime are live observations. Keep
+            # route, channel configuration and control bindings in the key.
+            card = replace(card, pcm=None, pcm_started=None, pcm_released=False)
+            if session:
+                session = replace(session, monitor=None)
         if card and card.key == "ae9":
             # Opening or closing a capture PCM changes readings, not the page.
             card = replace(card, capture=None, ae9_running_pcms=frozenset(),
@@ -1580,8 +1598,8 @@ class Overview(Gtk.ApplicationWindow):
         self.panels = (*self.panels[:index], new, *self.panels[index + 1:])
 
     @staticmethod
-    def same_ae9(before, now):
-        if not (before.card and now.card and before.card.key == now.card.key == "ae9"
+    def same_device(before, now, model):
+        if not (before.card and now.card and before.card.key == now.card.key == model
                 and before.session and now.session and before.generation == now.generation
                 and before.simulated == now.simulated):
             return False
@@ -1639,20 +1657,23 @@ class Overview(Gtk.ApplicationWindow):
                                   zxr_test_format=before.session.zxr_test_format,
                                   zxr_test_stream=before.session.zxr_test_stream)
                 now = replace(now, card=card, session=session)
-        # Starting and releasing a stereo PCM changes the live readbacks.
-        # Keep the allocated grids only while every bound target still agrees.
-        if (self.page == "playback" and now.card and now.card.key == "zxr"
-                and self.channel_plan and self.channel_plan.room and self.ready_target
+        # A desktop sound can open PCM 1 and then disappear before the PCM
+        # closes. On the same Direct route these are live readings, not a
+        # change to the effect or capture grids. Compare only layout copies.
+        if (now.card and now.card.key == "zxr" and self.ready_target
                 and previous.playback_target() == snapshot.playback_target() == self.ready_target
                 and before.session.channels == now.session.channels == 2
-                and audio.optical_destination(previous) == audio.optical_destination(snapshot)):
+                and audio.optical_destination(previous) == audio.optical_destination(snapshot)
+                and ((self.page == "playback" and self.channel_plan and self.channel_plan.room)
+                     or (self.page in ("sbx", "equalizer", "recording", "scout")
+                         and audio.direct_pcm1(previous) and audio.direct_pcm1(snapshot)))):
             card = replace(now.card, pcm=before.card.pcm, pcm_endpoint=before.card.pcm_endpoint,
                            pcm_started=before.card.pcm_started, pcm_released=before.card.pcm_released,
                            processing=before.card.processing)
             session = replace(now.session, zxr_test_format=before.session.zxr_test_format,
                               zxr_test_stream=before.session.zxr_test_stream, zxr_test_levels=before.session.zxr_test_levels)
             now = replace(now, card=card, session=session)
-        mic_volume_changed = (self.page == "recording" and self.same_ae9(previous, snapshot)
+        mic_volume_changed = (self.page == "recording" and self.same_device(previous, snapshot, "ae9")
                               and ("mic_volume" in previous.card.capture_settings) !=
                                   ("mic_volume" in snapshot.card.capture_settings))
         shared_volume_changed = (self.page == "recording" and
@@ -1661,6 +1682,28 @@ class Overview(Gtk.ApplicationWindow):
         if before == now and not mic_volume_changed and not shared_volume_changed and not (
                 self.page == "overview" and self.overview_routes(previous) != self.overview_routes(snapshot)):
             return True
+        zxr = self.same_device(previous, snapshot, "zxr")
+        if zxr and self.page == "settings":
+            return True
+        if zxr and self.page == "diagnostic":
+            # The remaining route and driver readings are live labels.
+            def diagnostic_layout(snap):
+                card = snap.card
+                return (card.kernel_release, card.mixer_readable, snap.session.wireplumber_seen,
+                        card.optical_pcm is not None, "card_answering" in card.settings)
+
+            return diagnostic_layout(previous) == diagnostic_layout(snapshot)
+        if zxr and self.page == "recording":
+            return self.capture_layout(previous, before) == self.capture_layout(snapshot, now)
+        if zxr and self.page in ("equalizer", "sbx", "scout"):
+            # A change of PCM updates the output, status and permissions in place.
+            # Rebuild if the available controls or preset choices change.
+            prefix = "eq_" if self.page == "equalizer" else "sbx_"
+
+            def inventory(card):
+                return {key: setting for key, setting in card.settings.items() if key.startswith(prefix)}
+
+            return inventory(before.card) == inventory(now.card)
         old_panels = self.panels
         adjustment = self.scroll.get_vadjustment()
         scroll_position = adjustment.get_value()
@@ -1669,10 +1712,10 @@ class Overview(Gtk.ApplicationWindow):
             focus = focus.get_parent()
         focus_name = focus.get_name() if focus and focus.is_ancestor(self.workspace) else None
 
-        # On AE-9, profile and mode transitions also renew observations that
+        # Profile and mode transitions also renew observations that
         # individual panels don't consume. Compare the dependencies of each
         # panel, including the targets held by callbacks.
-        if self.same_ae9(previous, snapshot):
+        if self.same_device(previous, snapshot, "ae9") or (zxr and self.page == "overview"):
             if self.page == "recording":
                 return self.capture_layout(previous, before) == self.capture_layout(snapshot, now)
             if self.page == "overview":
@@ -1766,6 +1809,7 @@ class Overview(Gtk.ApplicationWindow):
         if self.panels is not old_panels:
             self.frame_layout_geometry = None
             self.place_panels()
+            self.panel_layout_pending = True
             self.request_layout_frame()
             self.sync_controls()
             if focus_name and not self.get_focus():
@@ -1798,7 +1842,8 @@ class Overview(Gtk.ApplicationWindow):
             self.ready_target = self.sample_target = None
             self.switching = False
         self.invalidate_level_intents(snapshot)
-        if self.rate_draft and self.rate_draft[0] != snapshot.rate_policy:
+        if self.rate_draft and (self.rate_draft[0] != snapshot.rate_policy
+                                or (audio.uses_pcm1(snapshot) and self.rate_draft[1].rate is not None)):
             self.rate_draft = None
         if self.rate_preview and self.rate_preview[0] != self.rate_preview_context(
                 snapshot, prepare_speaker_layout=self.rate_preview[0].prepare_speaker_layout):
@@ -1891,7 +1936,7 @@ class Overview(Gtk.ApplicationWindow):
                 update(snapshot)
             return
         if (not force and previous and previous_capture == self.capture_key
-                and (self.page != "overview" or self.same_ae9(previous, snapshot)
+                and (self.page != "overview" or self.same_device(previous, snapshot, "ae9")
                      or self.overview_routes(snapshot) == self.overview_routes(previous))
                 and (snapshot == previous or self.refresh_existing_view(previous, snapshot))):
             for update in self.live_updates:
@@ -1957,6 +2002,8 @@ class Overview(Gtk.ApplicationWindow):
             self.panels = self.render_overview(snapshot)
         self.size_artwork()
         self.place_panels()
+        self.panel_layout_pending = bool(snapshot.card and (
+            snapshot.card.key == "zxr" or self.page in ("overview", "playback", "mixer", "recording")))
         self.sync_controls()
         for update in self.live_updates:
             update(snapshot)
@@ -2334,9 +2381,15 @@ class Overview(Gtk.ApplicationWindow):
             return
         title = (f"{display_text('Traitement')} · {destination} ?" if ae9 and key == "processing" else
                  tr("Switch the Mint profile to {destination}?").format(destination=destination))
+        clock_detail = ""
+        if not optical and key == "output" and value == audio.RCA_DIRECT and audio.zxr_auto_direct_release(self.snapshot):
+            message = tr("In Direct, Open Blaster will release its {rate} limit for the entire PipeWire graph "
+                         "and keep the quantum. The rate may change only after playback stops.")
+            clock_detail = "\n\n" + message.format(rate=rate_text(self.snapshot.session.graph_clock.forced_rate))
         self.choose_dialog(Gtk.AlertDialog(message=title,
                         detail=(tr("This RCA Direct profile removes the S/PDIF output. ") if stops_optical else "")
-                        + tr("Playback and capture may be interrupted. The new output may have a different volume. Open Blaster will leave pinned streams in place."),
+                        + tr("Playback and capture may be interrupted. The new output may have a different volume. Open Blaster will leave pinned streams in place.")
+                        + clock_detail,
                         buttons=[tr("Cancel"), destination if ae9 and key == "processing" else tr("Switch profile")], cancel_button=0, default_button=0
                         ), closed)
 
@@ -2631,7 +2684,15 @@ class Overview(Gtk.ApplicationWindow):
         if compact:
             parent.append(center)
         status = label("", "ob-subtle")
-        parent.append(status)
+        if self.page == "mixer" and not snapshot.simulated:
+            # Reserve both wrapped warnings at the current font and width.
+            messages = Gtk.Stack()
+            messages.add_child(status)
+            messages.add_child(label(tr("Per-channel balance unconfirmed"), "ob-subtle"))
+            messages.add_child(label(tr("Raise the volume to adjust the balance."), "ob-subtle"))
+            parent.append(messages)
+        else:
+            parent.append(status)
         setting.set_sensitive(snapshot.simulated)
         center.set_sensitive(snapshot.simulated)
         if snapshot.simulated:
@@ -2707,8 +2768,7 @@ class Overview(Gtk.ApplicationWindow):
         if self.mixer_strips:
             layout = self.layout
             # A wide strip row can hold the shell wider than the viewport.
-            mixer_width = (self.get_width() - layout.sidebar - 2 * (layout.padding + layout.inset)
-                           - layout.identity - layout.gap)
+            mixer_width = layout.panel_width(self.get_width())
             proportional = layout.mixer_wide and layout.sidebar == 250
             if proportional:
                 inputs = len(self.mixer_strips) - 2
@@ -3035,6 +3095,10 @@ class Overview(Gtk.ApplicationWindow):
 
     def add_signal_diagram(self, panel, steps):
         diagram = self.path_diagram = SignalPathDiagram(steps, DRAWING_AVAILABLE)
+        # Navigation can create a diagram without a resize. Set the badge
+        # styles before GTK measures the new stages for their first paint.
+        if self.layout is not None:
+            self.reflow_path_stages()
         diagram.set_vexpand(True)
         panel.append(diagram)
         self.path_status = label("", "ob-subtle")
@@ -3643,11 +3707,12 @@ class Overview(Gtk.ApplicationWindow):
                     self.capture_request(key, value, target)
         else:
             self.setting_widgets.append((scale, key))
-            target = snapshot.playback_target()
 
             def submit(value):
-                if target == self.ready_target:
-                    self.request_setting(key, value * step)
+                # The panel may outlive the route. request_setting uses the
+                # confirmed target and queue_request checks the gesture's observation.
+                self.request_setting(key, value * step)
+
         def read(snap):
             item = (snap.card.capture_settings if capture else snap.card.settings).get(key)
             return item.value // step if item and item.value is not None else None
@@ -3662,7 +3727,7 @@ class Overview(Gtk.ApplicationWindow):
             band_label=Overview.equalizer_band_label)
 
     def render_equalizer(self, snapshot):
-        return ui_equalizer.render_equalizer(self, snapshot, processing_view=ProcessingView, panel=panel, stat=stat,
+        return ui_equalizer.render_equalizer(self, snapshot, processing_view=ProcessingView, panel=panel,
             selected_output=selected_output, select_face=select_face, drawing_available=DRAWING_AVAILABLE)
 
     size_equalizer = ui_equalizer.size_equalizer
@@ -3828,10 +3893,25 @@ class Overview(Gtk.ApplicationWindow):
         pcm = (tr("PCM read back · {rate}").format(rate=rate_text(snapshot.card.pcm[0]))
                if snapshot.card.pcm else None)
         if audio.uses_pcm1(snapshot):
-            reason = tr("Apply is unavailable: rate and quantum controls are unverified on PCM 1.")
+            lines = [tr("Direct · PCM 1. Switch to DSP in Playback to change the quantum.")]
+            if clock:
+                if clock.forced_rate:
+                    lines.append(tr("Forced rate · {rate}").format(rate=rate_text(clock.forced_rate)))
+                else:
+                    lines.append(tr("Automatic rate · PipeWire may keep the current rate until playback stops."))
+                if pcm:
+                    lines.append(pcm)
+                lines.append(nominal or tr("PipeWire nominal quantum unavailable"))
+                lines.append(tr("Forced quantum · {quantum}").format(quantum=clock.forced_quantum)
+                             if clock.forced_quantum else tr("No forced quantum"))
+            else:
+                lines.append(tr("PipeWire quantum unavailable"))
             if clock and (clock.forced_rate or clock.forced_quantum) and not snapshot.clock_owner:
-                reason += tr(" External or inherited override preserved.")
-            return reason
+                if not clock.forced_rate:
+                    lines.append(tr("External or inherited quantum preserved."))
+                else:
+                    lines.append(tr("External or inherited override preserved."))
+            return "\n".join(lines)
         if not policy:
             return tr("Persistent configuration unavailable.")
         saved = policy.preference
@@ -3840,6 +3920,8 @@ class Overview(Gtk.ApplicationWindow):
         limit = rate_text(max(supported)) if supported else tr("not observed")
         state = (tr("Authorization needs renewal") if saved.rate is not None and not policy.scope else
                  tr("Persistent management authorized") if policy.scope else tr("Management disabled"))
+        if self.rate_draft:
+            state = tr("Draft · not applied or saved")
         if not clock:
             return tr("{state} · clock unconfirmed").format(state=state)
         requested = self.rate_preference(snapshot)
@@ -3847,8 +3929,6 @@ class Overview(Gtk.ApplicationWindow):
         plan = proposal.plan if requested.rate is not None or self.rate_draft else None
         if policy.pending_removal:
             state = tr("Authorization revoked · file removal still pending")
-        elif self.rate_draft and plan:
-            state += tr(" · change needs confirmation")
         lines = [state, tr("{mode} · limit {rate} · quantum {quantum}").format(mode=mode or tr('Unknown mode'), rate=limit, quantum=quantum)]
         if nominal:
             lines.append(nominal)
@@ -3945,7 +4025,8 @@ class Overview(Gtk.ApplicationWindow):
                 or (field == "rate" and value and value not in audio.rate_choices(self.snapshot.card))):
             return
         if self.snapshot.card.key == "zxr":
-            if not self.preferences_writable or not self.snapshot.rate_policy or self.rate_preview:
+            if (not self.preferences_writable or not self.snapshot.rate_policy or self.rate_preview
+                    or (audio.uses_pcm1(self.snapshot) and value is not None)):
                 return
             pref = self.rate_preference(self.snapshot)
             revoke = field == "rate" and value is None
@@ -3975,13 +4056,15 @@ class Overview(Gtk.ApplicationWindow):
         select = self.audio_select(title, current, choices, choices, show,
                                    lambda value: self.remember_rate_preference(card_key, field, value))
         select.set_name(f"audio-control-rate-{field}")
-        select.set_sensitive(self.preferences_writable)
-        self.capture_widgets.append((select, lambda _snap: self.preferences_writable))
+        self.capture_widgets.append((select, self.rate_editable))
         parent.append(select)
 
-    def render_rate_preferences(self, parent, snapshot):
+    def rate_editable(self, snapshot):
+        return self.preferences_writable and snapshot.card is not None and not audio.uses_pcm1(snapshot) and (
+            snapshot.card.key != "zxr" or snapshot.rate_policy is not None)
+
+    def render_rate_choices(self, parent, snapshot, preference):
         card_key = audio.rate_card_key(snapshot.card)
-        preference = self.rate_preference(snapshot)
         choices = audio.rate_choices(snapshot.card, snapshot.session.channels if snapshot.session else None)
         if snapshot.card.key == "ae9":
             clock = snapshot.session.graph_clock if snapshot.session else None
@@ -4007,24 +4090,34 @@ class Overview(Gtk.ApplicationWindow):
                                 [int(Gtk.AccessibleTristate.TRUE if selected else Gtk.AccessibleTristate.FALSE)])
             self.ui_callbacks.connect(button, "clicked", lambda _, value=value:
                            self.remember_rate_preference(card_key, "rate", value))
-            self.capture_widgets.append((button, lambda _snap: self.preferences_writable and bool(choices)))
+            self.capture_widgets.append((button, lambda snap: self.rate_editable(snap) and bool(choices)))
             modes.append(button)
         parent.append(modes)
         if preference.rate:
             parent.append(label(tr("Requested sample rate"), "ob-value"))
             self.rate_preference_select(parent, snapshot, tr("Requested sample rate"), "rate", choices, rate_text)
-        zxr = snapshot.card.key == "zxr"
-        if zxr:
+        if snapshot.card.key == "zxr":
             parent.append(label(tr("Requested quantum"), "ob-value"))
             self.rate_preference_select(parent, snapshot, tr("Requested quantum"), "quantum", rates.QUANTA,
                                         lambda value: str(value) if value else tr("Automatic"))
+
+    def render_rate_preferences(self, parent, snapshot):
+        card_key = audio.rate_card_key(snapshot.card)
+        preference = self.rate_preference(snapshot)
+        zxr = snapshot.card.key == "zxr"
+        read_only = audio.uses_pcm1(snapshot)
+        if read_only:
+            parent.append(label(tr("Quantum"), "ob-value"))
+        else:
+            self.render_rate_choices(parent, snapshot, preference)
         parent.append(self.live_label(self.rate_summary, "ob-subtle"))
         actions = box(H, 4)
-        preview = Gtk.Button(child=label(tr("Apply…") if zxr else tr("Session setting")), halign=Gtk.Align.START)
-        preview.add_css_class("playback-button")
-        self.ui_callbacks.connect(preview, "clicked", self.preview_rate_plan)
-        self.capture_widgets.append((preview, lambda snap: bool(self.ready_target and self.rate_plan_for_preview(snap))))
-        actions.append(preview)
+        if not read_only:
+            preview = Gtk.Button(child=label(tr("Apply…") if zxr else tr("Session setting")), halign=Gtk.Align.START)
+            preview.add_css_class("playback-button")
+            self.ui_callbacks.connect(preview, "clicked", self.preview_rate_plan)
+            self.capture_widgets.append((preview, lambda snap: bool(self.ready_target and self.rate_plan_for_preview(snap))))
+            actions.append(preview)
         saved = snapshot.rate_policy.preference if zxr and snapshot.rate_policy else preference
         pending_removal = zxr and snapshot.rate_policy and snapshot.rate_policy.pending_removal
         if (saved.rate is not None or zxr and snapshot.clock_owner or pending_removal) and self.preferences_writable:
@@ -4033,7 +4126,8 @@ class Overview(Gtk.ApplicationWindow):
             self.ui_callbacks.connect(forget, "clicked", lambda *_: self.remember_rate_preference(card_key, "rate", None))
             self.capture_widgets.append((forget, lambda _snap: self.preferences_writable))
             actions.append(forget)
-        parent.append(actions)
+        if actions.get_first_child():
+            parent.append(actions)
 
     @staticmethod
     def zxr_quantum_warning(snapshot, plan):
@@ -4073,7 +4167,7 @@ class Overview(Gtk.ApplicationWindow):
         parent.append(button)
 
     def rate_plan_for_preview(self, snapshot):
-        if audio.direct_pcm1(snapshot):
+        if audio.uses_pcm1(snapshot):
             return None
         preference = self.rate_preference(snapshot)
         if snapshot.card and snapshot.card.key == "zxr" and preference.rate is None and not self.rate_draft:
@@ -4368,6 +4462,7 @@ def main():
             report["session"].pop("optical_path", None)
             report["session"].pop("optical_levels", None)
             report["session"].pop("zxr_device", None)
+            report["session"].pop("zxr_playback_nodes", None)
             for key in ("zxr_test_levels", "zxr_test_format", "zxr_test_stream"):
                 report["session"].pop(key, None)
             report["session"].pop("configured_sinks", None)

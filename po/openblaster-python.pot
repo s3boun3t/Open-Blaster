@@ -858,8 +858,16 @@ msgstr ""
 msgid "Loaded module version"
 msgstr ""
 
-#: python/overview.py:1953
+#: python/ui/diagnostic.py:40
 msgid "Open Blaster version"
+msgstr ""
+
+#: python/ui/diagnostic.py:40
+msgid "Application path"
+msgstr ""
+
+#: python/ui/diagnostic.py:74
+msgid "User and system installations detected"
 msgstr ""
 
 #: python/overview.py:1807

@@ -59,6 +59,11 @@ def place_analog_parts(self):
         return
     stacked = settings.has_css_class("playback-calibration-columns") or wide_speaker_plan(self)
     next_wide = width >= 620 and not stacked
+    if next_wide and plan.headphones:
+        # The homogeneous grid gives settings just one of three columns.
+        # Discount any overflow left by a previous, wider allocation.
+        available = width - max(0, self.shell.get_width() - self.get_width())
+        next_wide = available >= 3 * settings.measure(H, -1)[0] + 2 * grid.get_column_spacing()
     if not plan.headphones:
         plan_width = width * 2 / 3 if next_wide else width
         height = min(500 if stacked else 650, max(270, round(plan_width * (.60 if stacked else .83))))
@@ -439,7 +444,7 @@ def render_playback_formats(self, snapshot, *, panel, stat, pcm_text, drawing_av
     else:
         requested.append(stat(tr("Sample rate mode"), tr("Sample rate negotiated by the session")))
         if zxr and audio.uses_pcm1(snapshot):
-            requested.append(label(tr("Apply is unavailable: rate and quantum controls are unverified on PCM 1."), "ob-subtle"))
+            requested.append(self.live_label(self.rate_summary, "ob-subtle"))
         if card and card.key == "ae7":
             requested.append(stat(tr("Analog PCM bit depth"), tr("24 valid bits as set by the driver")))
     fmt.append(requested)

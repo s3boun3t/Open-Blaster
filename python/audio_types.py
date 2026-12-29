@@ -302,6 +302,8 @@ class Session:
     zxr_test_levels: tuple[float, ...] = ()
     zxr_test_format: bool = False
     zxr_test_stream: tuple = ()
+    # A transition can track a suspended player without changing the displayed session.
+    zxr_playback_nodes: frozenset[int] | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

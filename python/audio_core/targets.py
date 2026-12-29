@@ -592,6 +592,18 @@ def zxr_rate_ready(snapshot):
                          and session.node_rate == card.pcm[0] and zxr_playing_streams(snapshot))))
 
 
+def zxr_direct_clock_ready(snapshot):
+    """Observe the clock on qualified RCA Direct without enabling PCM 0 controls."""
+    card, session = snapshot.card, snapshot.session
+    if (not rca_direct(snapshot) or not snapshot.playback_target() or not zxr_rate_driver(card)
+            or not card.mixer_readable or not session.wireplumber_seen or session.analog_pcm != "1"):
+        return False
+    if not card.pcm:
+        return card.pcm_released and not session.playback_active
+    return bool(session.playback_active and card.pcm_started and card.pcm[0] in rates.ZXR_DIRECT
+                and zxr_playing_streams(snapshot))
+
+
 def rate_card_key(card):
     if not card or not card.pci or not card.pci_id or not card.subsystem_id:
         return None

@@ -21,7 +21,7 @@ from cards.zxr import (
     ZXR_PORTS, zxr_playing_streams, zxr_processed_output, zxr_sbx_master_choices, zxr_speaker_direct,
 )
 from .rate_control import (
-    RATE_AWAITING_PCM, admit_rate_change, ae9_format_basis, check_clock,
+    admit_rate_change, ae9_format_basis, check_clock,
     observed_clock_text, processing_rate_plan, retain_confirmed_clock,
 )
 from .routes import ae9_switch_basis
@@ -346,6 +346,90 @@ def _change_processing(target, mode, report, preference, *,
     return snapshot, None
 
 
+def _same_profile_destination(before, after, fresh, target, pcm):
+    return (target is not None and fresh.playback_target() == target
+            and before.core_generation == after.core_generation == fresh.core_generation
+            and fresh.session.analog_node == target.route.node_id and fresh.session.analog_pcm == pcm
+            and fresh.session.default_sink == after.session.default_sink
+            and fresh.session.configured_sinks == after.session.configured_sinks)
+
+
+def _running_stereo(snapshot):
+    session = snapshot.session
+    return zxr_playing_streams(snapshot).intersection(
+        app.serial for app in session.applications if app.running and not app.system_sound
+        and app.sink_nodes == (session.analog_node,))
+
+
+class _ProfilePlayback:
+    """Track only the players on the departing analog path, never a meter."""
+
+    def __init__(self, before):
+        session = before.session
+        self.streams = _running_stereo(before) if session.playback_active else frozenset()
+        players = [app for app in session.applications if session.analog_node in app.sink_nodes]
+        self.need_pcm = (bool(before.card.pcm or session.playback_active)
+                         and (not players or not all(app.system_sound for app in players)))
+        self.deadline = time.monotonic() + 4
+        self.recreate_until = None
+
+    def check(self, current, pcm):
+        """Return a reason to wait and a separate notice about a departed player."""
+        if not self.need_pcm:
+            return None, None
+        card, session = current.card, current.session
+        notice = None
+        if self.streams:
+            running = _running_stereo(current)
+            # Suspended players can disappear from applications. Only a
+            # complete inventory proves that a stream node has gone away.
+            present = session.zxr_playback_nodes
+            remaining = self.streams if present is None else self.streams & present
+            if not remaining:
+                if not running:
+                    # Some applications destroy the old node before creating
+                    # the new one. Never extend the overall switch deadline.
+                    now = time.monotonic()
+                    if self.recreate_until is None:
+                        self.recreate_until = min(self.deadline, now + .6)
+                    if now < self.recreate_until:
+                        return tr("No playback stream observed"), None
+                    return None, tr("No playback stream observed")
+                notice = tr("ALSA command read back · {state}effective path not measured.").format(
+                    state=tr("stream replaced · "))
+            if not session.playback_active or not remaining <= running:
+                return tr("{mode} unconfirmed.").format(mode=tr("Playback stream")), None
+        # A mono player still needs a running PCM, without a stereo link requirement.
+        if (not card.pcm_confirmed or not card.pcm or not card.pcm_started
+                or card.pcm_endpoint != f"pcm{pcm}p" or session.node_rate != card.pcm[0]):
+            return tr("ALSA command read back · PCM restart unconfirmed."), None
+        return None, notice
+
+
+def wait_profile_playback(before, after, *, released, observe):
+    """Read only, after the profile and any authorized clock release."""
+    target = after.playback_target()
+    pcm = "1" if target and target.route.output in zxr_card.DIRECT_PORTS else "0"
+    baseline = after if released else before
+    expected = baseline.clock_observation or after.clock_observation
+    fresh = after
+    playback = _ProfilePlayback(before)
+    while True:
+        if CURRENT.get().closing.is_set():
+            return fresh, tr("Switch interrupted: closing.")
+        if not _same_profile_destination(before, after, fresh, target, pcm):
+            return fresh, tr("ALSA command read back · target changed while resuming.")
+        # A PCM without links can lack a clock observation until it runs.
+        if (fresh.session.graph_clock != baseline.session.graph_clock
+                or expected and fresh.clock_observation and fresh.clock_observation != expected):
+            return fresh, tr("The clock changed during the switch.")
+        pending, notice = playback.check(fresh, pcm)
+        if not pending or time.monotonic() >= playback.deadline:
+            return fresh, pending or notice
+        time.sleep(.08)
+        fresh = observe()
+
+
 def return_to_processed_mode(before, target, mode, *,
                              switch_mint_output, observe, processed_mode_block, processing_choices,
                              change_zxr_processing):
@@ -356,11 +440,14 @@ def return_to_processed_mode(before, target, mode, *,
     # Confirm the replacement independently before binding an ALSA command.
     fresh = observe()
     partial = tr("Speakers profile read back. Switch incomplete. ")
+    # observe() only supplies a revision when the PCM qualifies. Do not
+    # mistake a PREPARED PCM for a new revision or authorize an ALSA write on it.
+    expected = before.clock_observation or after.clock_observation
     was_playing = bool(before.card.pcm or before.session.playback_active)
-    deadline = time.monotonic() + 4
+    playback = _ProfilePlayback(before)
     # Do not let a temporary change disappear while waiting for PCM 0.
     while True:
-        if (not new_target or fresh.playback_target() != new_target or fresh.session.analog_pcm != "0"
+        if (not _same_profile_destination(before, after, fresh, new_target, "0")
                 or new_target.route.output != "Enceintes" or not zxr_processed_output(fresh.card)
                 or fresh.card.requested_output != "Enceintes"):
             return fresh, partial + tr("PCM 0 target replaced or unconfirmed.")
@@ -370,27 +457,34 @@ def return_to_processed_mode(before, target, mode, *,
             return fresh, partial + tr("The speakers layout changed during the switch.")
         if (fresh.session.graph_clock != before.session.graph_clock
                 or fresh.session.graph_clock != after.session.graph_clock
-                or fresh.clock_observation != after.clock_observation):
+                or after.clock_observation is not None and after.clock_observation != expected
+                or fresh.clock_observation is not None and expected is not None and fresh.clock_observation != expected):
             return fresh, partial + tr("The clock changed during the switch.")
         master = fresh.card.settings.get("sbx_master")
         if not master or master.value is None or master != after.card.settings.get("sbx_master"):
             return fresh, partial + tr("SBX master changed or unconfirmed.")
         if CURRENT.get().closing.is_set():
             return fresh, partial + tr("PCM 0 target replaced or unconfirmed.")
-        if not was_playing or fresh.card.pcm:
+        pending, notice = playback.check(fresh, "0")
+        if notice and not _running_stereo(fresh):
+            return fresh, notice if requested_processing(fresh.card) == mode else partial + notice
+        if not pending:
             break
-        if time.monotonic() >= deadline:
-            return fresh, partial + RATE_AWAITING_PCM
+        if time.monotonic() >= playback.deadline:
+            return fresh, partial + pending
         time.sleep(.08)
         fresh = observe()
     if requested_processing(fresh.card) == mode:
-        return fresh, None
+        return fresh, notice
+    if ((was_playing and before.clock_observation is None)
+            or expected is not None and fresh.clock_observation != expected):
+        return fresh, partial + tr("PipeWire clock unconfirmed.")
     if mode not in processing_choices(fresh):
         return fresh, partial + tr("The SBX master control is unavailable on PCM 0.")
     result, message = change_zxr_processing(new_target, mode, None, before=fresh)
     if result.playback_target() != new_target or requested_processing(result.card) != mode:
         return result, partial + (message or tr("{mode} unconfirmed.").format(mode=mode))
-    return result, message
+    return result, notice or message
 
 
 def ae9_processing_basis(snapshot, mode, *, ae9_dsp_basis):

@@ -199,7 +199,7 @@ def draw_equalizer(_area, cr, width, height, bands, pregain, applied, *, band_la
     cr.set_dash(())
 
 
-def render_equalizer(self, snapshot, *, processing_view, panel, stat, selected_output, select_face, drawing_available):
+def render_equalizer(self, snapshot, *, processing_view, panel, selected_output, select_face, drawing_available):
     card = snapshot.card
     settings = card.settings if card else {}
     switch = settings.get("eq_switch")
@@ -308,7 +308,11 @@ def render_equalizer(self, snapshot, *, processing_view, panel, stat, selected_o
         scout = snap.card.settings.get("sbx_scout") if snap.card else None
         return tr("Scout Mode state unavailable. Equalizer settings are locked.") if self.dsp_unavailable(scout) else ""
     note = self.live_label(eq_note, "ob-subtle")
-    self.live_updates.append(lambda snap: note.set_visible(bool(eq_note(snap))))
+    if zxr:
+        # Reserve the instruction line so the curve and faders stay put.
+        note.set_lines(1)
+    else:
+        self.live_updates.append(lambda snap: note.set_visible(bool(eq_note(snap))))
     main.append(note)
 
     console = box(V, 8, "capture-console", "eq-console")
@@ -358,7 +362,7 @@ def render_equalizer(self, snapshot, *, processing_view, panel, stat, selected_o
     listening = panel("Profils d’écoute par modèle", template=True)
     listening.append(label(_p("alternate wording", "Unavailable"), "ob-subtle"))
     context = panel("Préréglages et sortie", template=True)
-    context.append(stat("Configuration", display_text(selected_output(snapshot))))
+    context.append(self.live_stat(display_text("Configuration"), lambda snap: display_text(selected_output(snap))))
     def preset_readback(snap):
         preset = snap.card.settings.get("eq_preset") if snap.card else None
         if not preset:

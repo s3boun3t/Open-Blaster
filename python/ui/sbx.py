@@ -221,7 +221,7 @@ def render_sbx(self, snapshot, *, panel, stat, selected_output, display_text, pr
               stat(tr("Effects"), " · ".join(active_effects) or (
                   tr("No effects selected") if enabled else tr("SBX bypassed") if master else tr("State not observed")
               )),
-              stat(tr("Analog destination"), display_text(selected_output(snapshot)))]
+              self.live_stat(tr("Analog destination"), lambda snap: display_text(selected_output(snap)))]
     previous = None
 
     def update_effects(snap):

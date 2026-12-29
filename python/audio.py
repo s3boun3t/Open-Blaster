@@ -74,7 +74,8 @@ from audio_core.targets import (
     optical_target, optical_level, optical_destination, optical_return_ports, optical_rca_target, optical_active,
     application_stream, application_level, capture_level, capture_balance, capture_session_controls, capture_mixer_level,
     direct_pcm1, rca_direct, playback_gains, playback_level, ae9_session_level, playback_balance,
-    processing_mode, ae9_processing_selection, requested_processing, zxr_rate_ready, rate_card_key, rate_choices, playable_now,
+    processing_mode, ae9_processing_selection, requested_processing, zxr_rate_ready, zxr_direct_clock_ready,
+    rate_card_key, rate_choices, playable_now,
     zxr_test_blocker, dsp_waiting_rate, treatment_display, zxr_processing_clock_block, ae9_format_ready,
     test_layout, testable_channels, can_test_channels,
 )
@@ -99,6 +100,7 @@ from audio_core.rate_control import (
     RATE_PREVIEW_CHANGED,
     playback_rate_plan,
     zxr_rate_scope,
+    zxr_auto_direct_release,
     startup_rate_plan,
     pending_dsp_rate_plan,
     check_clock,
@@ -695,7 +697,7 @@ def observe():
             if writer.zxr_scout_readback and writer.zxr_scout_readback[0] != target:
                 writer.zxr_scout_readback = None
             if target and session.graph_clock and route_binding(target) and (
-                    target.model in ("ae7", "ae9") or zxr_rate_ready(snapshot)):
+                    target.model in ("ae7", "ae9") or zxr_rate_ready(snapshot) or zxr_direct_clock_ready(snapshot)):
                 try:
                     observation = writer.read_clock(target)
                 except WriteRefused:
@@ -1075,7 +1077,15 @@ def change_setting(target, *, setting, value, report=None, require_dsp=False, re
             return return_to_processed_mode(before, target, value)
         if setting == "output":
             if target.route.profile_name and (value in DIRECT_PORTS or direct_pcm1(before) or zxr_processed_output(card)):
-                return switch_mint_output(before, target, value)
+                release = value == RCA_DIRECT and zxr_auto_direct_release(before)
+                after, error = switch_mint_output(before, target, value)
+                if release and not error:
+                    after, error = _rate_control.release_zxr_direct_limit(before, after, observe=observe,
+                                                                          apply_rate_plan=apply_rate_plan)
+                if (not error and before.session.playback_active
+                        and (value in DIRECT_PORTS) != (target.route.output in DIRECT_PORTS)):
+                    return _processing.wait_profile_playback(before, after, released=release, observe=observe)
+                return after, error
             key = "direct_output"
             return write_zxr_control(before, target, ZXR_PLAYBACK_CONTROLS[key][0], ZXR_PORTS[value],
                                      card.settings[key].value, zxr_setting_reader(key))

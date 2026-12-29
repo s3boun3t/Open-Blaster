@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -8,7 +9,8 @@ import i18n
 import help_text
 from overview import Gdk, Gio, Gtk, Overview
 from appearance import Scheme
-from test_widget_lifetime import settle
+from test_widget_lifetime import descendants, settle
+from ui import diagnostic
 
 
 class LanguageSelectionTest(unittest.TestCase):
@@ -82,6 +84,44 @@ class HelpTranslationTest(unittest.TestCase):
 
 @unittest.skipUnless(Gdk.Display.get_default(), "GTK display required")
 class ApplicationVersionTest(unittest.TestCase):
+    def test_coexisting_installations_require_both_payloads(self):
+        with TemporaryDirectory() as temp:
+            user = Path(temp) / "share/open-blaster"
+            system = Path(temp) / "lib/open-blaster"
+            for root in (user, system):
+                root.mkdir(parents=True)
+                (root / "VERSION").write_text("0.2.0-alpha.2")
+                (root / "open-blaster").touch()
+            self.assertFalse(diagnostic.coexisting_installations(user, system))
+            (user / ".installed-files.json").touch()
+            self.assertTrue(diagnostic.coexisting_installations(user, system))
+            self.assertFalse(diagnostic.coexisting_installations(user, user))
+            (system / "open-blaster").unlink()
+            self.assertFalse(diagnostic.coexisting_installations(user, system))
+
+    def test_diagnostic_without_card_shows_running_installation(self):
+        import audio
+
+        app = Gtk.Application(application_id="org.openblaster.TestInstallation",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        self.addCleanup(i18n.configure)
+        with patch.dict(os.environ, LANGUAGE="fr"), patch.object(
+                diagnostic, "coexisting_installations", return_value=True):
+            window = Overview(app, True, (1100, 900))
+            try:
+                window.present()
+                window.render(audio.Snapshot(None, "Unsupported card", simulated=True), force=True)
+                window.show_page("diagnostic")
+                settle()
+                texts = [w.get_text() for w in descendants(window.panels[0]) if isinstance(w, Gtk.Label)]
+                self.assertIn("Installations utilisateur et système détectées", texts)
+                self.assertIn(str(Path(__file__).resolve().parents[2] / "open-blaster"), texts)
+                self.assertIn(diagnostic.APP_VERSION, texts)
+            finally:
+                window.close()
+                settle()
+
     def test_information_shows_separate_application_and_module_versions(self):
         app = Gtk.Application(application_id="org.openblaster.TestApplicationVersion",
                               flags=Gio.ApplicationFlags.NON_UNIQUE)
@@ -112,6 +152,8 @@ class ApplicationVersionTest(unittest.TestCase):
                                     fields[title.get_text()] = reading.get_first_child().get_text()
                                 row = row.get_next_sibling()
                             self.assertEqual(fields.get(version_label), version)
+                            path_label = "Application path" if language == "en" else "Chemin de l’application"
+                            self.assertEqual(fields.get(path_label), str(Path(__file__).resolve().parents[2] / "open-blaster"))
                             self.assertEqual(fields.get(driver_label), window.snapshot.card.driver)
                 finally:
                     window.close()

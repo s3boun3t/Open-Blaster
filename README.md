@@ -4,7 +4,7 @@
 
 Open Blaster is a free and open-source audio manager for Creative Sound Blaster cards on Linux. It builds on the proven logic of [SbAe9-SBC](https://github.com/3xHelix/SbAe9-SBC) and [SbAe9-Kit](https://github.com/3xHelix/SbAe9-Kit), with a native GTK4 interface and adaptations for the Linux desktop.
 
-**0.2.0-alpha.2** · [Downloads](#install-or-try) · [Unreleased changes](CHANGELOG.md#unreleased)
+**0.2.0-alpha.3** · [Downloads](#install-or-try) · [Release notes](CHANGELOG.md#020-alpha3)
 
 ## Project vision
 
@@ -15,12 +15,14 @@ Open Blaster is a free and open-source audio manager for Creative Sound Blaster 
 
 ## Features
 
+On ZxR, Open Blaster checks whether playback resumes after switching between DSP and RCA Direct. The mixer can adjust volume and mute for What U Hear and DBpro optical input on confirmed routes.
+
 - Overview of the card, connectors, live levels and applications playing audio.
 - Playback: headphones or speakers, stereo and multichannel layouts depending on the model, audio settings, calibration and channel tests where available. Animated waves on the speaker map follow the measured level of each channel.
 - Recording: input selection, levels, meters and microphone effects according to card capabilities.
 - Mixer: volume and mute for applications and confirmed routes. Identified system notification sounds are not shown as playback applications.
 - Equalizer, SBX effects, Scout Mode and optical encoder according to the driver and active mode. Unavailable controls are disabled.
-- Diagnostics, hardware-free demo mode, English and French interface, light and dark themes. These features describe the development branch. See the [0.2.0-alpha.2 release notes](CHANGELOG.md#020-alpha2).
+- Diagnostics, hardware-free demo mode, English and French interface, light and dark themes. See the [0.2.0-alpha.3 release notes](CHANGELOG.md#020-alpha3).
 
 ## Screenshots
 
@@ -38,7 +40,7 @@ Linux Mint 27 Cinnamon is the reference desktop. Ubuntu 26.04 LTS is also target
 | --- | --- | --- | --- |
 | **Sound Blaster ZxR** | **Hardware tested.** Analog speaker and ACM headphone paths on PCM 0, RCA Direct stereo on PCM 1 and S/PDIF stereo PCM on PCM 4 have been exercised across hardware sessions. Optics and the latest profile-transition fixes also have isolated tests. | The ACM microphone and What U Hear have been exercised. Metering requires an identified route. DBpro input coverage, surround, passthrough and encoder playback still need separate qualification. | Switches between DSP or SBX on PCM 0 and Direct on PCM 1 and selected effects have hardware or isolated coverage, depending on the operation. Available effects and speaker layouts depend on the driver and profile. |
 | **Sound Blaster AE-7** | **Partial hardware validation.** The stereo analog master, mute and per-stream mixer controls were tested on Cinnamon. | Selected input gains and mutes were tested in a live session. Capture and playback metering also have isolated tests. | DSP, SBX and Direct transitions have regression tests. Validation is limited to the tested routes and settings. |
-| **Sound Blaster AE-9** | **Partial hardware validation.** The analog master and mute of the standard AE-9 0071 were exercised on Cinnamon in qualified stereo and 5.1 profiles. During alpha.3 stabilization, headphone/speaker changes, bidirectional volume synchronization and the three processing modes at 48 kHz were also exercised on the M6E hardware witness. | The analog monitor and PCM 0 and PCM 3 capture paths were observed on hardware. Other paths and states have isolated test coverage within their tested scope. | Commands require a qualified identity and route. Other settings, multichannel listening and transitions still need further hardware validation. AE-9PE is outside this scope. |
+| **Sound Blaster AE-9** | **Partial hardware validation.** The analog master and mute of the standard AE-9 0071 were exercised on Cinnamon in qualified stereo and 5.1 profiles. During 0.1.0-alpha.3 stabilization, headphone/speaker changes, bidirectional volume synchronization and the three processing modes at 48 kHz were also exercised on the M6E hardware witness. | The analog monitor and PCM 0 and PCM 3 capture paths were observed on hardware. Other paths and states have isolated test coverage within their tested scope. | Commands require a qualified identity and route. Other settings, multichannel listening and transitions still need further hardware validation. AE-9PE is outside this scope. |
 | **Other models** | No control support for this alpha. | No qualification. | See the [roadmap](ROADMAP.md). |
 
 Open Blaster accepts 3xHelix 0.15.1 and the 0.15.1-zxr1 fork on AE-7 and AE-9. The ZxR requires a driver with ZxR support, which 3xHelix 0.15.1 does not yet provide. For ZxR drivers with separate PCM devices, the minimum is 0.15.0-zxr5. The status bar shows the required version if the driver is too old.
@@ -49,18 +51,20 @@ On the ZxR, speaker tests cover analog stereo on PCM 0 and RCA Direct on PCM 1. 
 
 ## Install or try
 
-[open-blaster_0.2.0.alpha.2_amd64.deb](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.2/open-blaster_0.2.0.alpha.2_amd64.deb) · [SHA256SUMS](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.2/SHA256SUMS)
+[open-blaster_0.2.0.alpha.3_amd64.deb](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.3/open-blaster_0.2.0.alpha.3_amd64.deb) · [SHA256SUMS](https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.3/SHA256SUMS)
 
-Once published, download both files into the same folder. On a compatible amd64 system, verify the package checksum before installing.
+Download both release files into the same folder. On a compatible amd64 system, verify the package checksum before installing.
 
 ```sh
-grep -F "  open-blaster_0.2.0.alpha.2_amd64.deb" SHA256SUMS | sha256sum --check &&
-  sudo apt install ./open-blaster_0.2.0.alpha.2_amd64.deb
+grep -F "  open-blaster_0.2.0.alpha.3_amd64.deb" SHA256SUMS | sha256sum --check &&
+  sudo apt install ./open-blaster_0.2.0.alpha.3_amd64.deb
 open-blaster --version
 open-blaster --demo
 ```
 
 Install a compatible Sound Core3D driver separately. Demo mode requires no card. Remove the package with `sudo apt remove open-blaster`.
+
+**Diagnostic** shows the running application path and version and flags simultaneous user and system installations. Check the [migration steps](BUILD.md#switching-between-installations) before switching. The two installers preserve preferences and leave each other’s files in place.
 
 ### Build from source
 

@@ -3399,6 +3399,499 @@ class ZxrObservationTest(unittest.TestCase):
         audio.CURRENT.get().enqueue.assert_not_called()
         self.handle.set.assert_not_called()
 
+    def test_profile_presence_inventory(self):
+        self.configured()
+        self.mint_route(False)
+        self.assertEqual(self.observed().session.zxr_playback_nodes, frozenset())
+        node = {"id": 40, "type": "Node", "info": {"state": "suspended", "props": {
+            "media.class": "Stream/Output/Audio", "object.serial": 105}}}
+        self.graph.append(node)
+        session = self.observed().session
+        self.assertEqual(session.applications, ())
+        self.assertEqual(session.zxr_playback_nodes, {105})
+        del node["info"]["props"]["object.serial"]
+        self.assertIsNone(self.observed().session.zxr_playback_nodes)
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_profile_inventory_keeps_panels(self):
+        self.configured()
+        self.zxr5_identity()
+        self.mint_route(False)
+        app = Gtk.Application(application_id="org.openblaster.TestStreamPresence", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1360, 900))
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+        sample = self.observed()
+        with patch.object(window, "sync_playback_meter"), patch.object(window, "sync_capture_meter"):
+            window.render(sample)
+            for page in ("overview", "playback", "mixer", "recording"):
+                window.show_page(page)
+                panels = tuple(window.panels)
+                self.assertTrue(panels)
+                for nodes in (frozenset({105}), None, frozenset()):
+                    updated = replace(sample, session=replace(sample.session, zxr_playback_nodes=nodes))
+                    window.render(updated)
+                    self.assertEqual(tuple(window.panels), panels, page)
+
+    def profile_observer(self):
+        from test_session_defaults import settings
+        observe = audio.observe
+        self.configured()
+        self.zxr5_identity()
+        self.graph.append(deepcopy(settings))
+        self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
+        self.active_plex_192()
+        writer = audio.CURRENT.get()
+        writer.begin_observation.return_value = 7
+        writer.core_generation = 3
+        writer.clock_owner = None
+        writer.read_clock.return_value = (4, audio.rates.RatePlan(0, 0))
+        self.enterContext(patch.object(audio.rates, "policy_for", return_value=None))
+        self.enterContext(patch.object(audio, "observe", observe))
+
+        def read(direct, prepared=False):
+            self.mint_route(direct)
+            self.pcm(int(not direct), "p", state="closed")
+            self.pcm(int(direct), "p", "format: S32_LE\nchannels: 2\nrate: 48000\n",
+                     state="PREPARED" if prepared else "RUNNING\ntrigger_time: 12.30")
+            self.graph[1]["info"]["state"] = "running"
+            return observe()
+
+        return read
+
+    def test_profile_player_gap_and_mono_pcm(self):
+        read = self.profile_observer()
+        writer = audio.CURRENT.get()
+        graph = deepcopy(self.graph)
+        for mode, source, resumes in (("Direct", "stereo", True), ("Direct", "stereo", False),
+                                      ("DSP", "stereo", True), ("SBX", "stereo", True),
+                                      ("SBX", "stereo", False), ("DSP", "mono", True),
+                                      ("DSP", "mono", False), ("SBX", "mono", True),
+                                      ("DSP", "notification", False)):
+            with self.subTest(mode=mode, source=source, resumes=resumes):
+                self.graph = deepcopy(graph)
+                self.values[audio.SBX] = False
+                writer.write_alsa_bound.reset_mock()
+                player = next(row for row in self.graph if row["id"] == 40)
+                if source == "mono":
+                    self.graph = [row for row in self.graph if row["id"] != 71]
+                    next(row for row in self.graph if row["id"] == 60)["info"]["props"]["audio.channel"] = "MONO"
+                if source == "notification":
+                    player["info"]["props"]["media.role"] = "Notification"
+                direct = mode == "Direct"
+                before = read(not direct)
+                self.assertTrue(before.session.playback_active)
+                self.assertEqual(before.session.zxr_linked_streams, () if source == "mono" else (105,))
+                removed = [row for row in self.graph if row["id"] in (40, 70, 71)]
+                elapsed = 0
+
+                def switch(*args):
+                    self.mint_route(direct)
+                    self.graph = [row for row in self.graph if row not in removed]
+                    self.graph[1]["info"]["state"] = "suspended"
+                    for number in (0, 1):
+                        self.pcm(number, "p", state="closed")
+                    gap = audio.observe()
+                    self.assertFalse(gap.card.pcm)
+                    self.assertEqual(gap.session.zxr_playback_nodes, frozenset())
+                    return gap, None
+
+                def advance(delay):
+                    nonlocal elapsed
+                    elapsed += delay
+                    self.assertLess(elapsed, 4.2)
+                    if resumes and elapsed >= .3 and player not in self.graph:
+                        player["info"]["props"]["object.serial"] = 106
+                        self.graph.extend(removed)
+                        read(direct)
+
+                with (patch.object(audio, "switch_mint_output", side_effect=switch) as command,
+                      patch("audio_core.processing.time") as timer):
+                    timer.monotonic.side_effect = lambda: elapsed
+                    timer.sleep.side_effect = advance
+                    result, status = audio.change_setting(
+                        before.playback_target(), setting="output" if direct else "processed_mode",
+                        value=audio.RCA_DIRECT if direct else mode, mint_expected=audio.mint_context(before))
+                command.assert_called_once()
+                if source == "notification":
+                    self.assertEqual(elapsed, 0)
+                    self.assertIsNone(status)
+                elif resumes:
+                    self.assertGreaterEqual(elapsed, .3)
+                    self.assertLess(elapsed, .5)
+                    self.assertTrue(result.card.pcm_started)
+                    if source == "stereo":
+                        self.assertEqual(result.session.zxr_linked_streams, (106,))
+                        self.assertIn(localized("flux remplacé", "stream replaced"), status)
+                    elif mode == "DSP":
+                        self.assertIsNone(status)
+                elif source == "mono":
+                    self.assertGreaterEqual(elapsed, 4)
+                    self.assertIn(localized("incomplète", "incomplete"), status)
+                else:
+                    self.assertGreaterEqual(elapsed, .3)
+                    self.assertLess(elapsed, 1)
+                    self.assertIn(localized("Aucun flux", "No playback"), status)
+                if mode == "SBX" and resumes and source == "stereo":
+                    writer.write_alsa_bound.assert_called_once()
+                    self.assertEqual(audio.requested_processing(result.card), "SBX")
+                    self.assertNotIsInstance(status, audio.PlaybackContinued)
+                else:
+                    writer.write_alsa_bound.assert_not_called()
+                    if mode == "SBX":
+                        self.assertIn(localized("incomplète", "incomplete"), status)
+        writer.write_clock.assert_not_called()
+
+    def test_profile_prepared_clock(self):
+        read = self.profile_observer()
+        writer = audio.CURRENT.get()
+        for direct, mode, revision in ((True, "Direct", 4), (True, "Direct", 6),
+                                       (False, "DSP", 4), (False, "SBX", 6), (False, "SBX", 4)):
+            with self.subTest(mode=mode, revision=revision):
+                writer.read_clock.return_value = (4, audio.rates.RatePlan(0, 0))
+                before = read(not direct)
+                self.assertEqual(before.clock_observation, writer.read_clock.return_value)
+                prepared = read(direct, prepared=True)
+                self.assertIsNone(prepared.clock_observation)
+                self.assertFalse(prepared.card.pcm_started)
+                writer.write_alsa_bound.reset_mock()
+
+                def started(_):
+                    writer.read_clock.return_value = (revision, audio.rates.RatePlan(0, 0))
+                    read(direct)
+
+                with (patch.object(audio, "switch_mint_output", return_value=(prepared, None)),
+                      patch("audio_core.processing.time.sleep", side_effect=started)):
+                    if direct:
+                        # Keep the actual initial read for the output entry point.
+                        read(False)
+                        def switch(*args):
+                            return read(True, prepared=True), None
+                        with patch.object(audio, "switch_mint_output", side_effect=switch):
+                            after, message = audio.change_setting(
+                                before.playback_target(), setting="output", value=audio.RCA_DIRECT,
+                                mint_expected=audio.mint_context(before))
+                    else:
+                        after, message = audio.return_to_processed_mode(before, before.playback_target(), mode)
+                if revision != 4:
+                    self.assertIn(localized("Horloge", "clock"), message)
+                else:
+                    self.assertEqual(audio.requested_processing(after.card), mode)
+                    self.assertTrue(after.card.pcm_started)
+                    self.assertEqual(after.clock_observation, before.clock_observation)
+                    if mode != "SBX":
+                        self.assertIsNone(message)
+                if mode == "SBX" and revision == 4:
+                    writer.write_alsa_bound.assert_called_once()
+                    self.assertEqual(writer.write_alsa_bound.call_args.kwargs["expected_clock"], before.clock_observation)
+                else:
+                    writer.write_alsa_bound.assert_not_called()
+        writer.write_clock.assert_not_called()
+
+    def test_profile_sbx_requires_live_clock_and_accounts_for_stream_replacement(self):
+        read = self.profile_observer()
+        writer = audio.CURRENT.get()
+        for case in ("suspended", "missing-clock", "replaced", "notification"):
+            with self.subTest(case=case):
+                self.values[audio.SBX] = False
+                writer.write_alsa_bound.reset_mock()
+                original = next(row for row in self.graph if row["id"] == 40)
+                original["info"]["props"]["object.serial"] = 105
+                before = read(True)
+                if case == "notification":
+                    app, = before.session.applications
+                    notification = replace(app, serial=107, media_role="Event")
+                    before = replace(before, session=replace(before.session, applications=(app, notification),
+                                                             zxr_linked_streams=(105, 107),
+                                                             zxr_playback_nodes=frozenset({105, 107})))
+                if case in ("suspended", "replaced"):
+                    original["info"]["props"]["object.serial"] = 106
+                if case == "suspended":
+                    self.graph.append({"id": 41, "type": "Node", "info": {"state": "suspended", "props": {
+                        "media.class": "Stream/Output/Audio", "object.serial": 105}}})
+                writer.read_clock.side_effect = audio.WriteRefused("no proof") if case == "missing-clock" else None
+                after = read(False)
+                self.assertEqual(len(after.session.applications), 1)
+                with (patch.object(audio, "switch_mint_output", return_value=(after, None)),
+                      patch("audio_core.processing.time") as timer):
+                    timer.monotonic.side_effect = [0, 5]
+                    result, status = audio.return_to_processed_mode(before, before.playback_target(), "SBX")
+                    timer.sleep.assert_not_called()
+                writer.read_clock.side_effect = None
+                if case == "suspended":
+                    self.graph.pop()
+                    self.assertIn(localized("Flux de lecture", "Playback stream"), status)
+                if case in ("suspended", "missing-clock"):
+                    self.assertIsNotNone(status)
+                    writer.write_alsa_bound.assert_not_called()
+                else:
+                    self.assertEqual(audio.requested_processing(result.card), "SBX")
+                    writer.write_alsa_bound.assert_called_once()
+                    if case == "replaced":
+                        self.assertIn(localized("flux remplacé", "stream replaced"), status)
+                        self.assertNotIsInstance(status, audio.PlaybackContinued)
+        writer.write_clock.assert_not_called()
+
+    def test_profile_stream_lifetimes(self):
+        read = self.profile_observer()
+        for direct in (True, False):
+            before, after = read(not direct), read(direct)
+            app, = before.session.applications
+            player, = after.session.applications
+            extra = replace(app, serial=107)
+            notification = replace(app, serial=108, media_role="Notification")
+            many = replace(before, session=replace(
+                before.session, applications=(app, extra, notification), zxr_linked_streams=(105, 107, 108),
+                zxr_playback_nodes=frozenset({105, 107, 108})))
+            mono = replace(before, session=replace(before.session, zxr_linked_streams=()))
+            system = replace(before, session=replace(before.session, applications=(notification,),
+                                                       zxr_linked_streams=(108,)))
+            alternate = replace(after, session=replace(
+                after.session, applications=(replace(player, serial=106),), zxr_linked_streams=(106,),
+                zxr_playback_nodes=frozenset({106})))
+            idle = replace(after, session=replace(after.session, applications=(), zxr_linked_streams=(),
+                                                   playback_active=False, zxr_playback_nodes=frozenset()))
+            for start, end, reason in (
+                    (many, after, None), (mono, after, None), (system, after, None),
+                    (system, replace(idle, card=replace(idle.card, pcm=None, pcm_started=None)), None),
+                    (before, alternate, localized("flux remplacé", "stream replaced")),
+                    (before, idle, localized("Aucun flux", "No playback")),
+                    (before, replace(alternate, session=replace(alternate.session, zxr_playback_nodes=None)),
+                     localized("Flux de lecture", "Playback stream")),
+                    (many, replace(after, session=replace(after.session, zxr_playback_nodes=frozenset({105, 107}))),
+                     localized("Flux de lecture", "Playback stream"))):
+                with (self.subTest(direct=direct, reason=reason),
+                      patch.object(audio, "switch_mint_output", return_value=(end, None)),
+                      patch.object(audio, "observe", side_effect=[start, end]),
+                      patch("audio_core.processing.time") as timer):
+                    timer.monotonic.side_effect = [0, 5]
+                    result, message = audio.change_setting(
+                        start.playback_target(), setting="output" if direct else "processed_mode",
+                        value=audio.RCA_DIRECT if direct else "DSP", mint_expected=audio.mint_context(start))
+                    self.assertIs(result, end)
+                    if reason is None:
+                        self.assertIsNone(message)
+                    else:
+                        self.assertIn(reason, message)
+                    timer.sleep.assert_not_called()
+        self.handle.set.assert_not_called()
+
+    def test_profile_switch_waits_for_the_original_playback(self):
+        from test_session_defaults import settings
+        self.configured()
+        self.zxr5_identity()
+        self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
+        self.graph.append(deepcopy(settings))
+        self.active_plex_192()
+
+        def playing(direct):
+            self.mint_route(direct)
+            self.pcm(int(not direct), "p")
+            self.pcm(int(direct), "p", "format: S32_LE\nchannels: 2\nrate: 48000\n",
+                     state="RUNNING\ntrigger_time: 12.30")
+            self.graph[1]["info"]["state"] = "running"
+            sample = self.observed()
+            self.assertEqual(sample.session.zxr_linked_streams, (105,))
+            return sample
+
+        dsp, direct = playing(False), playing(True)
+        observation = (88, audio.rates.RatePlan(0, 0))
+        dsp = replace(dsp, clock_observation=observation)
+        direct = replace(direct, clock_observation=observation)
+        for before, after, setting, value in ((dsp, direct, "output", audio.RCA_DIRECT),
+                                               (direct, dsp, "processed_mode", "DSP"),
+                                               (direct, dsp, "output", "Enceintes")):
+            session = after.session
+            app, = session.applications
+            other = replace(after, session=replace(session, applications=(replace(app, serial=106),),
+                                                   zxr_linked_streams=(106,)))
+            for first in (other, replace(after, session=replace(session, zxr_linked_streams=())),
+                          replace(after, session=replace(session, applications=(replace(app, running=False),))),
+                          replace(after, session=replace(session, applications=(replace(app, sink_nodes=(88,)),))),
+                          replace(after, card=replace(after.card, pcm_started=None))):
+                with (self.subTest(value=value, first=first.session.zxr_linked_streams),
+                      patch.object(audio, "switch_mint_output", return_value=(first, None)) as switch,
+                      patch.object(audio, "observe", side_effect=[before, first, after]),
+                      patch("audio_core.processing.time.sleep")):
+                    result, error = audio.change_setting(before.playback_target(), setting=setting, value=value,
+                                                         mint_expected=audio.mint_context(before))
+                    self.assertIsNone(error)
+                    self.assertIs(result, after)
+                    switch.assert_called_once()
+
+            # An unrelated stream cannot prove resumption even with PCM running.
+            with (patch.object(audio, "switch_mint_output", return_value=(other, None)),
+                  patch.object(audio, "observe", side_effect=[before, other]),
+                  patch("audio_core.processing.time") as timer):
+                timer.monotonic.side_effect = [0, 5]
+                result, error = audio.change_setting(before.playback_target(), setting=setting, value=value,
+                                                     mint_expected=audio.mint_context(before))
+                self.assertIs(result, other)
+                self.assertIn(localized("Flux de lecture", "Playback stream"), error)
+            for replaced in (replace(after, generation=after.generation + 1),
+                             replace(after, session=replace(session, default_sink="different")),
+                             replace(after, clock_observation=(89, audio.rates.RatePlan(0, 0)))):
+                with (patch.object(audio, "switch_mint_output", return_value=(other, None)),
+                      patch.object(audio, "observe", side_effect=[before, replaced, after]),
+                      patch("audio_core.processing.time.sleep")):
+                    result, error = audio.change_setting(before.playback_target(), setting=setting, value=value,
+                                                         mint_expected=audio.mint_context(before))
+                    self.assertIs(result, replaced)
+                    self.assertIsNotNone(error)
+        audio.CURRENT.get().write_clock.assert_not_called()
+        self.handle.set.assert_not_called()
+
+    def test_idle_profile_switch_does_not_wait_for_a_player(self):
+        from test_session_defaults import settings
+        self.configured()
+        self.zxr5_identity()
+        self.graph.append(deepcopy(settings))
+        self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
+        self.mint_route(False)
+        dsp = self.observed()
+        self.mint_route(True)
+        direct = self.observed()
+        for before, after, setting, value in ((dsp, direct, "output", audio.RCA_DIRECT),
+                                               (direct, dsp, "processed_mode", "DSP")):
+            self.assertFalse(before.session.playback_active or before.card.pcm)
+            with (patch.object(audio, "switch_mint_output", return_value=(after, None)),
+                  patch.object(audio, "observe", side_effect=[before, after]) as observe,
+                  patch("audio_core.processing.time.sleep") as sleep):
+                result, error = audio.change_setting(before.playback_target(), setting=setting, value=value,
+                                                     mint_expected=audio.mint_context(before))
+                self.assertIsNone(error)
+                self.assertIs(result, after)
+                self.assertEqual(observe.call_count, 1 if setting == "output" else 2)
+                sleep.assert_not_called()
+
+    def test_direct_releases_only_the_owned_automatic_dsp_limit(self):
+        from test_session_defaults import settings
+
+        observe = audio.observe
+        self.configured()
+        self.zxr5_identity()
+        self.mint_route(False)
+        self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
+        self.active_plex_192()
+        clock = deepcopy(settings)
+        self.graph.append(clock)
+        rate, quantum, allowed = clock["metadata"]
+        rate["value"], quantum["value"] = 96000, 256
+        allowed["value"] = "[ 44100 48000 96000 192000 ]"
+        writer = audio.CURRENT.get()
+        writer.begin_observation.return_value = 7
+        writer.core_generation = 3
+        writer.clock_owner = None
+        writer.read_clock.return_value = (4, audio.rates.RatePlan(96000, 256))
+        self.enterContext(patch.object(audio, "observe", observe))
+        policy = self.enterContext(patch.object(audio.rates, "policy_for", return_value=None))
+
+        def running_pcm(number, hz=96000):
+            self.pcm(1 - number, "p")
+            self.pcm(number, "p", f"format: S32_LE\nchannels: 2\nrate: {hz}\n",
+                     state="RUNNING\ntrigger_time: 12.30")
+            self.graph[1]["info"]["state"] = "running"
+            self.graph[1]["info"]["params"]["Format"][0]["rate"] = hz
+
+        running_pcm(0)
+        sample = observe()
+        target = sample.playback_target()
+        plan = writer.read_clock.return_value[1]
+        policy.return_value = audio.rates.Policy(
+            audio.rate_card_key(sample.card), audio.rates.Preference(0, 256, True),
+            audio.zxr_rate_scope(sample, plan), audio.rates.ZXR_DIRECT, True, "fixture")
+        writer.clock_owner = audio.rates.ClockOwnership(target, writer.read_clock.return_value)
+        before = observe()
+        self.assertEqual(before.clock_owner, writer.clock_owner)
+        self.assertTrue(audio.zxr_auto_direct_release(before))
+        for invalid in (
+                replace(before, clock_owner=None),
+                replace(before, rate_policy=replace(before.rate_policy, scope="other")),
+                replace(before, rate_policy=replace(
+                    before.rate_policy, preference=audio.rates.Preference(96000, 256, True))),
+                replace(before, clock_observation=(5, plan))):
+            self.assertFalse(audio.zxr_auto_direct_release(invalid))
+        writer.clock_owner = None
+        _, error = audio.change_setting(target, setting="output", value=audio.RCA_DIRECT,
+                                        mint_expected=audio.mint_context(before))
+        self.assertIsNotNone(error)
+        writer.enqueue.assert_not_called()
+        writer.clock_owner = before.clock_owner
+
+        def switch(*args):
+            self.mint_route(True)
+            running_pcm(1)
+            writer.clock_owner = None  # The old node disappeared during replacement.
+
+        def write(new_target, expected, key, value, *, validate):
+            validate()
+            self.assertEqual(new_target.route.output, audio.RCA_DIRECT)
+            self.assertEqual(expected, (4, plan))
+            self.assertEqual((key, value), ("rate", 0))
+            rate["value"] = value
+            writer.read_clock.return_value = (5, audio.rates.RatePlan(0, 256))
+            return writer.read_clock.return_value
+
+        writer.enqueue.side_effect = switch
+        writer.write_clock.side_effect = write
+        after, error = audio.change_setting(target, setting="output", value=audio.RCA_DIRECT,
+                                            mint_expected=audio.mint_context(before))
+        self.assertIsNone(error)
+        writer.write_clock.assert_called_once()
+        self.assertEqual(after.clock_observation, (5, audio.rates.RatePlan(0, 256)))
+        self.assertEqual(after.card.pcm, (96000, 2))  # Still running at the old rate.
+        self.assertEqual(after.clock_owner, writer.clock_owner)
+        self.assertEqual(after.rate_policy, before.rate_policy)
+        self.assertFalse(audio.zxr_rate_ready(after))
+        running_pcm(1, 44100)
+        resumed = observe()
+        self.assertEqual(resumed.card.pcm, (44100, 2))
+        self.assertEqual(resumed.clock_observation, (5, audio.rates.RatePlan(0, 256)))
+        self.assertEqual(resumed.clock_owner, writer.clock_owner)
+        writer.write_clock.assert_called_once()
+
+        def revoke(new_target, expected, key, value, *, validate):
+            validate()
+            self.assertEqual(new_target, resumed.playback_target())
+            self.assertEqual(expected, resumed.clock_observation)
+            self.assertEqual((key, value), ("quantum", 0))
+            quantum["value"] = value
+            writer.read_clock.return_value = (6, audio.rates.RatePlan(0, 0))
+            return writer.read_clock.return_value
+
+        writer.write_clock.side_effect = revoke
+        preference = audio.rates.Preference()
+        with patch.object(audio.rates, "commit_policy") as commit:
+            revoked, error = audio.change_playback_rate(
+                resumed.playback_target(), preference, approved_plan=audio.rate_consent(resumed, preference))
+            self.assertIsNone(error)
+            commit.assert_called_once_with(resumed.rate_policy, preference, "")
+        self.assertIsNone(revoked.clock_owner)
+        self.assertEqual(revoked.clock_observation[1], audio.rates.RatePlan(0, 0))
+        writer.write_clock.reset_mock()
+
+        # A concurrent write and undo leaves identical values but changes the revision.
+        self.mint_route(False)
+        running_pcm(0)
+        rate["value"], quantum["value"] = 96000, 256
+        writer.read_clock.return_value = (7, plan)
+        writer.clock_owner = audio.rates.ClockOwnership(target, writer.read_clock.return_value)
+        before = observe()
+
+        def external_change(*args):
+            switch(*args)
+            writer.read_clock.return_value = (9, plan)
+
+        writer.enqueue.side_effect = external_change
+        after, error = audio.change_setting(target, setting="output", value=audio.RCA_DIRECT,
+                                            mint_expected=audio.mint_context(before))
+        self.assertIsNotNone(error)
+        self.assertTrue(audio.rca_direct(after))
+        self.assertIsNone(after.clock_owner)
+        writer.write_clock.assert_not_called()
+        self.handle.set.assert_not_called()
+
     def test_mint_roundtrip(self):
         self.configured()
         self.mint_route(False)
@@ -4197,6 +4690,78 @@ class ZxrObservationTest(unittest.TestCase):
                         self.assertEqual(window.scale.get_value(), 90)
             queue.assert_not_called()
         self.handle.set.assert_not_called()
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_direct_quantum_is_read_only_and_shows_pipewire_readback(self):
+        self.configured()
+        self.mint_route(True)
+        self.zxr5_identity()
+        self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
+        sample = self.observed()
+        key = audio.rate_card_key(sample.card)
+        clock = audio.rates.GraphClock(0, 0, (48000,), quantum=1024)
+        sample = replace(sample, rate_policy=audio.rates.policy_for(key),
+                         session=replace(sample.session, graph_clock=clock))
+        app = Gtk.Application(application_id="org.openblaster.TestDirectQuantum",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1360, 900))
+        self.addCleanup(window.close)
+        window.preferences_writable = True
+        with patch.object(window, "queue_request") as queue:
+            window.render(sample)
+            window.render(replace(sample))
+            window.show_page("playback")
+            self.assertFalse(any(w.get_name() == "audio-control-rate-quantum" and w.is_sensitive()
+                                 for w in descendants(window.grid)))
+            window.remember_rate_preference(key, "quantum", 128)
+            self.assertIsNone(window.rate_draft)
+            self.assertEqual(window.rate_preference(sample), sample.rate_policy.preference)
+            self.assertIsNone(window.rate_plan_for_preview(sample))
+            summary = window.rate_summary(sample)
+            self.assertIn(localized("Quantum nominal PipeWire · 1024", "PipeWire nominal quantum · 1024"), summary)
+            self.assertIn("PCM 1", summary)
+            self.assertIn("DSP", summary)
+            self.assertIn(localized("Fréquence automatique", "Automatic rate"), summary)
+            forced = replace(sample, session=replace(sample.session, graph_clock=replace(clock, forced_quantum=256)))
+            window.render(forced)
+            self.assertIn("256", window.rate_summary(forced))
+            self.assertIn("1024", window.rate_summary(forced))
+            self.assertIn(localized("Quantum externe ou hérité", "External or inherited quantum"),
+                          window.rate_summary(forced))
+            fixed = replace(sample, session=replace(sample.session, graph_clock=replace(clock, forced_rate=96000)))
+            self.assertIn(localized("Fréquence forcée · 96 kHz", "Forced rate · 96 kHz"), window.rate_summary(fixed))
+            self.mint_route(False)
+            dsp = self.observed()
+            dsp = replace(dsp, rate_policy=sample.rate_policy, session=replace(dsp.session, graph_clock=clock),
+                          clock_observation=(4, audio.rates.RatePlan(0, 0)))
+            window.render(dsp)
+            window.render(replace(dsp))
+            select = next(w for w in descendants(window.grid) if w.get_name() == "audio-control-rate-quantum")
+            self.assertTrue(select.is_sensitive())
+            window.remember_rate_preference(key, "quantum", 128)
+            self.assertIn(localized("Brouillon · ni appliqué ni enregistré", "Draft · not applied or saved"),
+                          window.rate_summary(dsp))
+            self.assertEqual(window.rate_plan_for_preview(dsp), audio.rates.RatePlan(0, 128))
+            plan = audio.rates.RatePlan(96000, 256)
+            observation = (5, plan)
+            policy = replace(dsp.rate_policy, preference=audio.rates.Preference(0, 256, True),
+                             scope=audio.zxr_rate_scope(dsp, plan))
+            limited = replace(dsp, rate_policy=policy, clock_observation=observation,
+                              clock_owner=audio.rates.ClockOwnership(dsp.playback_target(), observation),
+                              session=replace(dsp.session, graph_clock=audio.rates.GraphClock(
+                                  96000, 256, (44100, 48000, 96000, 192000))))
+            window.render(limited)
+            window.render(replace(limited))
+            with patch.object(Gtk, "AlertDialog") as dialog:
+                window.mode_buttons["Direct"].emit("clicked")
+                detail = dialog.call_args.kwargs["detail"]
+                self.assertIn("96 kHz", detail)
+                self.assertIn(localized("tout le graphe PipeWire", "entire PipeWire graph"), detail)
+            window.render(sample)
+            self.assertIsNone(window.rate_draft)
+            self.assertIsNone(window.rate_plan_for_preview(sample))
+            queue.assert_not_called()
 
     def test_missing_mint_ports_cannot_be_substituted_by_an_alsa_write(self):
         self.configured()
@@ -5470,6 +6035,122 @@ class ZxrObservationTest(unittest.TestCase):
         self.assertEqual(audio.requested_processing(after.card), "DSP")
         self.assertEqual(self.handle.set.call_args.args, ("Output Select", "Speakers"))
         self.assertIn("SBX", audio.processing_choices(after))
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_xbass_follows_confirmed_output_but_not_a_pending_gesture(self):
+        from test_gtk_resize import pump_until
+
+        self.configured()
+        self.zxr5_identity()
+        self.control(audio.SBX, mixer.TYPE_BOOLEAN, True)
+        self.control("FX Bass Switch", mixer.TYPE_BOOLEAN, True)
+        name = "FX Bass Crossover (10 Hz)"
+        self.control(name, mixer.TYPE_INTEGER, 8, minimum=1, maximum=100)
+        self.mint_route(True)
+        app = Gtk.Application(application_id="org.openblaster.TestXbassTarget",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1720, 1367))
+        self.addCleanup(window.close)
+        key = "sbx_bass_crossover"
+
+        def confirm():
+            window.render(self.observed())
+            self.assertIsNone(window.ready_target)
+            window.render(self.observed())
+            self.assertIsNotNone(window.ready_target)
+            return window.ready_target
+
+        def adjust(value, target):
+            scale.set_value(value)
+            pump_until(lambda: scale not in window.level_timers)
+            start.assert_called_once_with(audio.change_setting, target, setting=key, value=value,
+                                          expected_level=window.snapshot.card.settings[key])
+            result = Future()
+            operation, *args = start.call_args.args
+            result.set_result(operation(*args, **start.call_args.kwargs))
+            window.refreshed(result)
+            self.assertEqual(self.values[name], value)
+            start.reset_mock()
+
+        with (patch.object(window, "worker", Mock()), patch.object(window, "start_worker") as start,
+              patch.object(window.playback_meter, "start"), patch.object(window.meter, "start")):
+            confirm()
+            window.show_page("sbx")
+            scale = next(widget for widget, setting in window.setting_widgets if setting == key)
+            self.assertFalse(scale.is_sensitive())
+            self.mint_route(False)
+            first = confirm()
+            self.assertTrue(scale.is_sensitive())
+            adjust(12, first)
+
+            # Same ALSA value and node id, different PipeWire serial before dispatch.
+            scale.set_value(13)
+            self.assertIn(scale, window.level_timers)
+            self.graph[1]["info"]["props"]["object.serial"] += 1
+            second = confirm()
+            self.assertNotEqual(first, second)
+            self.assertIn((scale, key), window.setting_widgets)
+            pump_until(lambda: scale not in window.level_timers)
+            start.assert_not_called()
+            self.assertEqual(scale.get_value(), 12)
+            self.assertEqual(self.values[name], 12)
+            adjust(14, second)
+
+            # A release is dispatched at idle, after the last pointer motion.
+            drag = next(controller for controller in scale.observe_controllers()
+                        if isinstance(controller, Gtk.GestureDrag)
+                        and controller.get_propagation_phase() == Gtk.PropagationPhase.CAPTURE)
+            drag.emit("drag-begin", 0., 0.)
+            scale.set_value(15)
+            drag.emit("drag-end", 0., 0.)
+            self.graph[1]["info"]["props"]["object.serial"] += 1
+            confirm()
+            pump_until(lambda: scale not in window.level_timers)
+            start.assert_not_called()
+            self.assertEqual(scale.get_value(), 14)
+            self.assertEqual(self.values[name], 14)
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
+    def test_equalizer_keeps_controls_across_direct_and_dsp(self):
+        self.configured()
+        self.zxr5_identity()
+        self.mint_route(False)
+        self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
+        self.control("EQ Switch", mixer.TYPE_BOOLEAN, True)
+        self.control("EQ Preset", mixer.TYPE_ENUMERATED, 0, items=("Flat", "Rock", "Custom"))
+        for name, kind in audio.EQ_GAINS.values():
+            self.control(name, kind, 15, minimum=-120, maximum=120)
+        app = Gtk.Application(application_id="org.openblaster.TestEqualizerMode",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1720, 1367))
+        self.addCleanup(window.close)
+        window.present()
+        window.render(self.observed())
+        window.render(self.observed())
+        window.show_page("equalizer")
+        panels, chart = window.panels, window.eq_chart
+        controls = tuple(window.setting_widgets)
+        master = next(w for w, key in controls if key == "eq_switch")
+        self.assertTrue(master.is_sensitive())
+        for direct in (True, False):
+            self.mint_route(direct)
+            window.render(self.observed())
+            self.assertFalse(master.is_sensitive())
+            window.render(self.observed())
+            self.assertIs(window.panels, panels)
+            self.assertIs(window.eq_chart, chart)
+            self.assertEqual(tuple(window.setting_widgets), controls)
+            self.assertEqual(master.is_sensitive(), not direct)
+            self.assertEqual(master.has_css_class("selected"), not direct)
+            labels = [w.get_label() for w in descendants(window.grid) if isinstance(w, Gtk.Label)]
+            self.assertIn(overview.display_text(overview.selected_output(window.snapshot)), labels)
+            self.assertEqual(window.eq_scales[0].get_value(), 15)
+        window.render(self.observed(generation=8))
+        self.assertIsNot(window.panels, panels)
+        self.assertIsNone(window.ready_target)
+        self.handle.set.assert_not_called()
 
     def test_eq_uses_tenths_of_db_and_flat_preserves_pregain_with_sbx_off(self):
         self.configured()

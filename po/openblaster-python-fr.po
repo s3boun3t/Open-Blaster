@@ -549,6 +549,10 @@ msgstr "Tester les voies disponibles"
 msgid "Stop"
 msgstr "Arrêter"
 
+#: python/ui/channel_plan.py
+msgid "Stereo activity only. No separate subwoofer measurement or test."
+msgstr "Activité stéréo uniquement. Aucune mesure ni aucun test séparé du caisson."
+
 #: python/overview.py:417
 msgid "Test unavailable for this channel"
 msgstr "Test indisponible pour cette voie"
@@ -867,9 +871,17 @@ msgstr "Identifiant de sous-système"
 msgid "Loaded module version"
 msgstr "Version du module chargé"
 
-#: python/overview.py:1953
+#: python/ui/diagnostic.py:40
 msgid "Open Blaster version"
 msgstr "Version d’Open Blaster"
+
+#: python/ui/diagnostic.py:40
+msgid "Application path"
+msgstr "Chemin de l’application"
+
+#: python/ui/diagnostic.py:74
+msgid "User and system installations detected"
+msgstr "Installations utilisateur et système détectées"
 
 #: python/overview.py:1807
 msgid "Bound module"
@@ -1115,6 +1127,11 @@ msgid ""
 msgstr ""
 "La lecture et la capture peuvent être interrompues. Le niveau de la nouvelle "
 "sortie peut différer. Aucun flux épinglé ne sera déplacé par Open Blaster."
+
+#: python/overview.py
+#, python-brace-format
+msgid "In Direct, Open Blaster will release its {rate} limit for the entire PipeWire graph and keep the quantum. The rate may change only after playback stops."
+msgstr "En Direct, Open Blaster lèvera son plafond de {rate} pour tout le graphe PipeWire et conservera le quantum. La fréquence peut rester inchangée jusqu’à l’arrêt de la lecture."
 
 #: python/overview.py:2757
 msgid "Switch profile"
@@ -2822,16 +2839,51 @@ msgstr "Préférences Open Blaster illisibles."
 msgid "Could not save Open Blaster preferences."
 msgstr "Enregistrement des préférences Open Blaster impossible."
 
-#: python/overview.py:5961
-msgid ""
-"Apply is unavailable: rate and quantum controls are unverified on PCM 1."
-msgstr ""
-"Appliquer indisponible : commande de fréquence et de quantum non qualifiée "
-"sur PCM 1."
+#: python/overview.py:3840
+msgid "Direct · PCM 1. Switch to DSP in Playback to change the quantum."
+msgstr "Direct · PCM 1. Passez en DSP dans Lecture pour modifier le quantum."
 
-#: python/overview.py:5963
-msgid " External or inherited override preserved."
-msgstr " Forçage externe ou hérité conservé."
+#: python/overview.py:3842
+msgid "PipeWire nominal quantum unavailable"
+msgstr "Quantum nominal PipeWire indisponible"
+
+#: python/overview.py:3843
+msgid "Forced quantum · {quantum}"
+msgstr "Quantum forcé · {quantum}"
+
+#: python/overview.py:3844
+msgid "No forced quantum"
+msgstr "Aucun quantum forcé"
+
+#: python/overview.py:3846
+msgid "PipeWire quantum unavailable"
+msgstr "Quantum PipeWire indisponible"
+
+#: python/overview.py
+#, python-brace-format
+msgid "Forced rate · {rate}"
+msgstr "Fréquence forcée · {rate}"
+
+#: python/overview.py
+msgid "Automatic rate · PipeWire may keep the current rate until playback stops."
+msgstr "Fréquence automatique · PipeWire peut garder la fréquence actuelle jusqu’à l’arrêt de la lecture."
+
+#: python/overview.py
+msgid "External or inherited quantum preserved."
+msgstr "Quantum externe ou hérité conservé."
+
+#: python/audio_core/rate_control.py
+#, python-brace-format
+msgid "Direct selected. Automatic rate release unconfirmed. {error}"
+msgstr "Direct sélectionné. Libération de la fréquence non confirmée. {error}"
+
+#: python/overview.py:3848
+msgid "External or inherited override preserved."
+msgstr "Forçage externe ou hérité conservé."
+
+#: python/overview.py:3861
+msgid "Draft · not applied or saved"
+msgstr "Brouillon · ni appliqué ni enregistré"
 
 #: python/overview.py:5966
 msgid "Persistent configuration unavailable."
@@ -3040,6 +3092,10 @@ msgstr "Fixe"
 #: python/overview.py:6125 python/overview.py:6126
 msgid "Requested sample rate"
 msgstr "Fréquence demandée"
+
+#: python/overview.py:4044
+msgid "Quantum"
+msgstr "Quantum"
 
 #: python/overview.py:6129 python/overview.py:6130
 msgid "Requested quantum"

@@ -96,6 +96,7 @@ def mint_context(snapshot):
             session.default_output, session.default_sink, session.zxr_device,
             card.settings.get("jack_headphones"), card.settings.get("direct_output"),
             session.graph_clock, session.graph_rate, session.node_rate,
+            snapshot.clock_observation, snapshot.clock_owner, snapshot.rate_policy,
             session.capture_client_nodes,
             tuple((app.serial, app.rate, app.sink_nodes) for app in session.applications), session.configured_sinks,
             (session.volume, session.stereo_gains, card.master_enabled) if direct_pcm1(snapshot) else None)

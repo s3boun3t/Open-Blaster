@@ -3,6 +3,9 @@
 
 Overview owns observation delivery, live bindings and panel removal.
 """
+import os
+from pathlib import Path
+
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -22,17 +25,26 @@ H = Gtk.Orientation.HORIZONTAL
 V = Gtk.Orientation.VERTICAL
 
 
+def coexisting_installations(user, system):
+    """Check installed payloads without invoking either launcher or reading its manifest."""
+    return (user.resolve() != system.resolve() and (user / ".installed-files.json").is_file()
+            and all((root / name).is_file() for root in (user, system) for name in ("VERSION", "open-blaster")))
+
+
 def render_diagnostic(self, snapshot, *, panel, selected_output, playback_format, rate_text):
     card, session = snapshot.card, snapshot.session
-    if not card:
-        return (panel(display_text(snapshot.status), template=True),)
-    info = panel(tr("Card information"), template=True)
-    for title, value in ((tr("Open Blaster version"), APP_VERSION),
-                         (tr("ALSA card"), card.alsa), (tr("PCI address"), card.pci), (tr("PCI ID"), card.pci_id),
-                         (tr("Subsystem ID"), card.subsystem_id),
-                         (tr("Loaded module version"), card.driver), (tr("Bound module"), card.module),
-                         ("Srcversion", card.module_srcversion), ("Build ID", card.module_build_id),
-                         (tr("Running kernel"), card.kernel_release), (tr("Observation date"), card.driver_observed_date)):
+    info = panel(tr("Card information") if card else display_text(snapshot.status), template=True)
+    root = Path(__file__).resolve().parents[2]
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    user = root if (root / ".installed-files.json").is_file() else data / "open-blaster"
+    fields = [(tr("Open Blaster version"), APP_VERSION), (tr("Application path"), str(root / "open-blaster"))]
+    if card:
+        fields.extend(((tr("ALSA card"), card.alsa), (tr("PCI address"), card.pci), (tr("PCI ID"), card.pci_id),
+                       (tr("Subsystem ID"), card.subsystem_id),
+                       (tr("Loaded module version"), card.driver), (tr("Bound module"), card.module),
+                       ("Srcversion", card.module_srcversion), ("Build ID", card.module_build_id),
+                       (tr("Running kernel"), card.kernel_release), (tr("Observation date"), card.driver_observed_date)))
+    for title, value in fields:
         entry = box(V, 3)
         entry.append(label(title, "ob-subtle"))
         row = box(H, 5)
@@ -58,6 +70,10 @@ def render_diagnostic(self, snapshot, *, panel, selected_output, playback_format
             row.append(copy)
         entry.append(row)
         info.append(entry)
+    if coexisting_installations(user, Path("/usr/lib/open-blaster")):
+        info.append(label(tr("User and system installations detected"), "ob-subtle"))
+    if not card:
+        return (info,)
     services = ["ALSA"]
     if session:
         services.append("PipeWire")

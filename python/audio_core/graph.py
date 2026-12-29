@@ -994,6 +994,12 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
             inputs[key] = replace(source, target=replace(source.target, observation=observation))
     if clock_ambiguous or settings_objects != 1:
         clock.clear()
+    playback_nodes = None
+    if card.key == "zxr":
+        serials = [node.props.get("object.serial") for node in nodes
+                   if node.props.get("media.class") == "Stream/Output/Audio"]
+        if all(map(object_serial, serials)) and len(set(serials)) == len(serials):
+            playback_nodes = frozenset(serials)
     linked_streams = ()
     dbpro_links = ()
     test_levels = test_stream = ()
@@ -1042,7 +1048,7 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
         ae9_defaults=(tuple(default_names(entries, key) for key in (
             "default.audio.sink", "default.audio.source", "default.configured.audio.source"))
             if card.key == "ae9" and len(defaults) == 1 else ()),
-        zxr_device=zxr_device,
+        zxr_device=zxr_device, zxr_playback_nodes=playback_nodes,
         zxr_profile_name=zxr_profile_name,
         configured_sinks=(default_names(entries, "default.configured.audio.sink") if len(defaults) <= 1 else (None,)),
         rca_mute_available=rca_mute_available,

@@ -710,6 +710,9 @@ scale.ob-volume-fader.eq-band-fader slider {
 .help-topic-body { border-top: 1px solid @ob_line; padding: 9px 10px; }
 .help-summary { color: @ob_accent; font-weight: 650; }
 
+/* Mint-Y transitions "all" on entries. Keep focus feedback without
+   interpolating font metrics across responsive breakpoints. */
+.ob-shell entry { transition-property: color, background-color, border-color, box-shadow; }
 .ob-shell button, .ob-shell menubutton > button, .ob-shell scale slider,
 .ob-shell scale highlight, .ob-shell scale trough { transition: none; }
 .ob-shell button:focus-visible, .ob-shell menubutton > button:focus-visible,

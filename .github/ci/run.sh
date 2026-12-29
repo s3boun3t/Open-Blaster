@@ -56,12 +56,13 @@ case "$1" in
     cd /app
     export PYTHONPATH=/app/python:/app/python/tests OPENBLASTER_TEST_RECEIPT=/runtime/test-root.json
     case "$1" in
-      demo|dejavu|noto|route|mixer|rate|metadata)
+      demo|dejavu|noto|route|mixer|rate|metadata|continuity)
         python3 -B /src/.github/ci/check_test_parity.py --run "$1"
         ;;
       package)
         package=(/runtime/packages/*.deb)
         test "${#package[@]}" = 1
+        (cd /src && python3 -B .github/ci/check_release.py --package "${package[0]}")
         dpkg-deb -f "${package[0]}" Package Version Architecture Depends
         test "$(dpkg-deb -f "${package[0]}" Architecture)" = "$(dpkg --print-architecture)"
         version=$(cat VERSION)

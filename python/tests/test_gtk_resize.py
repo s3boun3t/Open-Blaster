@@ -59,9 +59,9 @@ def x11_resizer(window):
 
 
 @contextmanager
-def simulated_window(optical=False, *, toslink=False):
+def simulated_window(optical=False, *, toslink=False, direct=False, fixture=None):
     # Match the historical bench. No observation worker, no audio client.
-    fixture = test_zxr.ZxrObservationTest()
+    fixture = fixture or test_zxr.ZxrObservationTest()
     with ExitStack() as cleanup:
         cleanup.callback(fixture.doCleanups)
         fixture.setUp()
@@ -70,6 +70,9 @@ def simulated_window(optical=False, *, toslink=False):
             source["props"]["node.description"] = "Sound Blaster ZxR DBpro Optical Input"
         elif optical:
             fixture.optical_stream()
+        elif direct:
+            fixture.configured()
+            fixture.mint_route(True)
         else:
             fixture.configured()
             fixture.mint_route(False)
@@ -489,6 +492,150 @@ class MeterResizeTest(unittest.TestCase):
                     self.assertIs(strips, window.mixer_strips)
                     self.assertEqual([start.call_count for start in starts], calls)
 
+    def test_mixer_snap_does_not_widen_instruments_between_allocations(self):
+        with simulated_window() as (window, _, _), x11_resizer(window) as resize:
+            window.render(audio.demo("ae9"), force=True)
+            window.nav_buttons["mixer"].grab_focus()
+            window.show_page("mixer")
+            resize(3440, 1367)
+            pump_until(lambda: window.get_width() == 3440 and not window.layout_tick)
+            instrument = window.mixer_instruments[0][1]
+            spacing = [instrument.get_spacing()]
+            handler = instrument.connect("notify::spacing", lambda box, _: spacing.append(box.get_spacing()))
+            try:
+                self.assert_first_layout(window, resize, (1720, 1367))
+                # Both layouts use the middle rail width. Even a temporary
+                # widening can rewrap the volume labels and exhaust GDK's
+                # layout passes before the first after-paint observation.
+                self.assertEqual(spacing, [8])
+            finally:
+                instrument.disconnect(handler)
+
+    def test_new_meter_uses_allocated_width_before_first_paint(self):
+        with simulated_window(direct=True) as (window, _, _):
+            window.show_page("recording")
+            meter = window.meter_widgets[4]
+            with patch.object(meter, "size_rails", wraps=meter.size_rails) as size:
+                window.observe_resize_geometry(window.get_surface(), window.get_width() + 40, window.get_height())
+                size.assert_called_with(window.get_width())
+
+    def test_mixer_balance_reserves_zero_volume_message(self):
+        with simulated_window(direct=True) as (window, _, _):
+            window.show_page("mixer")
+            pump_until(lambda: window.panels[3].get_width() > 0 and not window.layout_tick)
+            scale, _, status = window.balance_controls
+            self.assertTrue(scale.is_sensitive())
+            height = window.panels[3].get_height()
+            sample = window.snapshot
+            silent = replace(sample.session, stereo_gains=(0., 0.), volume=(0, False))
+            window.render(replace(sample, session=silent))
+            self.assertFalse(scale.is_sensitive())
+            self.assertEqual(status.get_label(), i18n.gettext_text("Raise the volume to adjust the balance."))
+            clock = window.get_frame_clock()
+            frame = clock.get_frame_counter()
+            pump_until(lambda: clock.get_frame_counter() > frame and not window.layout_tick)
+            self.assertEqual(window.panels[3].get_height(), height)
+
+    def test_zxr_pcm_switch_first_paint(self):
+        fixture = test_zxr.ZxrObservationTest()
+        with simulated_window(direct=True, fixture=fixture) as (window, _, _), x11_resizer(window) as resize:
+            fixture.zxr5_identity()
+            resize(1720, 1367)
+            pump_until(lambda: window.get_width() == 1720 and not window.layout_tick)
+            fixture.mint_route(False)
+            dsp = fixture.observed()
+            fixture.mint_route(True)
+            direct = fixture.observed()
+            self.assertTrue(audio.direct_pcm1(direct))
+            self.assertNotEqual(dsp.playback_target(), direct.playback_target())
+            window.render(dsp)
+            window.render(replace(dsp))
+            frames = []
+
+            def painted(_clock):
+                widgets = [*window.panels, *window.mixer_strips]
+                if window.channel_plan:
+                    widgets.append(window.channel_plan)
+                if window.meter_widgets:
+                    widgets.extend(window.meter_widgets[4:6])
+                bounds = (widget.compute_bounds(window)[1] for widget in widgets)
+                frames.append(tuple((r.get_x(), r.get_y(), r.get_width(), r.get_height()) for r in bounds))
+
+            clock = window.get_frame_clock()
+            pages = ("playback", "mixer", "recording", "overview", "sbx", "scout", "settings", "diagnostic")
+            cases = [(1720, page) for page in pages] + [(1080, "mixer")]
+            for width, page in cases:
+                if width == 1080:
+                    resize(1080, 780)
+                    pump_until(lambda: window.get_width() == 1080 and not window.layout_tick)
+                window.show_page(page)
+                if page == "sbx":
+                    details = next(item for item in descendants(window.panels[0]) if isinstance(item, Gtk.Expander))
+                    details.set_expanded(True)
+                window.nav_buttons[page].grab_focus()
+                pump_until(lambda: window.panels[0].get_width() > 0 and not window.layout_tick)
+                panels, path = window.panels, window.path_diagram
+                for sample in (direct, dsp):
+                    with self.subTest(width=window.get_width(), page=page, pcm=sample.session.analog_pcm):
+                        frames.clear()
+                        handler = clock.connect("after-paint", painted)
+                        try:
+                            window.render(sample)
+                            self.assertIsNone(window.ready_target)
+                            window.queue_draw()
+                            pump_until(lambda: frames and not window.layout_tick)
+                            window.render(replace(sample))
+                            if page == "recording" and sample is dsp:
+                                push_levels(window, (-24, -27), (-6, -6))
+                                self.assertEqual(window.meter_widgets[0].get_label(), dbfs(-24))
+                            count_before = len(frames)
+                            window.queue_draw()
+                            pump_until(lambda: len(frames) > count_before and not window.layout_tick)
+                        finally:
+                            clock.disconnect(handler)
+                        self.assertEqual(window.ready_target, sample.playback_target())
+                        self.assertIs(window.path_diagram, path)
+                        self.assertIs(window.get_focus(), window.nav_buttons[page])
+                        for frame in frames[:-1]:
+                            self.assertEqual(frame, frames[-1])
+                        if page in ("sbx", "scout"):
+                            labels = [child.get_label() for child in descendants(window.grid)
+                                      if isinstance(child, Gtk.Label)]
+                            self.assertEqual(audio.RCA_DIRECT in labels, sample is direct)
+                        if page not in ("playback", "mixer", "recording"):
+                            self.assertIs(window.panels, panels)
+
+    def test_zxr_direct_pcm_readbacks_keep_allocated_panels(self):
+        # Cinnamon's tile sound opens PCM 1, then the stream disappears
+        # before the device returns to idle. The route stays unchanged.
+        with simulated_window(direct=True) as (window, _, starts), x11_resizer(window) as resize:
+            idle = window.snapshot
+            self.assertTrue(audio.direct_pcm1(idle))
+            self.assertIsNotNone(window.ready_target)
+            running = replace(idle, card=replace(
+                idle.card, pcm=(48000, 2), pcm_format="S32_LE", pcm_endpoint="pcm1p",
+                pcm_started="12.30", pcm_released=False, processing="Direct"),
+                session=replace(idle.session, node_rate=48000, node_format="S32LE", zxr_test_format=True))
+            released = replace(running, session=replace(running.session, zxr_test_format=False))
+            resize(1720, 1367)
+            pump_until(lambda: window.get_width() == 1720 and not window.layout_tick)
+            for page in ("sbx", "equalizer", "recording", "scout"):
+                with self.subTest(page=page):
+                    window.nav_buttons[page].grab_focus()
+                    window.show_page(page)
+                    pump_until(lambda: window.panels[0].get_width() > 0 and not window.layout_tick)
+                    panels = window.panels
+                    starts_before = [start.call_count for start in starts]
+                    for observation in (running, released, idle):
+                        window.render(observation)
+                        self.assertIs(window.snapshot, observation)
+                        self.assertIs(window.panels, panels)
+                        self.assertEqual(window.ready_target, idle.playback_target())
+                    self.assertEqual([start.call_count for start in starts], starts_before)
+            window.render(replace(idle, generation=idle.generation + 1))
+            self.assertIsNone(window.ready_target)
+            self.assertIsNot(window.panels, panels)
+
     def test_first_layout_across_responsive_pages(self):
         with simulated_window() as (window, _, _), x11_resizer(window) as resize:
             for page in NAV_PAGES.values():
@@ -500,6 +647,40 @@ class MeterResizeTest(unittest.TestCase):
                     with self.subTest(page=page, size=size):
                         self.assert_first_layout(window, resize, size)
                         self.assertIs(window.panels, panels)
+
+    def test_entry_font_is_final_on_first_snap_paint(self):
+        # Mint-Y transitions all entry properties, including inherited font
+        # sizes. The text can move even if the allocation stays identical.
+        theme = Gtk.CssProvider()
+        theme.load_from_string("entry { transition: all 200ms linear; }")
+        display = Gdk.Display.get_default()
+        Gtk.StyleContext.add_provider_for_display(display, theme, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION - 1)
+        self.addCleanup(Gtk.StyleContext.remove_provider_for_display, display, theme)
+        with simulated_window() as (window, _, _), x11_resizer(window) as resize:
+            for page in ("equalizer", "help"):
+                window.nav_buttons[page].grab_focus()
+                window.nav_buttons[page].emit("clicked")
+                pump_until(lambda: window.panels[0].get_width() > 0 and not window.layout_tick)
+                fields = [v for v in descendants(window.grid)
+                          if isinstance(v, (Gtk.Entry, Gtk.SearchEntry)) and v.get_mapped()]
+                self.assertEqual(len(fields), 10 if page == "equalizer" else 1)
+                clock = window.get_frame_clock()
+                frames = []
+
+                def painted(_clock):
+                    frames.append((window.get_width(), tuple(
+                        field.get_pango_context().get_font_description().get_size() for field in fields)))
+
+                handler = clock.connect("after-paint", painted)
+                try:
+                    for width in (3440, 1720, 1360):
+                        with self.subTest(page=page, width=width):
+                            frames.clear()
+                            resize(width, 1367)
+                            pump_until(lambda: frames and frames[-1][0] == width and not window.layout_tick)
+                            self.assertEqual({sizes for w, sizes in frames if w == width}, {frames[-1][1]})
+                finally:
+                    clock.disconnect(handler)
 
     def test_effects_fit_in_both_resize_directions(self):
         with simulated_window() as (window, _, _), x11_resizer(window) as resize:
@@ -514,6 +695,144 @@ class MeterResizeTest(unittest.TestCase):
                         self.assert_first_layout(window, resize, (width, 900))
                         rows = tuple(grid.get_height() for grid, *_ in window.detail_grids)
                         self.assertEqual(layouts.setdefault(width, rows), rows)
+
+    def test_ae_mixer_balance_messages_keep_channel_positions(self):
+        from test_ae9_setup import setup_sample
+        from test_processing_modes import Driver
+
+        with simulated_window() as (window, _, _), x11_resizer(window) as resize:
+            resize(1080, 780)
+            pump_until(lambda: window.get_width() == 1080 and not window.layout_tick)
+            window.show_page("mixer")
+            for snap in (Driver("DSP", 48000, expanded=True).observe(), setup_sample("2.0")):
+                with self.subTest(model=snap.card.key):
+                    self.assertFalse(snap.simulated)
+                    window.render(snap, force=True)
+                    panel = window.panels[3]
+                    pump_until(lambda: panel.get_width() > 0 and not window.layout_tick)
+                    status = window.balance_controls[2]
+                    heights = []
+                    for text in ("Centered", "Per-channel balance unconfirmed",
+                                 "Raise the volume to adjust the balance."):
+                        status.set_label(i18n.gettext_text(text))
+                        heights.append(panel.measure(Gtk.Orientation.VERTICAL, panel.get_width())[1])
+                    self.assertEqual(len(set(heights)), 1)
+
+    def test_recording_history_keeps_bounds_across_dbfs_widths(self):
+        with simulated_window() as (window, _, _), x11_resizer(window) as resize:
+            resize(1720, 1367)
+            pump_until(lambda: window.get_width() == 1720 and not window.layout_tick)
+            window.show_page("recording")
+            clock = window.get_frame_clock()
+            for model in ("ae7", "ae9", "zxr"):
+                window.render(audio.demo(model), force=True)
+                readout, _, _, _, _, chart, _ = window.meter_widgets
+                pump_until(lambda: chart.get_width() > 0 and not window.layout_tick)
+                bounds = []
+                for text in ("— dBFS", dbfs(-3), dbfs(-24), dbfs(-100), dbfs(-math.inf)):
+                    readout.set_label(text)
+                    frame = clock.get_frame_counter()
+                    window.queue_draw()
+                    pump_until(lambda: clock.get_frame_counter() > frame and not window.layout_tick)
+                    rect = chart.compute_bounds(window)[1]
+                    bounds.append((rect.get_x(), rect.get_y(), rect.get_width(), rect.get_height()))
+                    self.assertEqual(readout.get_layout().get_line_count(), 1)
+                with self.subTest(model=model):
+                    self.assertEqual(bounds, [bounds[0]] * len(bounds))
+
+    def test_ae_panels_stable_from_first_paint(self):
+        with simulated_window() as (window, _, _), x11_resizer(window) as resize:
+            resize(1920, 1080)
+            pump_until(lambda: window.get_width() == 1920 and not window.layout_tick)
+            clock = window.get_frame_clock()
+
+            def painted(_clock):
+                frames.append([(w.get_width(), w.get_height())
+                               for w in (*window.panels, *window.mixer_strips)])
+
+            for model in ("ae7", "ae9"):
+                window.render(audio.demo(model), force=True)
+                for page in ("playback", "mixer", "recording"):
+                    with self.subTest(model=model, page=page):
+                        frames = []
+                        handler = clock.connect("after-paint", painted)
+                        try:
+                            window.show_page(page)
+                            window.nav_buttons[page].grab_focus()
+                            for count in range(1, 4):
+                                window.queue_draw()
+                                pump_until(lambda: len(frames) >= count)
+                        finally:
+                            clock.disconnect(handler)
+                        self.assertEqual(frames[0], frames[-1])
+
+    def test_ae9_headphones_leave_modes_in_view(self):
+        from test_ae9_outputs import with_route
+        from test_ae9_setup import setup_sample
+
+        with simulated_window() as (window, _, _), x11_resizer(window) as resize:
+            base = setup_sample("2.0")
+            route = replace(base.session.ae9_analog_route, output="Casque")
+            window.render(base, force=True)
+            window.show_page("playback")
+            resize(1920, 1080)
+            pump_until(lambda: window.get_width() == 1920 and not window.layout_tick)
+            window.render(with_route(base, route, "Casque"))
+            self.assertTrue(window.channel_plan.headphones)
+            for width in (1920, 3440, 1720, 1080, 1920):
+                resize(width, 1080)
+                pump_until(lambda: window.get_width() == width and window.channel_plan.get_width() > 0
+                           and not window.layout_tick)
+                for button in window.mode_buttons.values():
+                    ok, bounds = button.compute_bounds(window)
+                    self.assertTrue(ok and button.get_mapped())
+                    self.assertLessEqual(bounds.get_x() + bounds.get_width(), width)
+            window.render(base)
+            self.assertFalse(window.channel_plan.headphones)
+
+    def test_ae7_overview_keeps_summaries_across_pcm_activity(self):
+        with simulated_window() as (window, _, _):
+            window.show_page("overview")
+            base = audio.demo("ae7")
+            window.render(base, force=True)
+            summaries = window.panels[:3]
+            idle = replace(base, card=replace(base.card, pcm=None),
+                           session=replace(base.session, applications=(), streams=(), monitor=None, playback_active=False))
+            for snapshot in (idle, base):
+                apps = window.panels[3]
+                window.render(snapshot)
+                self.assertIsNot(window.panels[3], apps)
+                self.assertEqual(any(isinstance(w, Gtk.Label) and "Plex" in w.get_label()
+                                     for w in descendants(window.panels[3])), snapshot is base)
+                self.assertEqual(window.panels[:3], summaries)
+
+    def test_signal_path_children_stable_from_first_page_paint(self):
+        with simulated_window() as (window, _, _), x11_resizer(window) as resize:
+            resize(1920, 1080)
+            pump_until(lambda: window.get_width() == 1920 and not window.layout_tick)
+            clock = window.get_frame_clock()
+
+            def painted(_clock):
+                diagram = window.path_diagram
+                bounds = (child.compute_bounds(diagram)[1] for child in descendants(diagram)
+                          if child.get_mapped())
+                frames.append([(r.get_x(), r.get_y(), r.get_width(), r.get_height()) for r in bounds])
+
+            for page in ("playback", "recording"):
+                with self.subTest(page=page):
+                    frames = []
+                    handler = clock.connect("after-paint", painted)
+                    try:
+                        window.show_page(page)
+                        window.nav_buttons[page].grab_focus()
+                        for count in range(1, 4):
+                            window.queue_draw()
+                            pump_until(lambda: len(frames) >= count)
+                    finally:
+                        clock.disconnect(handler)
+                    self.assertTrue(frames[-1])
+                    for frame in frames[:-1]:
+                        self.assertEqual(frame, frames[-1])
 
     def test_restore_recording_reflows_path_before_first_paint(self):
         with simulated_window() as (window, _, _), x11_resizer(window) as resize:

@@ -37,6 +37,9 @@ class Layout:
     artwork_width: int
     connection_height: int
 
+    def panel_width(self, width):
+        return width - self.sidebar - 2 * (self.padding + self.inset) - self.identity - self.gap
+
     @classmethod
     def for_window(cls, width):
         # The identity column stays on the left. Only the audio panels reflow.

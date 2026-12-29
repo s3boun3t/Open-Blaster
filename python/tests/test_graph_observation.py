@@ -78,6 +78,17 @@ class GraphObservationTest(unittest.TestCase):
         self.assertNotIn("ae9_running_pcms", report["card"])
         self.assertNotIn("ae9_optical_monitor", report["session"])
 
+    def test_zxr_report_excludes_internal_playback_inventory(self):
+        sample = audio.demo("zxr")
+        sample = replace(sample, session=replace(sample.session, zxr_playback_nodes=frozenset({200, 201})))
+        output = StringIO()
+        with (patch("sys.argv", ["open-blaster", "--releve"]),
+              patch.object(audio, "observe", return_value=sample), redirect_stdout(output)):
+            self.assertEqual(main(), 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["card"]["key"], "zxr")
+        self.assertNotIn("zxr_playback_nodes", report["session"])
+
     def test_notification_keeps_its_observed_rate_and_route_without_an_application_command(self):
         for role, system_sound in (("Notification", True), ("event", True), ("EVENT", True),
                                    (None, False), ("Music", False), ("Communication", False),

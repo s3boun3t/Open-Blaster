@@ -2,7 +2,7 @@
 """Playback controls keep their readback and command contracts."""
 from dataclasses import replace
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, Mock, call, patch
 
 import audio
 from i18n import gettext_text as tr
@@ -236,6 +236,64 @@ class PlaybackPageTest(unittest.TestCase):
             self.assertFalse(room.timer or w.test_timer)
             queue.assert_not_called()
 
+    def bass_radii(self, room):
+        cr = Mock()
+        room.draw(room.canvas, cr, room.canvas.get_width(), room.canvas.get_height())
+        center = room.positions["LFE"][:2]
+        rings = [args[2] for args, _ in cr.arc.call_args_list if args[:2] == center]
+        if rings:
+            self.assertIn(call(*room.get_root().colors["red"], ANY), cr.set_source_rgba.call_args_list)
+        return sorted(rings)
+
+    def test_stereo_subwoofer_rings_follow_activity_without_a_fake_channel(self):
+        from gi.repository import GLib
+        from test_gtk_resize import pump_until, simulated_window, test_zxr
+
+        fixture = test_zxr.ZxrObservationTest()
+        with simulated_window(fixture=fixture) as (w, _, _):
+            fixture.zxr5_identity()
+            fixture.graph[1]["info"]["state"] = "running"
+            snap = fixture.observed()
+            monitor = replace(snap.session.monitor, generation=snap.generation)
+            snap = replace(snap, session=replace(snap.session, monitor=monitor))
+            w.render(snap)
+            w.render(replace(snap))
+            w.show_page("playback")
+            plan = w.channel_plan
+            self.assertEqual(plan.configuration, "2.1")
+            self.assertEqual(plan.buttons["LFE"].get_tooltip_text(),
+                             tr("Stereo activity only. No separate subwoofer measurement or test."))
+            room = plan.room
+            pump_until(lambda: "LFE" in room.positions and not w.resize_animations_paused)
+            meter = w.playback_meter
+            self.assertEqual(meter.requested, monitor)
+
+            meter.levels = (-60., -7.)
+            meter.sample_time = GLib.get_monotonic_time()
+            w.playback_meter_changed()
+            self.assertEqual(room.levels, {"FR": -7.})
+            self.assertEqual(set(room.origins), {"FR"})
+            now = GLib.get_monotonic_time()
+            frame = now - now % 1_500_000 + 150_000
+            room.advance(frame)
+            initial = self.bass_radii(room)
+            self.assertEqual(len(initial), 3)
+            room.advance(frame + 50_000)
+            for before, after in zip(initial, self.bass_radii(room)):
+                self.assertGreater(after, before)
+            settings = room.get_settings()
+            self.addCleanup(settings.set_property, "gtk-enable-animations",
+                            settings.get_property("gtk-enable-animations"))
+            settings.set_property("gtk-enable-animations", False)
+            self.assertEqual(len(self.bass_radii(room)), 1)
+            self.assertFalse(room.timer)
+            room.present_levels(meter, "FL")
+            self.assertEqual(self.bass_radii(room), [])
+            meter.levels = (-60., -60.)
+            meter.sample_time = GLib.get_monotonic_time()
+            w.playback_meter_changed()
+            self.assertEqual(self.bass_radii(room), [])
+
     def test_measured_channels_and_optical_are_independent(self):
         from gi.repository import GLib
         from test_ae9_outputs import with_playback
@@ -269,6 +327,7 @@ class PlaybackPageTest(unittest.TestCase):
                 meter.sample_time = GLib.get_monotonic_time()
                 notify()
             self.assertEqual(room.levels, {"FL": -9., "FC": -12., "LFE": -18., "RL": -24., "RR": -30.})
+            self.assertEqual(len(self.bass_radii(room)), 3)
             self.assertEqual(optical.levels, {"FR": -15.})
             self.assertTrue(room.origins)
             timer, expiry = room.timer, room.expiry
@@ -292,6 +351,9 @@ class PlaybackPageTest(unittest.TestCase):
             meter.target = analog
             w.playback_meter_changed()
             self.assertTrue(room.origins)
+            meter.levels = (-9., -7., -12., -60., -24., -30.)
+            w.playback_meter_changed()
+            self.assertEqual(self.bass_radii(room), [])
             meter.peaks, meter.levels = meter.levels, (-float("inf"),) * 6
             w.playback_meter_changed()
             self.assertFalse(room.origins or room.timer)

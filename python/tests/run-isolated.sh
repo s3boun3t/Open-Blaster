@@ -124,9 +124,9 @@ print("Relevé de simulation AE-9 confirmé.")
     pipewire)
         bench=${2:-}
         case $bench in
-            route|rate|metadata) probe=probe.c ;;
+            route|rate|metadata|continuity) probe=probe.c ;;
             mixer) probe="probe-mixer.c" ;;
-            *) printf 'Banc inconnu. Choisir route, rate, metadata ou mixer.\n' >&2; exit 2 ;;
+            *) printf 'Banc inconnu. Choisir route, rate, metadata, continuity ou mixer.\n' >&2; exit 2 ;;
         esac
         temp=$(mktemp -d /tmp/open-blaster-lot1a.XXXXXXXX)
         export HOME=$temp PYTHONPATH=/app/python:/app/python/tests:$temp

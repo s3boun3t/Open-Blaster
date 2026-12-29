@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Behavioural tests for the CI test-plan contract."""
 
+from hashlib import sha256
+from io import BytesIO
 import subprocess
+import tarfile
+from tempfile import TemporaryDirectory
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from check_release import ASSET, BASELINE, check_package, check_readmes, prepare_delivery, readmes
 from check_test_parity import check_parity, main, matrix_stages
 
 
@@ -19,6 +24,7 @@ class PublicTestParity(unittest.TestCase):
                 ("gtk", "fr-noto"), ("gtk", "en-noto"),
                 ("pipewire", "route"), ("pipewire", "mixer"),
                 ("pipewire", "rate"), ("pipewire", "metadata"),
+                ("pipewire", "continuity"),
             )
         ] + [
             {"name": "build-products", "suite": ["open-blaster"]},
@@ -29,7 +35,7 @@ class PublicTestParity(unittest.TestCase):
             command = ["/usr/bin/python3", "-I", "-B", "/src/packaging/meson_stage.py", "/build"]
             test["cmd"] = command + (["run", suite, test["name"]] if suite else ["check-products"])
         self.stages = ["demo", "dejavu", "noto", "route", "mixer", "rate",
-                       "metadata", "package"]
+                       "metadata", "continuity", "package"]
 
     def test_exact_public_plan_and_explicit_private_exception(self):
         check_parity(self.tests, self.stages)
@@ -79,6 +85,119 @@ class PublicTestParity(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 main()
             self.assertEqual(run.call_count, 1)
+
+
+class ReleaseChecks(unittest.TestCase):
+    def test_tag_and_both_public_downloads(self):
+        documents = readmes()
+        version = Path("VERSION").read_text().strip()
+        check_readmes(version, "v" + version, documents)
+        with self.assertRaisesRegex(ValueError, "Tag"):
+            check_readmes(version, "v0.0.0", documents)
+        with patch.object(Path, "read_text", return_value=f"**{version}**"):
+            with self.assertRaisesRegex(ValueError, "release links"):
+                check_readmes(version, None, documents)
+
+    def test_future_release_keeps_upgrade_reference_pinned(self):
+        version = "0.2.0-alpha.3"
+        documents = [Path("README.md"), Path("README.fr.md")]
+        asset = "open-blaster_0.2.0.alpha.3_amd64.deb"
+        url = "https://github.com/s3boun3t/Open-Blaster/releases/download/v0.2.0-alpha.3"
+        download = f"""[{asset}]({url}/{asset}) · [SHA256SUMS]({url}/SHA256SUMS)
+grep -F "  {asset}" SHA256SUMS | sha256sum --check &&
+  sudo apt install ./{asset}
+"""
+        updated = {
+            documents[0]: f"**{version}**\n[0.2.0-alpha.3 release notes](CHANGELOG.md#020-alpha3)\n{download}",
+            documents[1]: f"**{version}**\n[notes de la version 0.2.0-alpha.3](CHANGELOG.md#020-alpha3-1)\n{download}",
+        }
+        with patch.object(Path, "read_text", lambda path: updated[path]):
+            check_readmes(version, "v" + version, documents)
+        self.assertEqual(BASELINE, "0.2.0-alpha.2")
+        self.assertEqual(ASSET, "open-blaster_0.2.0.alpha.2_amd64.deb")
+        for path, text in updated.items():
+            for field, invalid in (
+                ("title only", text.replace("0.2.0-alpha.3", BASELINE).replace("**0.2.0-alpha.2**", f"**{version}**")
+                 .replace(asset, ASSET).replace("020-alpha3", "020-alpha2")),
+                ("label", text.replace(f"[{asset}]", f"[{ASSET}]")),
+                ("tag", text.replace("/v0.2.0-alpha.3/", "/v0.2.0-alpha.2/")),
+                ("package URL", text.replace(f"/{asset})", f"/{ASSET})")),
+                ("checksum URL", text.replace("/v0.2.0-alpha.3/SHA256SUMS", "/v0.2.0-alpha.2/SHA256SUMS")),
+                ("checksum command", text.replace(f"  {asset}", f"  {ASSET}")),
+                ("install command", text.replace(f"./{asset}", "./open-blaster_0.2.0~alpha.3_amd64.deb")),
+                ("notes label", text.replace("0.2.0-alpha.3", BASELINE, 2).replace("**0.2.0-alpha.2**", f"**{version}**")),
+                ("notes anchor", text.replace("020-alpha3", "020-alpha2")),
+            ):
+                variants = {**updated, path: invalid}
+                with self.subTest(path=path, field=field), patch.object(Path, "read_text", lambda p: variants[p]):
+                    with self.assertRaises(ValueError):
+                        check_readmes(version, "v" + version, documents)
+
+    def test_bad_reference_never_reaches_dpkg(self):
+        with patch.object(Path, "read_bytes", return_value=b"damaged"), patch("subprocess.check_output") as dpkg:
+            with self.assertRaisesRegex(ValueError, "SHA256"):
+                check_package(Path(ASSET), BASELINE, reference=True)
+            dpkg.assert_not_called()
+
+
+class DeliveryTest(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.version = Path("VERSION").read_text().strip()
+        self.source = self.root / "openblaster-sources.tar.gz"
+        self.package = self.root / f"open-blaster_{self.version.replace('-', '~')}_amd64.deb"
+        self.package.write_bytes(b"test package")
+        self.output = self.root / "delivery"
+        self.write_source(Path("VERSION").read_bytes())
+        self.manifest = self.root / "SHA256SUMS"
+        self.manifest.write_text(self.checksum(self.package))
+
+    @staticmethod
+    def checksum(path):
+        return f"{sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+
+    def write_source(self, version):
+        english, french = readmes()
+        files = {"VERSION": version, "README.md": english.read_bytes(), "README.fr.md": french.read_bytes(),
+                 "CHANGELOG.md": Path("CHANGELOG.md").read_bytes()}
+        with tarfile.open(self.source, "w:gz") as archive:
+            for name, data in files.items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(data)
+                archive.addfile(entry, BytesIO(data))
+        self.source.with_suffix(".gz.sha256").write_text(self.checksum(self.source))
+
+    def test_delivery_is_reproducible_and_preserves_input_names(self):
+        with patch("check_release.check_package") as check:
+            for output in (self.output, self.root / "repeat"):
+                prepare_delivery(self.version, self.source, self.package, output)
+            check.assert_called_with(self.package, self.version)
+            with self.assertRaises(FileExistsError):
+                prepare_delivery(self.version, self.source, self.package, self.output)
+        archive = self.output / f"open-blaster-{self.version}.tar.gz"
+        deb = self.output / f"open-blaster_{self.version.replace('-', '.')}_amd64.deb"
+        sums = self.output / "SHA256SUMS"
+        self.assertEqual(set(self.output.iterdir()), {archive, deb, sums})
+        self.assertEqual(archive.read_bytes(), self.source.read_bytes())
+        self.assertEqual(deb.read_bytes(), self.package.read_bytes())
+        self.assertEqual(sums.read_text(), self.checksum(archive) + self.checksum(deb))
+        for path in (archive, deb, sums):
+            self.assertEqual(path.read_bytes(), (self.root / "repeat" / path.name).read_bytes())
+
+    def test_invalid_input_never_creates_delivery(self):
+        for path in (self.source, self.package):
+            data = path.read_bytes()
+            path.write_bytes(data + b"damaged")
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "SHA256"):
+                prepare_delivery(self.version, self.source, self.package, self.output)
+            self.assertFalse(self.output.exists())
+            path.write_bytes(data)
+        self.write_source(b"wrong version\n")
+        with patch("check_release.check_package"), self.assertRaisesRegex(ValueError, "VERSION"):
+            prepare_delivery(self.version, self.source, self.package, self.output)
+        self.assertFalse(self.output.exists())
 
 
 class WorkflowPolicy(unittest.TestCase):

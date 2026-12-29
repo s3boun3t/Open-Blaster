@@ -8,6 +8,7 @@ import audio
 import help_text
 from cards import ae9 as ae9_card
 from i18n import gettext_text as tr, pgettext_text as _p, ngettext_text as _n
+from recording_meter import dbfs
 from ui.widgets import box, label
 
 H = Gtk.Orientation.HORIZONTAL
@@ -192,7 +193,12 @@ def render_meter(self, snapshot, ae9, *, drawing_available, meter_display):
     instant = box(V, 2)
     instant.append(label(tr("Current level"), "ob-subtle"))
     readout = label("— dBFS", "capture-db")
-    instant.append(readout)
+    # Let GTK reserve a signed three-digit reading in the current font,
+    # including when the live value is absent or rounded to a single digit.
+    readings = Gtk.Stack()
+    readings.add_child(readout)
+    readings.add_child(label(dbfs(-100), "capture-db"))
+    instant.append(readings)
     head.append(instant)
     chart = Gtk.DrawingArea(content_height=52, hexpand=True)
     history = box(V, 4)

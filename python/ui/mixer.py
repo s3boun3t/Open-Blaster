@@ -144,6 +144,11 @@ def size_mixer_instruments(self):
         return
     height = self.get_height()
     width = min(panel.get_width() for panel, _, _, _ in self.mixer_instruments)
+    if self.layout.mixer_wide:
+        # During a snap the old strip columns can temporarily stretch both
+        # panels. The narrower panel cannot keep more than half the row.
+        available = self.layout.panel_width(self.get_width()) - self.layout.gap
+        width = min(width, available // 2)
     compact = width <= 450 or height <= 850
     length = (max(130, min(180, round(height * (.18 if height <= 850 else .16))))
               if compact else max(180, min(240, round(height * .14))))

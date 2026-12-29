@@ -6,6 +6,10 @@
 
 ### Unreleased
 
+No changes listed yet.
+
+### 0.2.0-alpha.3
+
 - **Sound controls.** Use `open-blaster --sound` for the standalone GTK4 window. The Cinnamon applet is deferred.
 - **Playback.** The speaker map shows animated waves for measured channel levels and highlights the channel under test. The signal path distinguishes an unidentified application from an idle or unconfirmed output.
 - **ZxR speaker tests.** Test stereo analog speakers on PCM 0 and RCA Direct on PCM 1. The test checks that the player consumed the audio blocks and distinguishes an interrupted test from a final check that could not confirm the output.
@@ -13,6 +17,10 @@
 - **Interface.** Keep mixer rows stable when streams change and improve layout when snapping the window. Reduce redraw work for the Scout dial with Cairo. Screen readers now identify the volume and mute targets, Help search and headphone PEQ fields.
 - **Audio reliability.** Release the AE-9 microphone monitor on cleanup even if the player pipe breaks. After a failed wait, confirm the previous meter reader has exited before starting a replacement.
 - **PipeWire.** Require client library version 1.6.2 or newer for builds, user installation and startup.
+- **ZxR playback.** After a DSP ↔ RCA Direct switch, Open Blaster checks that the player returned to the expected PCM. It reports an unconfirmed restart if the link is missing. In RCA Direct, it releases an automatic rate limit it owns while preserving the quantum.
+- **Display.** In 2.1, the subwoofer animation follows stereo activity without a separate measurement. Playback, Recording and Mixer keep their layout steadier during profile changes. The equalizer and X-Bass controls follow the current route.
+- **Diagnostics.** The page shows the running application path and version and warns when both a user installation and a system package are detected.
+- **Distribution.** The test suite checks stereo playback recovery with a private PipeWire graph. The release checks cover Debian installation, upgrade and removal, and validate both download instructions.
 
 ### 0.2.0-alpha.2
 
@@ -114,6 +122,10 @@ This version includes the changes from the unpublished alpha.2, as well as the s
 
 ### À paraître
 
+Aucun changement annoncé pour le moment.
+
+### 0.2.0-alpha.3
+
 - **Commandes Son.** La fenêtre GTK4 autonome reste accessible avec `open-blaster --sound`. L’applet Cinnamon est reportée.
 - **Lecture.** Le plan des enceintes anime les ondes selon le niveau mesuré sur chaque voie et indique la voie en cours de test. Le trajet du signal distingue une application inconnue, une sortie au repos et une sortie non confirmée.
 - **Tests d’enceintes ZxR.** Tester les enceintes en stéréo analogique sur PCM 0 et RCA Direct sur PCM 1. Le test vérifie que le lecteur a consommé les blocs audio et distingue une interruption d’une sortie non confirmée au contrôle final.
@@ -121,6 +133,10 @@ This version includes the changes from the unpublished alpha.2, as well as the s
 - **Interface.** Stabilisation des fiches du Mélangeur lors des changements de flux et amélioration de l’ancrage de la fenêtre. Réduction du coût de rendu du cadran Scout avec Cairo. Les lecteurs d’écran identifient les cibles de volume et de sourdine, la recherche dans l’aide et les champs PEQ du casque.
 - **Fiabilité audio.** Arrêt du retour micro AE-9 activé par Open Blaster même si le tube du lecteur se rompt à la fermeture. Après une erreur d’attente, la fin de l’ancien lecteur de vumètre doit être confirmée avant son remplacement.
 - **PipeWire.** La compilation, l’installation utilisateur et le lancement exigent la bibliothèque cliente 1.6.2 ou ultérieure.
+- **Lecture ZxR.** Après une bascule DSP ↔ RCA Direct, Open Blaster vérifie que le lecteur a rejoint le PCM attendu. Si le lien manque, il signale que la reprise reste à confirmer. En RCA Direct, l’application libère le plafond de fréquence automatique qu’elle a elle-même appliqué et conserve le quantum.
+- **Affichage.** En 2.1, l’animation du caisson suit l’activité stéréo sans mesure séparée. Les panneaux de Lecture, Enregistrement et Mélangeur bougent moins pendant les changements de profil. Les commandes de l’égaliseur et de X-Bass suivent la sortie active.
+- **Diagnostic.** La page affiche le chemin et la version de l’application lancée et signale la présence simultanée d’une installation utilisateur et d’un paquet système.
+- **Distribution.** Le banc PipeWire privé vérifie la reprise en stéréo. Les contrôles de livraison couvrent l’installation, la mise à niveau et le retrait du paquet Debian ainsi que les instructions de téléchargement dans les deux langues.
 
 ### 0.2.0-alpha.2
 
