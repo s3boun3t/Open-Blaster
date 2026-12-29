@@ -13,11 +13,13 @@ PLAN = {
     "demo": [("smoke", "demo")],
     "dejavu": [("gtk", "fr-dejavu"), ("gtk", "en-dejavu")],
     "noto": [("gtk", "fr-noto"), ("gtk", "en-noto")],
-    **{name: [("pipewire", name)] for name in ("route", "mixer", "rate", "metadata", "continuity")},
+    **{name: [("pipewire", name)] for name in ("route", "mixer", "rate", "metadata")},
     # Package validation is not a Meson test.
     "package": [],
 }
 BUILD_PRODUCTS = ("", "build-products")
+# The real-time playback bench is local only. Keep its Meson entry mandatory.
+LOCAL_CONTINUITY = ("pipewire", "continuity")
 PRIVATE_KIT = ("kit", "manifest")
 
 
@@ -26,6 +28,7 @@ def check_parity(tests, stages):
         raise ValueError(f"CI matrix differs from execution plan: {stages}")
     expected = Counter(case for stage in stages for case in PLAN[stage])
     expected[BUILD_PRODUCTS] += 1
+    expected[LOCAL_CONTINUITY] += 1
     actual = Counter()
     for test in tests:
         suites = test["suite"]

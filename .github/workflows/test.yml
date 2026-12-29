@@ -182,7 +182,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        stage: [demo, dejavu, noto, route, mixer, rate, metadata, continuity, package]
+        stage: [demo, dejavu, noto, route, mixer, rate, metadata, package]
     name: ${{ matrix.stage }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -364,7 +364,7 @@ jobs:
           digest=$(sha256sum "$RUNNER_TEMP/runtime.tar.gz")
           echo "$digest"
           export RUNTIME_SHA256="${digest%% *}"
-          for stage in demo dejavu noto route mixer rate metadata continuity package; do
+          for stage in demo dejavu noto route mixer rate metadata package; do
             echo "Compatibility stage: $stage"
             time bash .github/ci/container.sh "$stage"
           done

@@ -35,7 +35,7 @@ class PublicTestParity(unittest.TestCase):
             command = ["/usr/bin/python3", "-I", "-B", "/src/packaging/meson_stage.py", "/build"]
             test["cmd"] = command + (["run", suite, test["name"]] if suite else ["check-products"])
         self.stages = ["demo", "dejavu", "noto", "route", "mixer", "rate",
-                       "metadata", "continuity", "package"]
+                       "metadata", "package"]
 
     def test_exact_public_plan_and_explicit_private_exception(self):
         check_parity(self.tests, self.stages)
@@ -71,6 +71,7 @@ class PublicTestParity(unittest.TestCase):
     def test_workflow_matrix_uses_the_execution_plan(self):
         workflow = Path(".github/workflows/test.yml").read_text()
         check_parity(self.tests, matrix_stages(workflow))
+        self.assertIn(f"for stage in {' '.join(self.stages)}; do", workflow)
 
     def test_dispatch_runs_both_languages_and_propagates_failures(self):
         with patch("sys.argv", ["check_test_parity.py", "--run", "noto"]), \

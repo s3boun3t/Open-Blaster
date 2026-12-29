@@ -56,7 +56,7 @@ case "$1" in
     cd /app
     export PYTHONPATH=/app/python:/app/python/tests OPENBLASTER_TEST_RECEIPT=/runtime/test-root.json
     case "$1" in
-      demo|dejavu|noto|route|mixer|rate|metadata|continuity)
+      demo|dejavu|noto|route|mixer|rate|metadata)
         python3 -B /src/.github/ci/check_test_parity.py --run "$1"
         ;;
       package)
