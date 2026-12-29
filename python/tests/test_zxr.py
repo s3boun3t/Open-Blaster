@@ -10,7 +10,7 @@ import os
 import math
 import struct
 import time
-from threading import Event
+from threading import Event, Thread
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -4161,8 +4161,21 @@ class ZxrObservationTest(unittest.TestCase):
                         writer.closing.is_set.return_value = True
                     return current
 
-                with patch.object(audio, "observe", side_effect=observe), patch.object(audio.subprocess, "Popen",
-                                                                                     return_value=proc) as popen:
+                # Delay the first write until the observer grants the first lease.
+                gate = Event()
+                wait = cancel.wait
+
+                def release_feeder(timeout):
+                    gate.set()
+                    return wait(timeout)
+
+                def delayed_thread(*, target, daemon):
+                    return Thread(target=lambda: gate.wait(1) and target(), daemon=daemon)
+
+                with (patch.object(audio, "observe", side_effect=observe),
+                      patch.object(audio.subprocess, "Popen", return_value=proc) as popen,
+                      patch.object(audio, "Thread", delayed_thread if scenario == "cancel" else Thread),
+                      patch.object(cancel, "wait", release_feeder if scenario == "cancel" else wait)):
                     _, error = audio.test_channels(target, ("FR",), cancel, started.append,
                                                    expected=audio.channel_test_basis(snap))
                 writer.closing.is_set.return_value = False

@@ -347,6 +347,7 @@ def stream_channels(first, target, channels, cancelled, on_channel, expected, wr
         nonlocal consumed, emitted
         previous = None
         cursor = sent = 0
+        first_block = True
         try:
             fd = proc.stdin.fileno()
             os.set_blocking(fd, False)
@@ -359,7 +360,8 @@ def stream_channels(first, target, channels, cancelled, on_channel, expected, wr
                 channel, until = lease
                 if channel != previous:
                     previous, cursor, sent = channel, 0, 0
-                play = channel if cursor < duration and time.monotonic() < until else None
+                # A lease can arrive before the feeder first runs. Always start in silence.
+                play = channel if not first_block and cursor < duration and time.monotonic() < until else None
                 block = channel_block(layout, play, cursor, _producer=producer)
                 if done.is_set() or cancelled.is_set() or writer.closing.is_set():
                     break
@@ -375,6 +377,7 @@ def stream_channels(first, target, channels, cancelled, on_channel, expected, wr
                     continue
                 if written != len(block):
                     break
+                first_block = False
                 next_block = max(now, next_block + period)
                 if play:
                     emitted = True

@@ -545,9 +545,12 @@ def delayed_links(bench, returning):
 
 
 def main():
-    if (not __debug__ or Path("/dev/snd").exists() or Path("/run/user").exists()
-            or not str(RT).startswith("/tmp/open-blaster-lot1a.")):
-        raise RuntimeError("Private test root required")
+    if not __debug__:
+        raise RuntimeError("The continuity bench requires Python assertions")
+    if Path("/dev/snd").exists() or Path("/run/user").exists():
+        raise RuntimeError("Private test root required: /dev/snd and /run/user must be absent")
+    if not str(RT).startswith("/tmp/open-blaster-lot1a."):
+        raise RuntimeError("Private test root required: unexpected runtime path")
     if (Path.cwd() != Path("/app") or os.environ.get("HOME") != str(RT.parent)
             or not os.environ.get("OPENBLASTER_TEST_RECEIPT") or not os.environ.get("DBUS_SESSION_BUS_ADDRESS")):
         raise RuntimeError("Use the isolated Meson runner")

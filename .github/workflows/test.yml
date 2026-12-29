@@ -261,6 +261,7 @@ jobs:
             python3 -B .github/ci/check_release.py --package "$packages"/*.deb --fetch-reference "$reference"
             for scenario in fresh upgrade; do
               docker run --rm --security-opt no-new-privileges -e OPENBLASTER_CI_APT=1 \
+                --tmpfs /run:rw,nosuid,nodev,mode=755 \
                 --mount "type=bind,source=$packages,target=/packages,readonly" \
                 --mount "type=bind,source=$reference,target=/reference,readonly" \
                 --mount "type=bind,source=$GITHUB_WORKSPACE/.github/ci/apt-install.sh,target=/apt-install.sh,readonly" \

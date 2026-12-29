@@ -201,6 +201,14 @@ class DeliveryTest(unittest.TestCase):
 
 
 class WorkflowPolicy(unittest.TestCase):
+    def test_isolated_containers_have_private_runtime_directories(self):
+        runner = Path(".github/ci/container.sh").read_text()
+        workflow = Path(".github/workflows/test.yml").read_text()
+        apt = workflow.split("  apt-install:", 1)[1].split("  source-distribution:", 1)[0]
+        for name, script in (("stage", runner), ("apt", apt)):
+            with self.subTest(name=name):
+                self.assertIn("--tmpfs /run:rw,nosuid,nodev,mode=755", script)
+
     def test_source_artifact_restriction(self):
         workflow = Path(".github/workflows/test.yml").read_text()
         condition = ("success() && github.repository == 's3boun3t/Open-Blaster' && "

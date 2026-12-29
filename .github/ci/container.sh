@@ -17,5 +17,6 @@ if [[ "$1" != compile ]]; then
              --mount "type=bind,source=$bundle/test-root,target=/app,readonly")
 fi
 docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /run:rw,nosuid,nodev,mode=755 \
   --user "$(id -u):$(id -g)" "${mounts[@]}" \
   --workdir /src openblaster-alpha-ci bash .github/ci/run.sh "$1"
