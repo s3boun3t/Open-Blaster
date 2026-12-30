@@ -7,6 +7,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GLib, Gtk
 
+import audio
 from i18n import gettext_text as tr
 from ui.widgets import box, label
 
@@ -16,7 +17,7 @@ V = Gtk.Orientation.VERTICAL
 
 def level_slider(self, parent, title, minimum, value, enabled, submit, vertical=False,
                  focus_id=None, centered_readout=False, read=None, mute=None, read_disabled=False, maximum=100,
-                 accessible_name=None):
+                 accessible_name=None, stream_target=None):
     suffix = " %" if maximum == 100 else f"/{maximum}"
     reading = label(tr("Unavailable") if value is None else f"{value}{suffix}", "ob-subtle")
     if value is not None or vertical:
@@ -68,11 +69,11 @@ def level_slider(self, parent, title, minimum, value, enabled, submit, vertical=
     self.capture_widgets.append((scale, enabled))
     if enabled or (read_disabled and read):
         self.bind_level_slider(scale, submit, lambda current: reading.set_label(f"{current}{suffix}"),
-                               read=read)
+                               read=read, stream_target=stream_target)
     return scale
 
 
-def bind_level_slider(self, scale, submit, show_value, *, read=None, fader_interval_ms):
+def bind_level_slider(self, scale, submit, show_value, *, read=None, fader_interval_ms, stream_target=None):
     page = self.page
     scale_ref = scale.weak_ref()
     previous = scale.get_value()
@@ -187,8 +188,23 @@ def bind_level_slider(self, scale, submit, show_value, *, read=None, fader_inter
         scale = scale_ref()
         if scale is None:
             return
-        if scale in self.level_timers or self.level_drag is scale or self.request or self.writing or self.level_intents:
+        if scale in self.level_timers or self.level_drag is scale:
             return
+        if self.request or self.writing or self.level_intents:
+            # Only independent application streams can follow a readback while
+            # another stream is busy. Hardware levels may share a control.
+            if stream_target is None or self.command_busy():
+                return
+            pending = list(self.level_intents)
+            if self.request_level:
+                pending.append(self.request_level[0])
+            if self.active_level:
+                pending.append(self.active_level)
+            if any(not isinstance(target, audio.StreamTarget) or target == stream_target
+                   for target, _ in pending):
+                return
+            if not audio.application_stream(snapshot, stream_target):
+                return
         value = read(snapshot)
         if value is not None and (scale.get_value() != max(minimum, min(maximum, value)) or shown != value):
             scale.handler_block(value_changed)

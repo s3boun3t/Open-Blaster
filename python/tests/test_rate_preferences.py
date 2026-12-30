@@ -192,6 +192,21 @@ class RatePreferenceGtkTest(unittest.TestCase):
             self.assertTrue(token.is_cancelled())
             self.assertIsNone(window.rate_preview)
 
+    def test_unconfirmed_clock_hint_does_not_assert_incompatibility(self):
+        app = Gtk.Application(application_id="org.openblaster.TestUnconfirmedClock", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1360, 930))
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+        base = ae7(mode="DSP")
+        sample = replace(base, card=replace(base.card, pcm_confirmed=False),
+                         clock_observation=(4, rates.RatePlan(0, 0)))
+        self.assertIsNone(audio.clock_consent(sample, mode="DSP"))
+        window.render(sample)
+        window.render(replace(sample))
+        self.assertIn(localized("Horloge non confirmée", "Clock unconfirmed"), window.session_status.get_label())
+        self.assertNotIn(localized("incompatible", "No compatible"), window.session_status.get_label())
+
     def test_dsp_pending_remains_visible_when_only_auto_can_be_prepared(self):
         app = Gtk.Application(application_id="org.openblaster.TestPendingDsp",
                               flags=Gio.ApplicationFlags.NON_UNIQUE)
@@ -231,6 +246,126 @@ def zxr(mode="DSP", generation=7, clock=None):
                       graph_clock=clock or rates.GraphClock(0, 0, (44100, 48000, 88200, 96000, 192000), 32, 2048))
     return replace(base, card=card, session=session, generation=generation,
                    clock_observation=(8, rates.RatePlan(0, 0)))
+
+
+class ZxrRoutingTest(unittest.TestCase):
+    def setUp(self):
+        from test_zxr import ZxrObservationTest
+        fixture = ZxrObservationTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.configured()
+        fixture.zxr5_identity()
+        fixture.mint_route(False)
+        device, node = (entry["info"]["props"] for entry in fixture.graph[:2])
+        for props in (device, node):
+            props.update({"device.api": "alsa", "alsa.id": "ZxR", "alsa.driver_name": "snd_hda_codec_creative_ae9"})
+        device.update({"device.vendor.id": "0x1102", "device.product.id": "0x0012",
+                       "device.product.name": "Sound Blaster ZxR"})
+        node.update({"alsa.card": 2, "alsa.device": 0, "api.alsa.path": "hw:2,0",
+                     "node.name": "alsa_output.pci-0000_07_00.0.stereo-fallback",
+                     "device.profile.name": "stereo-fallback"})
+        fixture.graph[3]["metadata"][0]["value"]["name"] = node["node.name"]
+        fixture.graph[-1]["info"]["props"]["application.version"] = "0.5.13"
+        self.sample = fixture.observed()
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict("os.environ", XDG_CONFIG_HOME=str(self.root / "config"),
+                                     XDG_DATA_HOME=str(self.root / "data")))
+        self.routing = audio.zxr_routing
+        self.policy = self.routing.read_policy(self.sample)
+        self.assertTrue(self.policy.available)
+
+    def test_worker_rechecks_target_and_reports_saved_files(self):
+        def observe():
+            return replace(self.sample, zxr_routing=self.routing.read_policy(self.sample))
+
+        with patch.object(audio, "observe", side_effect=observe):
+            target = self.sample.playback_target()
+            _, error = audio.change_zxr_routing(replace(target, generation=8), routing=self.policy, enabled=True)
+            self.assertTrue(error)
+            self.assertFalse(any(path.exists() for path in self.policy.files))
+            after, error = audio.change_zxr_routing(target, routing=self.policy, enabled=True)
+            self.assertIsNone(error)
+            self.assertTrue(after.zxr_routing.enabled)
+            after, error = audio.change_zxr_routing(target, routing=after.zxr_routing, enabled=False)
+            self.assertIsNone(error)
+            self.assertFalse(after.zxr_routing.enabled)
+
+    def test_explicit_user_files_and_removal(self):
+        self.assertFalse(self.policy.enabled)
+        self.assertFalse(list(self.root.iterdir()))
+        self.routing.apply(self.sample, self.policy, True)
+        saved = self.routing.read_policy(self.sample)
+        self.assertTrue(saved.enabled)
+        script, fragment = saved.files
+        self.assertIn(self.sample.card.pci, script.read_text())
+        self.assertEqual(fragment.read_text(), self.routing.FRAGMENT)
+        self.assertEqual({p for p in self.root.rglob("*") if p.is_file()}, {script, fragment})
+        with self.assertRaises(OSError):
+            self.routing.apply(self.sample, self.policy, True)
+        upgraded = replace(self.sample, session=replace(self.sample.session, wireplumber_version="0.5.14"))
+        self.assertFalse(self.routing.read_policy(upgraded).available)
+        self.routing.apply(upgraded, self.routing.read_policy(upgraded), False)
+        self.assertEqual(self.policy, self.routing.read_policy(self.sample))
+        self.assertFalse(any(path.exists() for path in saved.files))
+
+    def test_remove_previous_template_and_changed_pci_without_adopting_edits(self):
+        self.routing.apply(self.sample, self.policy, True)
+        script, fragment = self.policy.files
+        moved = replace(self.sample, card=replace(self.sample.card, pci="0000:08:00.0"))
+        saved = self.routing.read_policy(moved)
+        self.assertTrue(saved.enabled and saved.outdated)
+        self.routing.apply(moved, saved, False)
+        self.routing.apply(self.sample, self.policy, True)
+        import hashlib
+        previous = self.routing._template() + "-- previous\n"
+        script.write_text(previous.replace("@PCI@", self.sample.card.pci))
+        with patch.object(self.routing, "PREVIOUS_TEMPLATES", {hashlib.sha256(previous.encode()).hexdigest()}):
+            saved = self.routing.read_policy(self.sample)
+            self.assertTrue(saved.enabled and saved.outdated)
+            script.write_text(script.read_text() + "-- external\n")
+            self.assertTrue(self.routing.read_policy(self.sample).conflict)
+            with self.assertRaises(OSError):
+                self.routing.apply(self.sample, saved, False)
+            self.assertTrue(fragment.exists())
+            script.write_text(previous.replace("@PCI@", self.sample.card.pci))
+            self.routing.apply(self.sample, self.routing.read_policy(self.sample), False)
+        self.assertFalse(any(path.exists() for path in saved.files))
+
+    def test_conflicts_and_unconfirmed_session(self):
+        for sample in (replace(self.sample, simulated=True), replace(self.sample, session=None),
+                       replace(self.sample, session=replace(self.sample.session, zxr_routing_identity=False)),
+                       replace(self.sample, session=replace(self.sample.session, wireplumber_version="0.5.14"))):
+            self.assertFalse(self.routing.read_policy(sample).available)
+            with self.assertRaises(OSError):
+                self.routing.apply(sample, self.policy, True)
+        script, fragment = self.policy.files
+        script.parent.mkdir(parents=True)
+        script.symlink_to(self.root / "other")
+        self.assertTrue(self.routing.read_policy(self.sample).conflict)
+        with self.assertRaises(OSError):
+            self.routing.apply(self.sample, self.policy, True)
+        script.unlink()
+        publish = self.routing.publish
+
+        def fail_fragment(path, text, **kwargs):
+            if path == fragment:
+                raise OSError
+            publish(path, text, **kwargs)
+
+        with patch.object(self.routing, "publish", side_effect=fail_fragment):
+            with self.assertRaises(OSError):
+                self.routing.apply(self.sample, self.policy, True)
+        self.assertFalse(script.exists())
+        self.assertFalse(fragment.exists())
+        self.routing.apply(self.sample, self.policy, True)
+        saved = self.routing.read_policy(self.sample)
+        fragment.write_text("external")
+        self.assertTrue(self.routing.read_policy(self.sample).conflict)
+        with self.assertRaises(OSError):
+            self.routing.apply(self.sample, saved, False)
+        self.assertEqual(fragment.read_text(), "external")
+        self.assertTrue(script.exists())
 
 
 class ZxrPolicyTest(unittest.TestCase):

@@ -48,7 +48,12 @@ def overview_routes(snapshot):
     session = snapshot.session
     if not session or not snapshot.card:
         return False, False
-    if snapshot.card.key == "ae9":
+    if session.optical_path and session.optical_path.native_model:
+        # A player pinned to one sink need not follow the configured default.
+        active = session.optical_running and any(
+            app.running and session.optical_node in app.sink_nodes for app in session.applications)
+        analog = session.playback_active
+    elif snapshot.card.key == "ae9":
         active = bool(snapshot.ae9_playback_pcm(optical=True))
         analog = bool(snapshot.ae9_playback_pcm())
     elif snapshot.card.key == "zxr":
@@ -63,25 +68,28 @@ def overview_routes(snapshot):
 def overview_playback_layout(self, snapshot, *, selected_output):
     optical, both = self.overview_routes(snapshot)
     pcm = optical and ((snapshot.session.optical_path and snapshot.session.optical_path.pcm)
-                       or snapshot.ae9_playback_pcm(optical=True))
+                       or audio.optical_playback_pcm(snapshot))
     return optical, both, bool(pcm), selected_output(snapshot) in ("Casque", audio.zxr_card.ACM_DIRECT)
 
 
 def render_overview_playback(self, snapshot, *, panel, display_text, selected_output, playback_icon, rate_text, playback_format, audio_configuration):
-    card, session = snapshot.card, snapshot.session
     optical, both = self.overview_routes(snapshot)
     playback = panel(tr("S/PDIF playback") if optical else "Lecture analogique", template=True)
-    optical_pcm = optical and ((session.optical_path and session.optical_path.pcm)
-                               or snapshot.ae9_playback_pcm(optical=True))
-    output = "S/PDIF · PCM 4" if optical_pcm else (
-        "S/PDIF" if optical else selected_output(snapshot))
+
+    def output(snap):
+        if not optical:
+            return display_text(selected_output(snap))
+        path = snap.session.optical_path
+        pcm = (path and path.pcm) or audio.optical_playback_pcm(snap)
+        return display_text("S/PDIF · PCM 4" if pcm else "S/PDIF")
+
     read_level = audio.optical_level if optical else audio.playback_level
     levels = box(H, 12, "overview-summary")
     icon = (Gtk.Image.new_from_icon_name("media-optical-symbolic") if optical else
-            playback_icon("headphone" if output in ("Casque", audio.zxr_card.ACM_DIRECT) else "speaker", 28))
+            playback_icon("headphone" if selected_output(snapshot) in ("Casque", audio.zxr_card.ACM_DIRECT) else "speaker", 28))
     icon.add_css_class("ob-playback-icon")
     levels.append(icon)
-    route = self.live_label(lambda snap: display_text(output if optical else selected_output(snap)), "ob-value")
+    route = self.live_label(output, "ob-value")
     route.set_hexpand(True)
     levels.append(route)
     levels.append(self.live_label(lambda snap: display_text("Son coupé") if (
@@ -116,8 +124,8 @@ def render_overview_playback(self, snapshot, *, panel, display_text, selected_ou
                 return f"PCM 5 · {rate_text(snap.session.optical_rate)} · {path.passthrough}"
             if path and path.pcm_format and snap.session.optical_rate:
                 return f"PCM 4 · {rate_text(snap.session.optical_rate)} · {path.pcm_format}"
-            if snap.ae9_playback_pcm(optical=True):
-                pcm, encoding = snap.card.optical_pcm
+            if reading := audio.optical_playback_pcm(snap):
+                pcm, encoding = reading
                 return f"PCM 4 · {rate_text(pcm[0])} · {encoding}"
             return tr("PCM format unconfirmed")
         rate = snap.session.node_rate if snap.session else None

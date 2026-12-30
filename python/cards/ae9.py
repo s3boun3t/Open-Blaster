@@ -460,7 +460,7 @@ def choices_for(snapshot, key, target, *, format_ready):
     if key == "stream_layout" and card.ae9_port_writable and route.alternate_profile is not None:
         if route.alternate_profile_name not in ACP_SURROUND:
             return (2,)
-        if card.ae9_rates:
+        if card.ae9_rates or route.name == UPSTREAM_OUTPUT_PORT:
             clock = session.graph_clock
             compatible = playable_now(card, 6, requested_processing(card))
             if not compatible or clock and clock.forced_rate and clock.forced_rate not in compatible:
@@ -473,9 +473,11 @@ def choices_for(snapshot, key, target, *, format_ready):
     return ()
 
 
-def processing_choices(snapshot, choices_for):
+def processing_choices(snapshot, choices_for, *, preparing=False):
     card = snapshot.card
     direct = choices_for(snapshot, "direct")
+    if preparing and direct == (True,):
+        direct = (False, True)
     master = card.settings.get("sbx_master")
     modes = []
     can_write_master = bool(choices_for(snapshot, "sbx_master"))

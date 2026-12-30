@@ -6,6 +6,7 @@ subscription/rescan/refresh_info pattern. PipeWire monitor records are used
 only for display; a writer still obtains an independent fresh observation.
 """
 from contextvars import ContextVar
+from dataclasses import replace
 import errno
 import json
 import logging
@@ -15,7 +16,9 @@ import select
 import subprocess
 import time
 
-from pipewire_native import GraphReader, PENDING, FRESH_TIMEOUT
+from audio_core.link_history import MAX_AGE_NS, LinkHistory
+from audio_types import LinkReading
+from pipewire_native import GraphReader, JournalPolicy, PENDING, FRESH_TIMEOUT
 from sbae9kit import mixer
 
 LOG = logging.getLogger("open_blaster.observer")
@@ -27,6 +30,8 @@ GRAPH_RECONCILE = 10.0
 PCM_INTERVAL = .38
 EVENT_LIMIT = 4096
 GRAPH_LIMIT = 16 * 1024 * 1024
+# Five minutes, in memory only. The first of the three limits applies.
+JOURNAL = JournalPolicy(max_age_ns=MAX_AGE_NS, max_bytes=2 * 1024 * 1024, max_events=4096)
 
 
 class MixerReadback:
@@ -159,6 +164,8 @@ class GraphMonitor:
         self.endpoint = None
         self.buffer = bytearray()
         self.objects = None
+        self.links = None
+        self.interrupted = False
         self.revision = 0
         self.deadline = self.retry = 0
 
@@ -166,7 +173,11 @@ class GraphMonitor:
         process, self.process = self.process, None
         reader, self.reader = self.reader, None
         self.waiting_since = None
+        # Whatever the reason, the former history is gone and nothing is
+        # followed until the next direct view: silence would be misleading.
+        self.interrupted |= self.objects is not None
         self.objects = None
+        self.links = None
         self.buffer.clear()
         self.endpoint = None
         if reader:
@@ -195,7 +206,8 @@ class GraphMonitor:
         refused, self.refused = self.refused, False
         if not refused:
             try:
-                self.reader = GraphReader(environment)
+                self.reader = GraphReader(environment, journal=JOURNAL)
+                self.links = LinkHistory()
                 return
             except (OSError, ValueError) as error:
                 LOG.debug("Direct PipeWire monitor unavailable: %s", error)
@@ -312,6 +324,15 @@ class GraphMonitor:
         self.objects = objects
         if changed:
             self.revision += 1
+        now_ns = time.monotonic_ns()
+        self.links.update(*self.reader.events(), objects.values(), now_ns)
+        if self.interrupted:
+            self.links.incomplete(now_ns)  # The gap ends with this first view.
+            self.interrupted = False
+
+    def link_reading(self):
+        """pw-dump does not follow transitions: its history is always incomplete."""
+        return self.links.reading(time.monotonic_ns()) if self.links else LinkReading((), False, frozenset())
 
     def drain(self, wait=0, now=None):
         if self.reader:
@@ -463,10 +484,15 @@ class AudioObserver:
             self.session = None
             if self.graph.waiting_since is not None or now < self.graph.retry:
                 return None
-            return fallback()
+            return self.with_links(fallback())
         # The generic ACP port can stay unchanged during an ACM switch.
         key = card, pci, self.graph.revision, upstream_output
         if key != self.session_key:
             self.session = decoder(objects, card, pci, upstream_output=upstream_output)
             self.session_key = key
+        self.session = self.with_links(self.session)
         return self.session
+
+    def with_links(self, session):
+        links = self.graph.link_reading()
+        return replace(session, link_history=links) if session and session.link_history != links else session

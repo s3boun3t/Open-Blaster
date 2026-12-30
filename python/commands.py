@@ -85,7 +85,7 @@ class CommandController:
             return "balance"
         if "muted" in change:
             return "mute"
-        if "setting" in change and type(change["value"]) is int:
+        if "setting" in change and change["setting"] != "stream_layout" and type(change["value"]) is int:
             return change["setting"]
 
     def submit_level(self, submit, value, observation):
@@ -227,7 +227,7 @@ class CommandController:
                     self.level_intents[target, other] = intent[0], readings[other]
 
     def refuse_ae9_request(self, presentation, latest, target, change):
-        if "channels" in change and getattr(target, "model", None) == "zxr":
+        if "channels" in change:
             if (latest and latest.playback_target() == target and presentation.test_cancel
                     and not presentation.test_cancel.is_set() and change.keys() == {"channels", "mint_expected"}
                     and change["mint_expected"] and change["mint_expected"] == audio.channel_test_basis(latest)
@@ -241,6 +241,11 @@ class CommandController:
             return True
         if not ((latest and latest.card and latest.card.key == "ae9") or getattr(target, "model", None) == "ae9"):
             return False
+        if (isinstance(target, audio.OpticalPath) and target.native_model == "ae9"
+                and change.keys() == {"destination", "context", "port"} and change["port"] is None
+                and target == audio.optical_target(latest) and change["context"] == audio.optical_context(latest)
+                and change["destination"] and change["destination"] == audio.optical_destination(latest)):
+            return False
         if (latest and change.keys() == {"listen", "listen_expected"} and presentation.listen_cancel
                 and not presentation.listen_cancel.is_set() and target == latest.capture_target("mic")
                 and change["listen_expected"] == audio.ae9_listen_basis(latest)
@@ -249,16 +254,20 @@ class CommandController:
         if latest and audio.ae9_level_request(latest, target, change):
             return False
         if latest and target and getattr(target, "model", None) == "ae9" and latest.playback_target() == target:
-            if (change.keys() == {"channels", "mint_expected"} and presentation.test_cancel
-                    and change["mint_expected"] == audio.ae9_setup_basis(latest) and change["channels"]
-                    and all(ch in audio.testable_channels(latest) for ch in change["channels"])):
-                return False
             if (change.keys() == {"profile", "mint_expected"}
                     and change["mint_expected"] == audio.ae9_dsp_basis(latest)
                     and audio.profile_changes(latest, change["profile"])):
                 return False
+            if (change.keys() == {"quantum", "approved_plan"} and change["approved_plan"]
+                    and change["approved_plan"] == audio.clock_consent(latest, quantum=change["quantum"])):
+                return False
             if (change.keys() == {"rate", "approved_plan"} and change["approved_plan"]
                     and change["approved_plan"].plan and change["approved_plan"] == audio.rate_consent(latest, change["rate"])):
+                return False
+            if (change.keys() == {"processing", "mint_expected", "approved_mode"} and change["approved_mode"]
+                    and change["approved_mode"] == audio.clock_consent(latest, mode=change["processing"])
+                    and change["processing"] in audio.processing_choices(latest)
+                    and change["mint_expected"] == audio.ae9_processing_basis(latest, change["processing"])):
                 return False
             if (change.keys() == {"processing", "mint_expected"}
                     and change["processing"] in audio.processing_choices(latest)
@@ -273,9 +282,6 @@ class CommandController:
         if "listen" in change and presentation.listen_cancel:
             presentation.listen_cancel.set()
             presentation.listen_cancel = presentation.listen_mode = None
-        if "channels" in change and presentation.test_cancel:
-            presentation.test_cancel.set()
-            presentation.test_cancel = None
         family = ("capture" if isinstance(target, audio.CaptureTarget) else
                   "profile" if "profile" in change else "clock" if "rate" in change else "playback")
         reason = latest.ae9_command_blocker(presentation.snapshot, family) if latest else "identity"
@@ -285,11 +291,33 @@ class CommandController:
         return True
 
     def cancel_stale_output(self, presentation, snapshot):
-        """A queued Mint switch cannot become valid again after observed drift."""
-        if not self.output_pending or not self.request:
+        """Invalidate a queued route or clock action on the first observed drift."""
+        if not self.request:
             return False
         target, change = self.request
-        if isinstance(target, audio.OpticalPath):
+        if "routing" in change and (target != presentation.ready_target or change["routing"] != snapshot.zxr_routing):
+            self.request = None
+            self.write_message = tr("Setting canceled: the audio target changed.")
+            return True
+        if "quantum" in change or "approved_mode" in change:
+            approved = change.get("approved_mode") or change.get("approved_plan")
+            mode = change.get("processing", "Direct" if "approved_mode" in change else None)
+            valid = (target == presentation.ready_target and approved
+                     and approved == audio.clock_consent(snapshot, mode=mode, quantum=change.get("quantum")))
+            if valid and not self.output_pending:
+                return False
+            if not valid:
+                self.request = self.output_pending = None
+                self.switching = False
+                self.write_message = audio.RATE_PREVIEW_CHANGED
+                return True
+        if not self.output_pending:
+            return False
+        if "processing" in change:
+            valid = (target == presentation.ready_target and audio.direct_pcm1(snapshot)
+                     and change.get("mint_expected") == audio.mint_context(snapshot)
+                     and change["processing"] in audio.processing_choices(snapshot))
+        elif isinstance(target, audio.OpticalPath):
             valid = (target == presentation.ready_optical and
                      change.get("mint_expected", change.get("context")) == audio.optical_context(snapshot))
         else:
@@ -355,18 +383,25 @@ class CommandController:
         presentation.prepare_command(key)
         self.write_message = self.processing_feedback = None
         self.switching = ("destination" in change or change.get("setting") in ("output", "processed_mode")
-                          or ae9_setting and change["setting"] == "stream_layout"
-                          or "processing" in change or "rate" in change)
+                          or change.get("setting") == "stream_layout"
+                          or "processing" in change or "rate" in change or "quantum" in change)
         if self.request and self.request_level and not self.switching:
             identity, previous_basis = self.request_level
             self.level_intents = {identity: (self.request[1], previous_basis), **self.level_intents}
-        if isinstance(target, audio.OpticalPath) and ("destination" in change or change.get("setting") == "output"):
+        if change.get("setting") == "stream_layout" and target.model == "ae7":
+            self.output_pending = "5.1" if change["value"] == 6 else "2.0"
+        elif (change.get("setting") == "output" and isinstance(target, audio.PlaybackTarget)
+              and target.model == "ae7" and target.route.name == ae9_card.UPSTREAM_OUTPUT_PORT):
+            self.output_pending = change["value"]
+        elif isinstance(target, audio.OpticalPath) and ("destination" in change or change.get("setting") == "output"):
             self.output_pending = change.get("value") or change.get("port") or change["destination"]
         elif (isinstance(target, audio.PlaybackTarget) and target.model == "zxr"
               and change.get("setting") in ("output", "processed_mode")):
             if change["setting"] == "output" and change["value"] not in audio.DIRECT_PORTS and not audio.direct_pcm1(latest):
                 change.setdefault("mint_expected", audio.mint_context(latest))
             self.output_pending = change["value"]
+        elif ("processing" in change and target.model == "zxr" and audio.direct_pcm1(latest)):
+            self.output_pending = change["processing"]
         if self.output_pending:
             # Bound queue residence only. An emitted write has its own readback deadline.
             self.output_deadline = GLib.get_monotonic_time() + 6_000_000
@@ -431,6 +466,8 @@ class CommandController:
                                   **({"voice_expected": change["voice_expected"]} if "voice_expected" in change else {}))
             elif isinstance(target, audio.StreamTarget):
                 presentation.start_worker(audio.change_application, target, **change, **expected)
+            elif "routing" in change:
+                presentation.start_worker(audio.change_zxr_routing, target, **change)
             elif "profile" in change:
                 presentation.start_worker(audio.change_sbx_profile, target, **change)
             elif "processing" in change:
@@ -439,7 +476,9 @@ class CommandController:
                 presentation.sync_controls()
                 presentation.start_worker(audio.change_processing, target, self.processing_request,
                                   report=presentation.report_playback, preference=change.get("preference"),
-                                  **({"mint_expected": change["mint_expected"]} if target.model == "ae9" else {}))
+                                  **{key: change[key] for key in ("mint_expected", "approved_mode") if key in change})
+            elif "quantum" in change:
+                presentation.start_worker(audio.change_quantum, target, change["quantum"], change["approved_plan"])
             elif "rate" in change:
                 if change.get("authorize_rate"):
                     self.rate_authorization = target

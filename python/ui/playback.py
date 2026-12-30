@@ -2,7 +2,7 @@
 """Playback page assembly and placement; the window owns bindings and commands."""
 import gi
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gdk, Gtk
+from gi.repository import Gdk, GLib, Gtk
 
 import audio
 import help_text
@@ -427,9 +427,88 @@ def render_playback(self, snapshot):
 def default_format(snap):
     if not snap.session:
         return None, None
-    if snap.session.default_output == "optique" and snap.card and snap.card.key in ("zxr", "ae9"):
+    if snap.session.default_output == "optique" and snap.card and snap.card.key in ("zxr", "ae9", "ae7"):
         return snap.session.optical_rate, snap.session.optical_format
     return snap.session.node_rate, snap.session.node_format
+
+
+def append_zxr_routing(self, parent, snapshot):
+    title = tr("Avoid switching to another output")
+    check = Gtk.CheckButton()
+    check.set_child(label(title))
+    check.update_property([Gtk.AccessibleProperty.LABEL], [title])
+    check.set_name("audio-control-zxr-routing")
+    hint = label("", "ob-subtle")
+    parent.append(check)
+    parent.append(hint)
+
+    def available(snap):
+        policy = snap.zxr_routing
+        return bool(self.worker and not snap.simulated and policy and (policy.enabled or policy.available)
+                    and self.ready_target == snap.playback_target() and (policy.enabled or self.ready_target))
+
+    def update(snap):
+        policy = snap.zxr_routing
+        if policy and policy.conflict:
+            text = tr("Check your WirePlumber files before changing this option.")
+        elif policy and policy.outdated:
+            text = tr("Previous rule found. Uncheck to remove it.")
+        elif policy and policy.enabled and (
+                not snap.session or snap.session.wireplumber_version != audio.zxr_routing.WIREPLUMBER_VERSION):
+            text = tr("Compatibility unconfirmed. Uncheck to remove the rule.")
+        elif not policy or not (policy.available or policy.enabled):
+            text = tr("Requires a confirmed stereo ZxR and WirePlumber 0.5.13.")
+        else:
+            text = tr("Applies at the next WirePlumber start.")
+        if hint.get_label() != text:
+            hint.set_label(text)
+            check.update_property([Gtk.AccessibleProperty.DESCRIPTION], [text])
+        check.handler_block(handler)
+        try:
+            check.set_active(bool(policy and policy.enabled))
+        finally:
+            check.handler_unblock(handler)
+
+    def toggled(button):
+        enabled = button.get_active()
+        snap = self.deferred_snapshot or self.snapshot
+        update(snap)
+        if not available(snap) or self.command_busy() or self.dialogs or enabled == snap.zxr_routing.enabled:
+            return
+        policy, target, revision = snap.zxr_routing, self.ready_target, self.output_revision
+        if enabled:
+            message = tr("Protect ZxR playback during a switch?")
+            detail = tr("WirePlumber can wait up to 600 ms for the ZxR instead of using another output. "
+                        "This can lengthen the interruption. A saved or explicit destination can bypass "
+                        "the wait. After the timeout, another output may still be used.")
+            action = tr("Enable")
+        else:
+            message = tr("Remove the ZxR switching protection?")
+            detail = tr("Open Blaster will remove its two WirePlumber files from your user account.")
+            action = tr("Disable")
+        detail += "\n\n" + tr("This affects applications in your session. WirePlumber will not be restarted.")
+
+        def closed(dialog, result):
+            try:
+                if dialog.choose_finish(result) != 1:
+                    return
+            except GLib.Error:
+                return
+            current = self.deferred_snapshot or self.snapshot
+            if (self.command_busy() or revision != self.output_revision or target != self.ready_target
+                    or not available(current) or policy != current.zxr_routing):
+                self.write_message = tr("Setting canceled: the audio target changed.")
+                self.sync_controls()
+                return
+            self.queue_request(target, routing=policy, enabled=enabled)
+
+        self.choose_dialog(Gtk.AlertDialog(message=message, detail=detail, buttons=[tr("Cancel"), action],
+                                           cancel_button=0, default_button=0), closed)
+
+    handler = self.ui_callbacks.connect(check, "toggled", toggled)
+    self.live_updates.append(update)
+    self.capture_widgets.append((check, available))
+    update(snapshot)
 
 
 def render_playback_formats(self, snapshot, *, panel, stat, pcm_text, drawing_available):
@@ -444,12 +523,15 @@ def render_playback_formats(self, snapshot, *, panel, stat, pcm_text, drawing_av
     else:
         requested.append(stat(tr("Sample rate mode"), tr("Sample rate negotiated by the session")))
         if zxr and audio.uses_pcm1(snapshot):
+            self.append_rate_readback(requested)
             requested.append(self.live_label(self.rate_summary, "ob-subtle"))
         if card and card.key == "ae7":
             requested.append(stat(tr("Analog PCM bit depth"), tr("24 valid bits as set by the driver")))
     fmt.append(requested)
     if card and card.key in ("ae9", "zxr"):
         self.append_playback_meter(fmt)
+    if zxr:
+        append_zxr_routing(self, fmt, snapshot)
     controls = card.settings if card else {}
     if card and card.key == "ae9":
         self.setting_control(requested, snapshot, "playback_bits", tr("Playback bit depth on next open"), analog=True)
@@ -472,16 +554,20 @@ def render_playback_formats(self, snapshot, *, panel, stat, pcm_text, drawing_av
 
     optical = panel("Sortie numérique S/PDIF", template=True)
     optical.set_vexpand(False)
-    optical_default = self.optical_default() or bool(card and card.key == "ae9" and session
+    optical_default = self.optical_default() or bool(card and card.key in ("ae7", "ae9") and session
                                                     and session.default_output == "optique")
     optical.append(stat(tr("Independent output · default") if optical_default else tr("Independent output"),
                         self.output_reading(snapshot, session.optical_sink if session else None)
                         or tr("No confirmed optical output")))
     if session and session.optical_sink:
         optical.get_last_child().set_tooltip_text(session.optical_sink)
-    if card and card.key == "ae9" and card.optical_pcm is not None:
+    if card and card.key in ("ae7", "ae9") and card.optical_pcm is not None:
         def optical_pcm(snap):
             pcm, encoding = snap.card.optical_pcm or (None, None) if snap.card else (None, None)
+            if snap.card and snap.session and snap.session.optical_path and snap.session.optical_path.native_model:
+                reason = audio.native_optical_blocker(snap.card, snap.session)
+                if reason or not pcm:
+                    return reason or tr("PCM idle")
             return f"{pcm_text(pcm)} · {encoding}" if pcm and encoding else tr("PCM format not observed")
 
         optical.append(self.live_stat(tr("Optical output · PCM 4"), optical_pcm))

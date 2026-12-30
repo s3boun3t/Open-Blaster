@@ -88,6 +88,9 @@ def fixtures():
         for path in (ROOT / TESTS).glob(pattern):
             if path.name not in ("test_distribution.py", "check_build_proof.py"):
                 yield path.relative_to(ROOT)
+    # Read by probe-journal.c only. The distribution ships the built module.
+    for name in ("pipewire_graph.c", "pipewire_graph.h", "event_journal.c", "event_journal.h"):
+        yield Path("python") / name
     for name in ("SbAe9-Kit-main.zip", "SbAe9-SBC-main.zip"):
         if (ROOT / name).exists():
             yield Path(name)

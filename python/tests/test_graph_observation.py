@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from expected_text import localized
 import audio
+from audio_core.graph import RouteHistory, compare_routes, route_reading
 from audio_observer import AudioObserver
 from audio_writer import AudioWriter
 from overview import main
@@ -32,6 +33,62 @@ def link():
 
 
 class GraphObservationTest(unittest.TestCase):
+    def test_route_comparison_tracks_serials_not_application_names(self):
+        base = audio.demo("zxr")
+        app = audio.PlaybackApplication("Player", "Analog", 48000, None, serial=10,
+                                        sink_nodes=(21,), running=True)
+        optical = replace(app, serial=11, sink_nodes=(22,))
+        other = replace(app, serial=12)
+        before = replace(base, session=replace(base.session, applications=(app, optical, other),
+                         analog_node=21, optical_node=22, analog_pcm="0", zxr_linked_streams=(10, 12)))
+        after = replace(before, session=replace(before.session, applications=(optical, app),
+                        analog_pcm="1", zxr_playback_nodes=frozenset({10, 11, 12})))
+        history = RouteHistory()
+        history.observe(before)
+        history.mark()
+        history.observe(after)
+        history.compare()
+        rows = compare_routes(*history.last)
+        self.assertEqual([row[2] for row in rows], ["changed", "same", "missing"])
+        self.assertEqual(rows[1][1].destination, "S/PDIF")
+        self.assertEqual((rows[0][0].pcm, rows[0][1].pcm), ("0", "1"))
+        history.observe(replace(after, core_generation=42))
+        self.assertIsNone(history.last)
+        self.assertIsNone(history.reference)
+
+    def test_transient_profile_does_not_replace_confirmed_baseline(self):
+        before = audio.demo("zxr")
+        route = before.session.playback_route
+        missing = replace(before, session=replace(before.session, playback_route=None))
+        uncertain = replace(before, session=replace(before.session, playback_route=replace(
+            route, profile_confirmed=False)))
+        after = replace(before, session=replace(before.session, analog_pcm="1", playback_route=replace(
+            route, serial=101, profile=5, output=audio.RCA_DIRECT)))
+        history = RouteHistory()
+        history.observe(before)
+        history.observe(uncertain)
+        history.observe(before)
+        self.assertIsNone(history.last)
+        history.observe(missing)
+        history.observe(after)
+        self.assertEqual(history.last, (route_reading(before), route_reading(after)))
+
+    def test_route_comparison_requires_evidence_for_disappearance(self):
+        base = audio.demo("zxr")
+        app = audio.PlaybackApplication("Player", "Analog", 48000, None, serial=10, sink_nodes=(21,))
+        reading = route_reading(replace(base, session=replace(base.session, applications=(app,))))
+        for inventory, expected in ((None, "unknown"), (frozenset(), "gone"), (frozenset({10}), "missing")):
+            after = replace(reading, inventory=inventory, streams=())
+            self.assertEqual(compare_routes(reading, after)[0][2], expected)
+        duplicate = replace(reading, streams=reading.streams * 2)
+        self.assertTrue(all(row[2] == "unknown" for row in compare_routes(reading, duplicate)))
+        history = RouteHistory()
+        history.observe(base)
+        history.mark()
+        history.observe(replace(base, session=None))
+        self.assertIsNone(history.current)
+        self.assertIsNone(history.reference)
+
     def test_pending_or_expired_monitor_disarms_cached_session(self):
         observer = AudioObserver()
         for waiting, retry in ((1, 0), (None, 2)):

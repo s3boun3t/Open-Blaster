@@ -6,7 +6,9 @@ native connection, clock ownership, generation and emission locks. The facade
 supplies independent observations to the transactions that require them.
 """
 from dataclasses import replace
+from decimal import Decimal
 from functools import partial
+import re
 import time
 
 from i18n import gettext_text as tr
@@ -16,7 +18,7 @@ from audio_writer import CURRENT, WriteRefused
 from cards import ae7, ae9 as ae9_card, zxr as zxr_card
 from cards.ae7 import ae7_reported_path
 from cards.zxr import uses_pcm1, zxr_speaker_layout_clock_blocked
-from .routes import ae9_switch_basis
+from .routes import ae9_switch_basis, mint_context
 from .targets import (
     PROCESSING_MODES, ae9_format_ready, dsp_waiting_rate, playable_now,
     processing_mode, rate_card_key, rate_choices, requested_processing, zxr_rate_ready, zxr_direct_clock_ready,
@@ -62,6 +64,9 @@ def playback_rate_plan(snapshot, preference, *, use_graph_rates=False, mode=None
         buffer_rate = max(rate, zxr_card.observed_rate(card, session))
     quantum = (preference.quantum if card.key == "zxr" and preference.quantum
                else rates.quantum_for(buffer_rate, preference.quantum))
+    owner = rates.confirmed_owner(snapshot.clock_owner, target, snapshot.clock_observation, clock)
+    if owner and owner.session_quantum:
+        quantum = clock.forced_quantum
     if not rates.quantum_allowed(clock, quantum):
         return None
     return rates.RatePlan(rate, quantum)
@@ -82,7 +87,7 @@ def zxr_rate_scope(snapshot, plan):
 def zxr_auto_direct_release(snapshot):
     """Only a persistent Auto ceiling owned on the departing PCM 0 can follow the switch."""
     policy, owner = snapshot.rate_policy, snapshot.clock_owner
-    if (not policy or not owner or policy.conflict or policy.pending_removal
+    if (not policy or not owner or owner.session_quantum or policy.conflict or policy.pending_removal
             or policy.preference.rate != 0 or not policy.preference.restore_at_start
             or not zxr_rate_ready(snapshot) or requested_processing(snapshot.card) not in ("DSP", "SBX")):
         return False
@@ -96,26 +101,92 @@ def zxr_auto_direct_release(snapshot):
                 and rate_request_plan(snapshot, policy.preference, owner=owner)[0] == plan)
 
 
-def release_zxr_direct_limit(before, after, *, observe, apply_rate_plan):
+def zxr_direct_auto_ready(snapshot):
+    """A manual release on PCM 1 requires a confirmed, nonzero force-rate."""
+    return bool(snapshot and not snapshot.simulated and snapshot.card and snapshot.card.key == "zxr"
+                and snapshot.core_generation is not None and snapshot.clock_observation
+                and snapshot.clock_observation[1].rate and zxr_direct_clock_ready(snapshot)
+                and snapshot.session.graph_clock
+                and snapshot.clock_observation[1] == rates.RatePlan(
+                    snapshot.session.graph_clock.forced_rate, snapshot.session.graph_clock.forced_quantum))
+
+
+def zxr_offer_direct_auto(snapshot):
+    """Offer an explicit release when Auto is saved but the DSP limit is unowned."""
+    policy = snapshot.rate_policy
+    return bool(not snapshot.simulated and not snapshot.clock_owner and policy and policy.preference.rate == 0
+                and not policy.conflict and not policy.pending_removal and snapshot.core_generation is not None
+                and snapshot.clock_observation and snapshot.clock_observation[1].rate == max(rates.ZXR_DSP)
+                and zxr_rate_ready(snapshot) and snapshot.session.graph_clock
+                and snapshot.clock_observation[1] == rates.RatePlan(
+                    snapshot.session.graph_clock.forced_rate, snapshot.session.graph_clock.forced_quantum))
+
+
+def release_zxr_direct_limit(before, after, *, observe, apply_rate_plan, explicit=False):
     """The profile replaces the node. Carry the original revision only through this command."""
     writer = CURRENT.get()
     expected = before.clock_observation
     target = after.playback_target()
     try:
-        if (not zxr_direct_clock_ready(after) or after.clock_observation != expected
+        if (not zxr_direct_auto_ready(after) or after.clock_observation != expected
                 or after.core_generation != before.core_generation or after.rate_policy != before.rate_policy
                 or after.session.graph_clock != before.session.graph_clock
                 or zxr_card.speaker_layout(after.card) != zxr_card.speaker_layout(before.card)
                 or (writer.clock_owner is not None and writer.clock_owner != before.clock_owner)):
             raise WriteRefused(RATE_PREVIEW_CHANGED)
         plan = replace(expected[1], rate=0)
-        confirmed = apply_rate_plan(target, after, expected, plan, mode="Direct")
+        confirmed = apply_rate_plan(target, after, expected, plan, mode="Direct",
+                                    keep_unowned=explicit and not before.clock_owner)
+        owner = rates.confirmed_owner(before.clock_owner, before.playback_target(), expected, before.session.graph_clock)
+        if owner and owner.session_quantum and plan.quantum:
+            writer.clock_owner = rates.ClockOwnership(target, confirmed, session_quantum=True)
         fresh = observe()
         if fresh.playback_target() != target or fresh.clock_observation != confirmed:
             raise WriteRefused(tr("Clock write unconfirmed or changed concurrently."))
         return fresh, None
     except WriteRefused as error:
-        return observe(), tr("Direct selected. Automatic rate release unconfirmed. {error}").format(error=error)
+        fresh = observe()
+        message = tr("Direct selected. Automatic rate release unconfirmed. {error}").format(error=error)
+        return fresh, f"{message} {observed_clock_text(fresh)}"
+
+
+def restore_zxr_direct_limit(before, after, *, observe, apply_rate_plan, wait_rate):
+    """Carry only the retained quantum across a confirmed Direct → PCM 0 switch."""
+    policy = before.rate_policy
+    expected = before.clock_observation
+    owner = before.clock_owner
+    if (not policy or not policy.scope or policy.conflict or policy.pending_removal
+            or policy.preference.rate != 0 or not policy.preference.restore_at_start
+            or before.core_generation is None or policy.key != rate_card_key(before.card)
+            or not owner or owner.session_quantum or not expected or expected[1].rate or not expected[1].quantum
+            or not zxr_direct_clock_ready(before)
+            or not rates.confirmed_owner(owner, before.playback_target(), expected, before.session.graph_clock)
+            or not after.card or not after.session or not zxr_rate_ready(after)
+            or policy.key != rate_card_key(after.card) or after.session.analog_pcm != "0"
+            or not after.card.pcm_confirmed or (after.card.pcm and after.card.pcm_endpoint != "pcm0p")
+            or after.core_generation != before.core_generation or after.rate_policy != policy
+            or after.clock_observation != expected or after.session.graph_clock != before.session.graph_clock
+            or zxr_card.speaker_layout(after.card) != zxr_card.speaker_layout(before.card)):
+        return after, None
+    mode = requested_processing(after.card)
+    if mode not in ("DSP", "SBX") or not zxr_card.automatic_layout_limit(after.card, after.session.graph_clock):
+        return after, None
+    plan = rate_consent(after, policy.preference).plan
+    if (not plan or plan.rate != max(rates.ZXR_DSP) or plan.quantum != expected[1].quantum
+            or policy.scope != zxr_rate_scope(after, plan)):
+        return after, None
+    target = after.playback_target()
+    writer = CURRENT.get()
+    try:
+        if writer.clock_owner is not None and writer.clock_owner != owner:
+            raise WriteRefused(RATE_PREVIEW_CHANGED)
+        confirmed = apply_rate_plan(target, after, expected, plan, mode=mode)
+        return wait_rate(target, confirmed, plan, mode=mode, active=bool(after.card.pcm), report=None)
+    except WriteRefused as error:
+        fresh = observe()
+        retain_confirmed_clock(target, fresh)
+        return fresh, tr("Adjustment interrupted; settings may have been partially applied. {error} {clock}").format(
+            error=error, clock=observed_clock_text(fresh))
 
 
 def startup_rate_plan(snapshot, preference):
@@ -206,8 +277,235 @@ def zxr_rate_reconfirmed(snapshot, plan):
             and rates.quantum_allowed(clock, plan.quantum))
 
 
+def clock_consent(snapshot, *, mode=None, quantum=None):
+    """One graph-wide action, bound to the exact output, source and clock revision."""
+    card, session = snapshot.card, snapshot.session
+    target = snapshot.playback_target()
+    clock = session.graph_clock if session else None
+    observation = snapshot.clock_observation
+    if (snapshot.simulated or not target or not route_binding(target) or not rate_card_key(card)
+            or not clock or not observation or not card.pcm_confirmed
+            or observation[1] != rates.RatePlan(clock.forced_rate, clock.forced_quantum)
+            or (mode is None) == (quantum is None)):
+        return None
+    current = requested_processing(card)
+    if not current or not playable_now(card, session.channels, current):
+        return None
+    if card.key == "zxr":
+        if (snapshot.core_generation is None or not (
+                zxr_direct_clock_ready(snapshot) if uses_pcm1(snapshot) else zxr_rate_ready(snapshot))):
+            return None
+    elif card.key == "ae9":
+        if not ae9_format_ready(snapshot):
+            return None
+    elif (card.pcm and (card.pcm[1] != session.channels or card.pcm[0] != session.node_rate)
+          or not card.pcm and session.playback_active):
+        return None
+    owner = rates.confirmed_owner(snapshot.clock_owner, target, observation, clock)
+    if snapshot.clock_owner and not owner:
+        return None
+    if quantum is not None:
+        if type(quantum) is not int or quantum not in rates.QUANTA or not rates.quantum_allowed(clock, quantum):
+            return None
+        plan = replace(observation[1], quantum=quantum)
+    else:
+        path = "DSP" if mode == "SBX" and card.key == "ae9" else mode
+        if mode not in PROCESSING_MODES or not playable_now(card, session.channels, path):
+            return None
+        rate = 0
+        if mode != "Direct":
+            policy = snapshot.rate_policy if card.key == "zxr" else None
+            if card.key == "zxr" and uses_pcm1(snapshot) and not zxr_card.speaker_layout(card):
+                return None
+            if policy and (policy.conflict or policy.pending_removal or policy.key != rate_card_key(card)):
+                return None
+            allowed = policy.allowed if policy and policy.allowed else clock.allowed_rates
+            compatible = playable_now(card, session.channels, path)
+            rate = next((r for r in (96000, 48000)
+                         if r in compatible and r in clock.allowed_rates and r in allowed), None)
+            if not rate:
+                return None
+        plan = replace(observation[1], rate=rate)
+    context = (mode, card.driver, card.module_srcversion, card.module_build_id, card.pcm_format,
+               card.pcm_endpoint, card.pcm_started, session.node_rate, session.graph_rate,
+               session.playback_active, snapshot.core_generation, snapshot.rate_policy,
+               frozenset((app.serial, app.rate, app.sink_nodes) for app in session.applications),
+               frozenset(session.capture_client_nodes), rate_context(snapshot, owner))
+    external = not owner and observation[1] != rates.RatePlan(0, 0)
+    return RateConsent(rates.Preference(plan.rate, plan.quantum), target, context, plan, external)
+
+
+def write_clock_key(target, expected, key, value, validate):
+    observed = CURRENT.get().write_clock(target, expected, key, value, validate=validate)
+    if observed != (expected[0] + 1, replace(expected[1], **{key: value})):
+        raise WriteRefused(tr("Clock write unconfirmed or changed concurrently."))
+    return observed
+
+
+def _single_direct_source(snapshot):
+    card, session = snapshot.card, snapshot.session
+    streams = rate_streams(snapshot)
+    if (card.pcm_endpoint != "pcm0p" or not session.playback_active
+            or len(streams) != 1
+            or len(session.applications) != 1 or session.capture_client_nodes):
+        return False
+    stream = streams[0]
+    policy = snapshot.rate_policy
+    return bool(stream.running and not stream.system_sound and stream.serial
+                and zxr_card.zxr_playing_streams(snapshot) == {stream.serial}
+                and requested_processing(card) in ("DSP", "SBX")
+                and stream.rate in rates.ZXR_DSP
+                and stream.rate in session.graph_clock.allowed_rates
+                and (not policy or (not policy.conflict and not policy.pending_removal
+                                    and policy.key == rate_card_key(card)
+                                    and (not policy.allowed or stream.rate in policy.allowed))))
+
+
+def prepare_direct_profile(before, approved, *, observe, wait_rate, report):
+    """Release before PCM 1 opens only if the single source also fits PCM 0."""
+    if not approved or not before.clock_observation[1].rate or not _single_direct_source(before):
+        return before, None
+    try:
+        ready, expected, _ = prepare_mode_clock(
+            before, "Direct", approved, observe=observe, wait_rate=wait_rate, report=report)
+        check_clock(approved.target, ready, expected)
+        if not clock_consent(ready, mode="Direct") or not _single_direct_source(ready):
+            raise WriteRefused(RATE_PREVIEW_CHANGED)
+        reference = replace(before, session=replace(before.session, graph_clock=ready.session.graph_clock,
+                                                    graph_rate=ready.session.graph_rate),
+                            clock_observation=expected, clock_owner=ready.clock_owner)
+        # PCM 0 can follow the sole player before the Direct profile opens.
+        source, = before.session.applications
+        if (before.clock_observation[1].rate == 96000 and before.card.pcm == (96000, 2)
+                and source.rate == ready.session.graph_rate == 48000
+                and ready.session.node_rate == 48000):
+            # Only this renegotiation may restart PCM 0. Keep ALSA's full precision.
+            previous, current = before.card.pcm_started, ready.card.pcm_started
+            if not all(isinstance(t, str) and re.fullmatch(r"[0-9]+\.[0-9]+", t) for t in (previous, current)):
+                raise WriteRefused(RATE_PREVIEW_CHANGED)
+            start = Decimal(previous)
+            if start <= 0 or (current != previous and Decimal(current) <= start):
+                raise WriteRefused(RATE_PREVIEW_CHANGED)
+            reference = replace(reference, card=replace(before.card, pcm=(48000, 2), pcm_started=current),
+                                session=replace(reference.session, node_rate=48000))
+        if (ready.clock_observation != expected
+                or mint_context(ready) != mint_context(reference)
+                or rate_card_key(ready.card) != rate_card_key(before.card)
+                or ready.session.node_format != before.session.node_format
+                or ready.session.applications[0].channels != source.channels
+                or ready.session.analog_node != before.session.analog_node
+                or ready.session.analog_pcm != before.session.analog_pcm
+                or ready.core_generation != before.core_generation
+                or ready.card.driver != before.card.driver
+                or zxr_rate_context(ready) != zxr_rate_context(before)
+                or ready.session.graph_clock != replace(before.session.graph_clock, forced_rate=0)):
+            raise WriteRefused(RATE_PREVIEW_CHANGED)
+        return ready, None
+    except WriteRefused as error:
+        fresh = observe()
+        return fresh, f"{error} {observed_clock_text(fresh)}"
+
+
+def transfer_profile_clock(before, after):
+    """Keep only an owned clock across a confirmed replacement on the same core."""
+    target, final = before.playback_target(), after.playback_target()
+    old, new = target.route, final.route
+    expected = before.clock_observation
+    if (final.generation != target.generation or final.pci != target.pci or final.alsa != target.alsa
+            or new.device_id != old.device_id or new.device_serial != old.device_serial
+            or new.profile != old.alternate_profile or new.profile_name != old.alternate_profile_name
+            or new.serial == old.serial or after.core_generation != before.core_generation
+            or after.clock_observation != expected or after.rate_policy != before.rate_policy
+            or after.session.graph_clock != before.session.graph_clock):
+        raise WriteRefused(RATE_PREVIEW_CHANGED)
+    owner = rates.confirmed_owner(before.clock_owner, target, expected, before.session.graph_clock)
+    writer = CURRENT.get()
+    if owner and writer.clock_owner in (None, owner):
+        writer.clock_owner = replace(owner, target=final)
+        return replace(after, clock_owner=writer.clock_owner)
+    return after
+
+
+def prepare_mode_clock(snapshot, mode, approved, *, observe, wait_rate, report):
+    """Prepare the approved clock before a profile or processing change."""
+    target, expected = approved.target, snapshot.clock_observation
+    plan = approved.plan
+    writer = CURRENT.get()
+    check_clock(target, snapshot, expected)
+    if snapshot.clock_owner and writer.clock_owner != snapshot.clock_owner:
+        raise WriteRefused(RATE_PREVIEW_CHANGED)
+    if plan != expected[1]:
+        def validate():
+            fresh = observe()
+            if clock_consent(fresh, mode=mode) != approved:
+                raise WriteRefused(RATE_PREVIEW_CHANGED)
+            check_clock(target, fresh, expected)
+
+        expected = write_clock_key(target, expected, "rate", plan.rate, validate)
+        session_quantum = bool(snapshot.clock_owner and snapshot.clock_owner.session_quantum)
+        writer.clock_owner = (rates.ClockOwnership(target, expected, session_quantum=session_quantum)
+                              if not approved.replace_forcing and plan != rates.RatePlan(0, 0) else None)
+    if mode == "Direct":
+        return observe(), expected, None
+    fresh, error = wait_rate(target, expected, plan, mode=requested_processing(snapshot.card),
+                             active=bool(snapshot.card.pcm or snapshot.session.playback_active), report=report,
+                             reopening=snapshot if uses_pcm1(snapshot) else None)
+    if error and error != RATE_AWAITING_PCM:
+        return fresh, expected, error
+    renewed = clock_consent(fresh, mode=mode)
+    if (fresh.clock_observation != expected or fresh.core_generation != snapshot.core_generation
+            or fresh.rate_policy != snapshot.rate_policy or not renewed or renewed.plan != plan
+            or requested_processing(fresh.card) != requested_processing(snapshot.card)
+            or fresh.card.dsp_rates != snapshot.card.dsp_rates
+            or fresh.card.module_srcversion != snapshot.card.module_srcversion
+            or fresh.card.module_build_id != snapshot.card.module_build_id
+            or fresh.card.driver != snapshot.card.driver
+            or replace(fresh.session.graph_clock, forced_rate=snapshot.session.graph_clock.forced_rate)
+            != snapshot.session.graph_clock
+            or rate_stream_identity(fresh) != rate_stream_identity(snapshot)
+            or (target.model == "zxr" and zxr_rate_context(fresh) != zxr_rate_context(snapshot))
+            or (target.model == "ae9" and ae9_format_context(fresh) != ae9_format_context(snapshot))):
+        raise WriteRefused(RATE_PREVIEW_CHANGED)
+    return fresh, expected, None
+
+
+def change_quantum(target, quantum, approved, *, observe):
+    """A session-only quantum change never submits a frequency or a profile command."""
+    snapshot = observe()
+    writer = CURRENT.get()
+    if (not writer or not approved or target != approved.target
+            or approved != clock_consent(snapshot, quantum=quantum)):
+        return snapshot, RATE_PREVIEW_CHANGED
+    expected = snapshot.clock_observation
+    if expected[1] == approved.plan:
+        return snapshot, None
+
+    def validate():
+        fresh = observe()
+        if approved != clock_consent(fresh, quantum=quantum):
+            raise WriteRefused(RATE_PREVIEW_CHANGED)
+        check_clock(target, fresh, expected)
+
+    try:
+        confirmed = write_clock_key(target, expected, "quantum", quantum, validate)
+        owner = snapshot.clock_owner
+        # A retained external frequency is never acquired along with the quantum.
+        writer.clock_owner = (rates.ClockOwnership(target, confirmed, session_quantum=True)
+                              if (owner or not expected[1].rate) and confirmed[1] != rates.RatePlan(0, 0) else None)
+        fresh = observe()
+        check_clock(target, fresh, confirmed)
+        if fresh.clock_observation != confirmed or not clock_consent(fresh, quantum=quantum):
+            raise WriteRefused(RATE_PREVIEW_CHANGED)
+        return fresh, None
+    except WriteRefused as error:
+        fresh = observe()
+        retain_confirmed_clock(target, fresh)
+        return fresh, tr("Adjustment interrupted; settings may have been partially applied. {error} {clock}").format(
+            error=error, clock=observed_clock_text(fresh))
+
+
 def apply_rate_plan(target, snapshot, expected, plan, *, mode, auto_before_limit=None,
-                    approved_plan=None, observe, wait_rate):
+                    approved_plan=None, keep_unowned=False, observe, wait_rate):
     writer = CURRENT.get()
     clock = snapshot.session.graph_clock
     # Increase the buffer before an upward high-rate switch; release it after
@@ -221,7 +519,9 @@ def apply_rate_plan(target, snapshot, expected, plan, *, mode, auto_before_limit
     keys = (("quantum", "rate") if not wait_before_shrink and plan.quantum > expected[1].quantum
             else ("rate", "quantum"))
     initial = expected
-    one_time = approved_plan and approved_plan.replace_forcing
+    owner = rates.confirmed_owner(writer.clock_owner, target, expected, clock)
+    session_quantum = bool(owner and owner.session_quantum and plan.quantum == expected[1].quantum)
+    one_time = keep_unowned or (approved_plan and approved_plan.replace_forcing)
     preparing = approved_plan and approved_plan.prepare_speaker_layout
 
     def validate():
@@ -241,8 +541,7 @@ def apply_rate_plan(target, snapshot, expected, plan, *, mode, auto_before_limit
                 # Check that the original decision still applies to the remaining key.
                 refreshed, _ = rate_request_plan(fresh, approved_plan.preference, owner=snapshot.clock_owner)
                 compatible = refreshed == plan and (
-                    {app.serial for app in rate_streams(fresh)}
-                    == {app.serial for app in rate_streams(snapshot)}
+                    rate_stream_identity(fresh) == rate_stream_identity(snapshot)
                 )
             if target.model == "ae9" and expected != initial:
                 compatible = compatible and ae9_format_context(fresh) == ae9_format_context(snapshot)
@@ -272,33 +571,58 @@ def apply_rate_plan(target, snapshot, expected, plan, *, mode, auto_before_limit
                                    allow_release=preparing)
             if pending and pending != RATE_AWAITING_PCM:
                 raise WriteRefused(pending)
-        observed = writer.write_clock(target, expected, key, value, validate=validate)
-        wanted = replace(expected[1], **{key: value})
-        if observed != (expected[0] + 1, wanted):
-            raise WriteRefused(tr("Clock write unconfirmed or changed concurrently."))
-        expected = observed
+        expected = write_clock_key(target, expected, key, value, validate)
         if one_time:
             # A property that we did not write may still belong to another client.
             continue
         # A confirmed first write remains identifiable if the next is refused
         # without an intervening change. It is never rolled back here.
-        writer.clock_owner = rates.ClockOwnership(target, expected, auto_before_limit)
+        writer.clock_owner = rates.ClockOwnership(target, expected, auto_before_limit, session_quantum)
     if one_time:
         return expected
-    writer.clock_owner = (rates.ClockOwnership(target, expected, auto_before_limit)
+    writer.clock_owner = (rates.ClockOwnership(target, expected, auto_before_limit, session_quantum)
                           if plan != rates.RatePlan(0, 0) else None)
     return expected
 
 
-def wait_rate(target, expected, plan, *, mode, active, report, allow_release=False, observe):
+def _reopening_pcm1(before, fresh, target, expected):
+    """Only wait for a PCM mismatch on the very same route. Never write on this observation."""
+    card, session = fresh.card, fresh.session
+    if (not card or not session or not session.graph_clock or fresh.simulated
+            or fresh.generation != before.generation or fresh.core_generation != before.core_generation
+            or fresh.rate_policy != before.rate_policy or card.driver != before.card.driver
+            or rate_card_key(card) != rate_card_key(before.card)
+            or card.module_srcversion != before.card.module_srcversion
+            or card.module_build_id != before.card.module_build_id
+            or session.playback_route != target.route or session.analog_pcm != "1"
+            or session.analog_node != target.route.node_id or session.default_output != "analogique"
+            or session.zxr_device != before.session.zxr_device
+            or session.default_sink != before.session.default_sink
+            or session.configured_sinks != before.session.configured_sinks
+            or not session.wireplumber_seen or session.channels != 2
+            or (card.alsa, card.pci) != (target.alsa, target.pci)
+            or card.requested_output != before.card.requested_output or requested_processing(card) != "Direct"
+            or (card.pcm and card.pcm_endpoint != "pcm1p")
+            or (fresh.clock_observation and fresh.clock_observation != expected)
+            or session.graph_clock != replace(before.session.graph_clock, forced_rate=expected[1].rate)):
+        return False
+    return CURRENT.get().read_clock(target) == expected
+
+
+def wait_rate(target, expected, plan, *, mode, active, report, allow_release=False, reopening=None, observe):
     deadline = time.monotonic() + 4
     while True:
         snapshot = observe()
+        if reopening and not snapshot.playback_target() and _reopening_pcm1(reopening, snapshot, target, expected):
+            if time.monotonic() >= deadline:
+                return snapshot, RATE_PCM_INCOMPLETE + " " + tr("unavailable") + "."
+            time.sleep(.15)
+            continue
         check_clock(target, snapshot, expected)
         card, session = snapshot.card, snapshot.session
         direct = target.model == "zxr" and mode == "Direct" and uses_pcm1(snapshot)
         if target.model == "zxr":
-            port_matches = zxr_direct_clock_ready(snapshot) if direct else card.requested_output == target.route.output
+            port_matches = direct or card.requested_output == target.route.output
             if requested_processing(card) != mode or not port_matches:
                 raise WriteRefused(tr("The ZxR mode or port changed during adjustment."))
         elif not rate_mode_matches(snapshot, mode):
@@ -312,7 +636,7 @@ def wait_rate(target, expected, plan, *, mode, active, report, allow_release=Fal
                     path_ready = bool(snapshot.ae9_playback_pcm() and frequency == session.node_rate)
                 elif target.model == "zxr":
                     # The PCM confirms the negotiated rate, never the converter.
-                    path_ready = direct or zxr_rate_ready(snapshot)
+                    path_ready = zxr_direct_clock_ready(snapshot) if direct else zxr_rate_ready(snapshot)
                 else:
                     path = ae7_reported_path(card)
                     path_ready = path == "Direct" if mode == "Direct" else path in ("DSP", "DSP · SBX actif")
@@ -337,12 +661,27 @@ def rate_streams(snapshot):
     return tuple(app for app in session.applications if app.sink_nodes == (target.route.node_id,))
 
 
+def rate_stream_identity(snapshot):
+    return frozenset((app.serial, app.rate, app.sink_nodes) for app in rate_streams(snapshot))
+
+
 def rate_request_plan(snapshot, preference, *, owner):
     """Immediate clock settings and the settings to restore after a temporary Auto limit."""
     mode = requested_processing(snapshot.card)
     policy = preference if preference.rate is not None else rates.Preference(0)
     card, session = snapshot.card, snapshot.session
     zxr = card and card.key == "zxr"
+    if preference.rate == 0 and mode in ("DSP", "SBX") and snapshot.clock_observation:
+        action = clock_consent(snapshot, mode=mode)
+        if action:
+            quantum = action.plan.quantum
+            if preference.quantum and not (owner and owner.session_quantum):
+                quantum = preference.quantum
+            if rates.quantum_allowed(session.graph_clock, quantum):
+                return replace(action.plan, quantum=quantum), None
+            return None, None
+        if not zxr or snapshot.core_generation is not None:
+            return None, None
     if zxr and preference.rate == 0 and mode in ("DSP", "SBX") and session and session.graph_clock:
         layout_limit = zxr_card.automatic_layout_limit(card, session.graph_clock)
         if layout_limit:
@@ -376,7 +715,7 @@ def zxr_rate_context(snapshot):
             card.settings.get("sbx_master"), card.settings.get("speakers"),
             card.module_srcversion, card.module_build_id, card.requested_output, snapshot.rate_policy,
             snapshot.generation, snapshot.core_generation, session.channels if session else None,
-            frozenset((app.serial, app.rate) for app in rate_streams(snapshot)),
+            rate_stream_identity(snapshot),
             frozenset(session.zxr_linked_streams) if session else frozenset())
 
 
@@ -410,10 +749,8 @@ def zxr_speaker_layout_preparation(snapshot, quantum):
     return plan, None
 
 
-def rate_consent(snapshot, preference, *, prepare_speaker_layout=False):
+def rate_context(snapshot, owner):
     card, session = snapshot.card, snapshot.session
-    owner = rates.confirmed_owner(snapshot.clock_owner, snapshot.playback_target(),
-                                  snapshot.clock_observation, session.graph_clock if session else None)
     context = (
         rate_card_key(card), requested_processing(card),
         (card.processing, card.pcm, card.pcm_confirmed, card.dsp_rates) if card else None,
@@ -426,6 +763,15 @@ def rate_consent(snapshot, preference, *, prepare_speaker_layout=False):
     if card and card.key == "zxr":
         context += (zxr_rate_context(snapshot), card.pcm_started, card.pcm_format, card.pcm_endpoint,
                     (session.graph_rate, session.node_rate, session.playback_active) if session else None)
+    return context
+
+
+def rate_consent(snapshot, preference, *, prepare_speaker_layout=False):
+    card, session = snapshot.card, snapshot.session
+    owner = rates.confirmed_owner(snapshot.clock_owner, snapshot.playback_target(),
+                                  snapshot.clock_observation, session.graph_clock if session else None)
+    context = rate_context(snapshot, owner)
+    if card and card.key == "zxr":
         if prepare_speaker_layout:
             plan, _ = zxr_speaker_layout_preparation(snapshot, preference.quantum)
             replace_forcing = bool(plan and not owner and snapshot.clock_observation[1] != rates.RatePlan(0, 0))
@@ -523,7 +869,7 @@ def change_zxr_rate(snapshot, target, preference, approved, restoring, report, *
                     return fresh, message or tr("Compatible rate read back. Choose the speaker layout now.")
                 if replace_forcing:
                     return fresh, message or tr("One-time override confirmed. Persistent authorizations are unchanged.")
-                if restoring:
+                if restoring or owner and owner.session_quantum and not revoking:
                     return fresh, message
         if writer.closing.is_set():
             raise WriteRefused(tr("Closing."))

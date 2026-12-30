@@ -2,6 +2,7 @@
 """Mixer presentation and shared stream rows. The window owns the observations,
 commands, meter readers and bindings; these functions assemble their widgets.
 """
+from collections import Counter
 import math
 
 import gi
@@ -75,17 +76,19 @@ def render_applications(self, snapshot, *, capture=False, panel, stat, applicati
         else:
             applications.append(label(text if snapshot.session else tr("PipeWire session unavailable"), "ob-subtle"))
         return applications
+    title_counts = Counter(entry.title for entry in entries)
+    stream_counts = Counter((entry.title, entry.media_name, entry.rate, entry.destination)
+                            for entry in entries)
     rows = []
     for index, entry in enumerate(entries):
         identity = box(H, 8)
         identity.append(application_image(entry, 28))
         detail = (tr("Source · {rate}").format(rate=rate_text(entry.rate))
                   if entry.rate else tr("Unknown sample rate") if optical else tr("Sample rate not observed"))
-        repeated = sum(item.title == entry.title for item in entries) > 1
+        repeated = title_counts[entry.title] > 1
         if entry.media_name and entry.media_name != entry.title and repeated:
             detail = f"{entry.media_name} · {detail}"
-        if sum((item.title, item.media_name, item.rate, item.destination) ==
-               (entry.title, entry.media_name, entry.rate, entry.destination) for item in entries) > 1:
+        if stream_counts[entry.title, entry.media_name, entry.rate, entry.destination] > 1:
             detail = tr("Stream {number} · {description}").format(number=index + 1, description=detail)
         identity.append(stat(entry.title, detail, translate_title=False))
         destination = (tr("Destination unconfirmed")
@@ -127,7 +130,7 @@ def render_applications(self, snapshot, *, capture=False, panel, stat, applicati
         self.level_slider(knobs, tr("Application volume"), 0, entry.percent,
                           lambda snap, lookup=current, supported=bool(entry.volumes) and (capture or entry.muted is not None):
                               bool(supported and lookup(snap)),
-                          submit, focus_id=f"flux-volume-{serial}",
+                          submit, focus_id=f"flux-volume-{serial}", stream_target=entry.target,
                           accessible_name=f"{tr('Application volume')} · {context}",
                           mute=mute, read_disabled=True, read=lambda snap, lookup=observed:
                           stream.percent if (stream := lookup(snap)) else None)

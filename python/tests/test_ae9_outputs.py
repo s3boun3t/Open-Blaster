@@ -205,6 +205,95 @@ class Ae9OutputsTest(TestCase):
         self.writer.write_clock.assert_not_called()
         self.writer.write_alsa_bound.assert_not_called()
 
+    def test_ae9_session_quantum_before_rate_and_direct_release(self):
+        sample = self.format_sample()
+        target = sample.playback_target()
+        self.writer.clock_owner = None
+        self.writer.read_clock.return_value = sample.clock_observation
+        state = sample
+
+        def write(node, expected, key, value, *, validate):
+            nonlocal state
+            self.assertEqual((node, expected), (target, state.clock_observation))
+            validate()
+            plan = replace(expected[1], **{key: value})
+            clock = replace(state.session.graph_clock, **{f"forced_{key}": value})
+            self.writer.read_clock.return_value = (expected[0] + 1, plan)
+            state = replace(state, session=replace(state.session, graph_clock=clock),
+                            clock_observation=self.writer.read_clock.return_value)
+            return state.clock_observation
+
+        def observe():
+            return replace(state, clock_owner=self.writer.clock_owner)
+
+        def switch(before, node, key, value, context):
+            nonlocal state
+            self.assertEqual((node, key, value), (target, "direct", True))
+            state = replace(before, card=replace(before.card, settings=dict(
+                before.card.settings, direct=replace(before.card.settings["direct"], value=True))))
+            return state, None
+
+        self.writer.write_clock.side_effect = write
+        with (patch.object(audio, "observe", side_effect=observe),
+              patch.object(audio, "change_ae9_scalar", side_effect=switch)):
+            after, error = audio.change_quantum(target, 256, audio.clock_consent(sample, quantum=256))
+            self.assertIsNone(error)
+            self.assertIsNotNone(after.clock_owner)
+            pref = audio.rates.Preference(96000)
+            consent = audio.rate_consent(after, pref)
+            self.assertEqual(consent.plan, audio.rates.RatePlan(96000, 256))
+            after, error = audio.change_playback_rate(target, pref, approved_plan=consent)
+            self.assertEqual(error, audio.RATE_AWAITING_PCM)
+            after, error = audio.change_processing(target, "Direct", approved_mode=audio.clock_consent(after, mode="Direct"),
+                                                    mint_expected=audio.ae9_processing_basis(after, "Direct"))
+            self.assertEqual(error, audio.RATE_AWAITING_PCM)
+            self.assertEqual(after.clock_observation[1], audio.rates.RatePlan(0, 256))
+        self.assertEqual([call.args[2:4] for call in self.writer.write_clock.call_args_list],
+                         [("quantum", 256), ("rate", 96000), ("rate", 0)])
+
+    def test_confirmed_ae9_clock_is_bound_to_mode_graph_and_pcm(self):
+        before = self.format_sample(True)
+        clock = replace(before.session.graph_clock, forced_rate=192000, forced_quantum=256)
+        before = replace(before, session=replace(before.session, graph_clock=clock),
+                         clock_observation=(4, audio.rates.RatePlan(192000, 256)))
+        target = before.playback_target()
+        approved = audio.clock_consent(before, mode="DSP")
+        self.assertEqual(approved.plan, audio.rates.RatePlan(96000, 256))
+        self.assertIn("DSP", audio.processing_choices(before))
+        self.assertNotIn(False, audio.choices_for(before, "direct"))
+        for allowed, expected in (((48000,), 48000), ((44100, 192000), None)):
+            candidate = replace(before, session=replace(before.session, graph_clock=replace(
+                clock, allowed_rates=allowed)))
+            consent = audio.clock_consent(candidate, mode="DSP")
+            self.assertEqual(consent.plan.rate if consent else None, expected)
+        low = replace(before, card=replace(before.card, ae9_rates=(48000,)))
+        self.assertEqual(audio.clock_consent(low, mode="DSP").plan.rate, 48000)
+        self.assertEqual(audio.clock_consent(before, quantum=1024).plan, audio.rates.RatePlan(192000, 1024))
+        self.assertIsNone(audio.clock_consent(before, quantum=4096))
+        self.writer.clock_owner = None
+        self.writer.read_clock.return_value = before.clock_observation
+        prepared = replace(before, session=replace(before.session, graph_clock=replace(clock, forced_rate=96000)),
+                           clock_observation=(5, approved.plan))
+        after = replace(prepared, card=replace(prepared.card, settings=dict(
+            prepared.card.settings, direct=replace(prepared.card.settings["direct"], value=False))))
+
+        def write(node, expected, key, value, *, validate):
+            self.assertEqual((node, expected, key, value), (target, before.clock_observation, "rate", 96000))
+            validate()
+            self.writer.read_clock.return_value = prepared.clock_observation
+            return prepared.clock_observation
+
+        self.writer.write_clock.side_effect = write
+        with (patch.object(audio, "observe", side_effect=[before, before, prepared, prepared, after]),
+              patch.object(audio, "change_ae9_scalar", return_value=(after, None)) as switch):
+            result, error = audio.change_processing(target, "DSP", approved_mode=approved,
+                                                    mint_expected=audio.ae9_processing_basis(before, "DSP"))
+        self.assertEqual(result, after)
+        self.assertEqual(error, audio.RATE_AWAITING_PCM)
+        switch.assert_called_once_with(prepared, target, "direct", False, audio.ae9_format_basis(prepared))
+        self.assertIsNone(self.writer.clock_owner)
+        self.writer.write_clock.assert_called_once()
+
     def test_external_clock_profile_and_pending_dsp(self):
         sample = self.format_sample(True)
         phones = with_route(sample, self.phones, "Casque")

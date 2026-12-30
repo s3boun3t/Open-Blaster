@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 
 from expected_text import localized
 import audio
-from overview import Gtk, Overview
+from overview import Gtk, Overview, playback_pcm_rate
+from test_widget_lifetime import descendants
 from rate_preferences import Preference, RatePlan
 import test_rate_transitions
 
@@ -166,6 +167,48 @@ class PersistentConsentTest(unittest.TestCase):
         dialog.choose_finish.return_value = choice
         dialog.choose.call_args.args[2](dialog, None)
 
+    def test_routing_checkbox_requires_confirmation_and_fresh_policy(self):
+        view = self.view
+        policy = audio.zxr_routing.RoutingPolicy(available=True)
+        sample = replace(self.sample, zxr_routing=policy)
+        view.render(sample)
+        view.render(replace(sample))
+        check, = [w for w in descendants(view.grid) if w.get_name() == "audio-control-zxr-routing"]
+        self.assertTrue(check.is_sensitive())
+        self.assertFalse(check.get_active())
+        check.set_active(True)
+        self.assertFalse(check.get_active())
+        self.choose(0)
+        view.queue_request.assert_not_called()
+        check.set_active(True)
+        self.choose(1)
+        view.queue_request.assert_called_once_with(view.ready_target, routing=policy, enabled=True)
+        view.queue_request.reset_mock()
+        saved = replace(policy, enabled=True)
+        view.render(replace(sample, zxr_routing=saved))
+        self.assertTrue(check.get_active())
+        check.set_active(False)
+        self.assertTrue(check.get_active())
+        view.render(replace(sample, zxr_routing=replace(saved, revision=(1, 2))))
+        self.choose(1)
+        view.queue_request.assert_not_called()
+        check.set_active(False)
+        self.choose(1)
+        view.queue_request.assert_called_once_with(view.ready_target, routing=view.snapshot.zxr_routing, enabled=False)
+        view.render(replace(sample, zxr_routing=audio.zxr_routing.RoutingPolicy(conflict=True)))
+        self.assertFalse(check.is_sensitive())
+        current = replace(sample, zxr_routing=replace(saved, available=False),
+                          session=replace(sample.session, wireplumber_version="0.5.13"))
+        view.render(current)
+        view.render(replace(current))
+        check, = [w for w in descendants(view.grid) if w.get_name() == "audio-control-zxr-routing"]
+        self.assertTrue(check.is_sensitive())
+        self.assertEqual(check.get_next_sibling().get_label(), localized(
+            "Prise en compte au prochain démarrage de WirePlumber.", "Applies at the next WirePlumber start."))
+        view.render(replace(current, zxr_routing=replace(saved, outdated=True)))
+        self.assertEqual(check.get_next_sibling().get_label(), localized(
+            "Ancienne règle détectée. Décochez pour la retirer.", "Previous rule found. Uncheck to remove it."))
+
     def test_speakers_192_automatic_offers_temporary_preparation_beside_layout(self):
         view = self.view
         sample = self.sample
@@ -279,6 +322,36 @@ class PersistentConsentTest(unittest.TestCase):
             else:
                 view.queue_request.assert_not_called()
 
+    def test_quantum_origin_requires_a_current_owner_and_nominal_is_not_a_measurement(self):
+        self.assertEqual(audio.requested_processing(self.sample.card), "DSP")
+        clock = replace(self.sample.session.graph_clock, quantum=128)
+        nominal = localized("Quantum nominal PipeWire · 128", "PipeWire nominal quantum · 128")
+        cases = (
+            (96000, 0, localized("Fréquence réglée par Open Blaster", "Sample rate set by Open Blaster"),
+             localized("Fréquence · origine non confirmée", "Sample rate · origin unconfirmed")),
+            (0, 512, localized("Quantum réglé par Open Blaster", "Quantum set by Open Blaster"),
+             localized("Quantum · origine non confirmée", "Quantum · origin unconfirmed")),
+            (96000, 512, localized("Fréquence et quantum réglés par Open Blaster", "Sample rate and quantum set by Open Blaster"),
+             localized("Fréquence et quantum · origine non confirmée", "Sample rate and quantum · origin unconfirmed")),
+        )
+        for rate, quantum, confirmed, unknown in cases:
+            with self.subTest(rate=rate, quantum=quantum):
+                forced = replace(clock, forced_rate=rate, forced_quantum=quantum)
+                sample = replace(self.sample, session=replace(self.sample.session, graph_clock=forced),
+                                 clock_observation=(7, RatePlan(rate, quantum)))
+                owner = audio.rates.ClockOwnership(sample.playback_target(), sample.clock_observation)
+                owned = replace(sample, clock_owner=owner)
+                stale = replace(owned, clock_observation=(8, sample.clock_observation[1]))
+                heading = (localized("Quantum forcé · 512 trames", "Forced quantum · 512 frames")
+                           if quantum else localized("Aucun quantum forcé", "No forced quantum"))
+                for snap, origin in ((sample, unknown), (owned, confirmed), (stale, unknown)):
+                    lines = self.view.quantum_readback(snap).splitlines()
+                    self.assertEqual(lines, [heading, nominal, origin])
+                    self.assertEqual(self.view.rate_summary(snap).splitlines()[:3], lines)
+        auto = replace(self.sample, session=replace(self.sample.session, graph_clock=clock))
+        self.assertEqual(self.view.quantum_readback(auto).splitlines(),
+                         [localized("Aucun quantum forcé", "No forced quantum"), nominal])
+
     def test_summary_separates_requested_quantum_and_192_khz_readback(self):
         view = self.view
         pref = Preference(0, 128, True)
@@ -292,9 +365,11 @@ class PersistentConsentTest(unittest.TestCase):
                     zxr_linked_streams=(44,), graph_clock=clock), clock_observation=(9, RatePlan(0, 1024)))
         view.rate_draft = s.rate_policy, pref
         summary = view.zxr_rate_summary(s)
-        for expected in (localized("Demandé · Automatique · quantum 128", "Requested · Automatic · quantum 128"), localized("quantum forcé 1024", "quantum forced 1024"), localized("PCM relu · 192 kHz", "PCM read back · 192 kHz"),
+        self.assertEqual(playback_pcm_rate(s), "192 kHz")
+        self.assertEqual(summary.splitlines()[0], localized("Quantum forcé · 1024 trames", "Forced quantum · 1024 frames"))
+        for expected in (localized("Demandé · Automatique · quantum 128", "Requested · Automatic · quantum 128"),
                          localized("Quantum nominal PipeWire · 256", "PipeWire nominal quantum · 256"), localized("grésillements ou des coupures", "crackling or dropouts"),
-                         localized("Remplacement ponctuel à confirmer · 0 Hz · quantum 128", "One-time override needs confirmation · 0 Hz · quantum 128")):
+                         localized("Remplacement ponctuel à confirmer · 96000 Hz · quantum 128", "One-time override needs confirmation · 96000 Hz · quantum 128")):
             self.assertIn(expected, summary)
         view.render(s)
         view.render(replace(s))
@@ -303,6 +378,142 @@ class PersistentConsentTest(unittest.TestCase):
         self.assertIn(localized("grésillements ou des coupures", "crackling or dropouts"), self.dialog.call_args.kwargs["detail"])
         self.choose(1)
         self.assertTrue(view.queue_request.call_args.kwargs["replace_forcing"])
+
+    def test_auto_readback_follows_pcm_without_assuming_the_source_rate(self):
+        view = self.view
+        sample = self.sample
+        card = replace(sample.card, pcm=(96000, 2), pcm_endpoint="pcm0p", pcm_confirmed=True)
+        session = sample.session
+        stream = audio.PlaybackApplication("Plex", session.analog_sink, 44100, None,
+                                           sink_nodes=(session.analog_node,), running=True)
+        session = replace(session, applications=(stream,), playback_active=True, node_rate=96000)
+        playing = replace(sample, card=card, session=session)
+        view.render(playing)
+        view.render(replace(playing))
+
+        def reading(name):
+            return next(w for w in descendants(view.grid) if w.get_name() == name).get_last_child().get_label()
+
+        self.assertEqual(reading("playback-clock-readback"), localized("Auto · Aucun forçage", "Auto · No forced rate"))
+        self.assertEqual(reading("playback-pcm-readback"), "96 kHz")
+        comparison = view.path_status.get_next_sibling()
+        self.assertEqual(comparison.get_label(), localized("44,1 → 96 kHz", "44.1 → 96 kHz"))
+        self.assertIn("PCM 96 kHz", comparison.get_tooltip_text())
+        self.assertTrue(view.auto_rate_note(playing))
+        view.render(replace(playing, card=replace(card, pcm_confirmed=False)))
+        self.assertEqual(reading("playback-pcm-readback"), localized("PCM non confirmé", "PCM unconfirmed"))
+        self.assertEqual(view.path_diagram.stages[2].rate.get_label(), "? kHz")
+        self.assertEqual(view.path_status.get_next_sibling().get_label(), "")
+        idle = replace(playing, card=replace(card, pcm=None, pcm_released=True),
+                       session=replace(session, applications=(), playback_active=False, node_rate=None))
+        view.render(idle)
+        self.assertEqual(reading("playback-pcm-readback"), localized("PCM au repos", "PCM idle"))
+        self.assertFalse(view.auto_rate_note(idle))
+        resumed = replace(playing, card=replace(card, pcm=(44100, 2)),
+                          session=replace(session, node_rate=44100))
+        view.render(resumed)
+        self.assertEqual(reading("playback-pcm-readback"), localized("44,1 kHz", "44.1 kHz"))
+        self.assertEqual(view.path_status.get_next_sibling().get_label(), "")
+        view.render(replace(resumed, session=replace(resumed.session, graph_clock=None)))
+        self.assertEqual(view.path_diagram.titles[1].get_label(), "PipeWire")
+        self.assertNotIn("Auto", reading("playback-clock-readback"))
+        view.queue_request.assert_not_called()
+
+    def test_auto_restores_authorized_surround_limit_on_return_to_pcm0(self):
+        view = self.view
+        pref = Preference(0, 256, True)
+        sample = self.sample
+        speakers = audio.Setting("2.1", ("2.0", "2.1", "5.1"), True)
+        card = replace(sample.card, settings=sample.card.settings | {"speakers": speakers},
+                       pcm_confirmed=True, pcm_released=True)
+        surround = replace(sample, card=card)
+        plan = RatePlan(96000, 256)
+        self.assertEqual(audio.rate_consent(surround, pref).plan, plan)
+        audio.rates.commit_policy(sample.rate_policy, pref, audio.zxr_rate_scope(surround, plan))
+        surround = replace(surround, rate_policy=audio.rates.policy_for(self.key))
+        direct = replace(surround, session=replace(surround.session, analog_pcm="1"))
+        active = replace(surround, card=replace(card, pcm=(48000, 2), pcm_released=False,
+                          pcm_endpoint="pcm0p", pcm_started="1.2", pcm_format="S32_LE"),
+                         session=replace(surround.session, playback_active=True, node_rate=48000,
+                                         zxr_linked_streams=(44,)))
+        for snapshot in (direct, active, replace(active)):
+            view.render(snapshot)
+            view.render(replace(snapshot))
+            view.restore_zxr_rate(view.snapshot)
+        view.queue_request.assert_called_once()
+        self.assertEqual(view.queue_request.call_args.kwargs["approved_plan"].plan, plan)
+        self.assertTrue(view.queue_request.call_args.kwargs["restoring"])
+        self.dialog.assert_not_called()
+        view.queue_request.reset_mock()
+        view.restore_zxr_rate(view.snapshot)
+        view.queue_request.assert_not_called()
+        stereo = replace(surround, card=replace(card, settings=card.settings | {
+            "speakers": replace(speakers, value="2.0")}))
+        for snapshot in (stereo, active, replace(active)):
+            view.render(snapshot)
+            view.render(replace(snapshot))
+            view.restore_zxr_rate(view.snapshot)
+        view.queue_request.assert_called_once()
+        self.assertEqual(view.queue_request.call_args.kwargs["approved_plan"].plan, plan)
+
+    def test_auto_surround_does_not_restore_another_grant_or_replace_an_external_clock(self):
+        view = self.view
+        pref = Preference(0, 256, True)
+        sample = self.sample
+        speakers = audio.Setting("2.1", ("2.0", "2.1"), True)
+        card = replace(sample.card, settings=sample.card.settings | {"speakers": speakers},
+                       pcm_confirmed=True, pcm_released=True)
+        surround = replace(sample, card=card)
+        audio.rates.commit_policy(sample.rate_policy, pref, audio.zxr_rate_scope(surround, RatePlan(0, 256)))
+        denied = replace(surround, rate_policy=audio.rates.policy_for(self.key))
+        view.render(denied)
+        view.render(replace(denied))
+        view.restore_zxr_rate(view.snapshot)
+        view.queue_request.assert_not_called()
+        self.assertIn(localized("à confirmer", "needs confirmation"), view.rate_summary(denied))
+        self.assertIn(localized("Autorisation à renouveler", "Authorization needs renewal"),
+                      view.rate_summary(denied))
+        automatic = next(w for w in descendants(view.grid) if w.get_name() == "audio-control-rate-auto")
+        automatic.emit("clicked")
+        self.assertIn("96000", self.dialog.call_args.kwargs["detail"])
+        view.queue_request.assert_not_called()
+        self.choose(0)
+        self.assertIsNone(view.rate_draft)
+        view.queue_request.assert_not_called()
+        automatic = next(w for w in descendants(view.grid) if w.get_name() == "audio-control-rate-auto")
+        automatic.emit("clicked")
+        self.choose(1)
+        self.assertEqual(view.queue_request.call_args.kwargs["approved_plan"].plan, RatePlan(96000, 256))
+        view.queue_request.reset_mock()
+        audio.rates.commit_policy(denied.rate_policy, pref, audio.zxr_rate_scope(surround, RatePlan(96000, 256)))
+        allowed = replace(surround, rate_policy=audio.rates.policy_for(self.key), core_generation=8)
+        clock = replace(allowed.session.graph_clock, forced_quantum=256)
+        external = replace(allowed, session=replace(allowed.session, graph_clock=clock),
+                           clock_observation=(9, RatePlan(0, 256)))
+        for snapshot in (external, replace(allowed, clock_observation=(10, RatePlan(0, 0)))):
+            view.render(snapshot)
+            view.render(replace(snapshot))
+            view.restore_zxr_rate(view.snapshot)
+        view.queue_request.assert_not_called()
+
+    def test_selecting_auto_reuses_the_matching_grant_without_an_apply_click(self):
+        view = self.view
+        pref = Preference(0, 256, True)
+        sample = self.sample
+        speakers = audio.Setting("2.1", ("2.0", "2.1"), True)
+        sample = replace(sample, card=replace(sample.card, settings=sample.card.settings | {"speakers": speakers}))
+        plan = RatePlan(96000, 256)
+        audio.rates.commit_policy(sample.rate_policy, pref, audio.zxr_rate_scope(sample, plan))
+        sample = replace(sample, rate_policy=audio.rates.policy_for(self.key))
+        view.render(sample)
+        view.render(replace(sample))
+        automatic = next(w for w in descendants(view.grid) if w.get_name() == "audio-control-rate-auto")
+        automatic.emit("clicked")
+        self.dialog.assert_not_called()
+        view.queue_request.assert_called_once()
+        self.assertEqual(view.queue_request.call_args.kwargs["approved_plan"].plan, plan)
+        self.assertTrue(view.queue_request.call_args.kwargs["restoring"])
+        self.assertIsNone(view.rate_draft)
 
     def test_application_restart_and_new_core_consume_only_one_attempt_each(self):
         view = self.view

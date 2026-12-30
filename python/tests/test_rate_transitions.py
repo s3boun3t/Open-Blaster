@@ -120,6 +120,166 @@ class RateTransitionTest(unittest.TestCase):
               patch.object(audio.time, "monotonic", side_effect=lambda: next(elapsed))):
             return function(target, *args, **kwargs)
 
+    @staticmethod
+    def bind_clock(driver, writer):
+        observed = driver.observe
+
+        def observe():
+            sample = observed()
+            return replace(sample, clock_observation=writer.read_clock(sample.playback_target()),
+                           clock_owner=writer.clock_owner)
+
+        driver.observe = observe
+        return observe
+
+    def test_auto_processed_modes_on_all_qualified_layouts(self):
+        from test_rate_preferences import zxr
+        for mode in ("DSP", "SBX"):
+            for layout in ("2.0", "2.1", "5.1"):
+                with self.subTest(mode=mode, layout=layout):
+                    sample = zxr(mode)
+                    speaker = audio.Setting(layout, ("2.0", "2.1", "5.1"), True)
+                    card = replace(sample.card, settings=sample.card.settings | {"speakers": speaker})
+                    policy = rates.Policy(audio.rate_card_key(card), rates.Preference(), "",
+                                          rates.ZXR_DIRECT, False, "fixture")
+                    sample = replace(sample, card=card, core_generation=3, rate_policy=policy)
+                    self.assertEqual(audio.clock_consent(sample, mode=mode).plan, rates.RatePlan(96000, 0))
+                    self.assertEqual(audio.rate_consent(sample, rates.Preference(0)).plan, rates.RatePlan(96000, 0))
+                    limited = replace(sample, rate_policy=replace(policy, allowed=(48000, 192000)))
+                    self.assertEqual(audio.clock_consent(limited, mode=mode).plan, rates.RatePlan(48000, 0))
+                    for invalid in (replace(policy, allowed=(44100, 192000)), replace(policy, conflict=True)):
+                        self.assertIsNone(audio.clock_consent(replace(sample, rate_policy=invalid), mode=mode))
+                    for quantum in (256, 1024):
+                        self.assertEqual(audio.clock_consent(sample, quantum=quantum).plan, rates.RatePlan(0, quantum))
+
+    def test_session_quantum_then_frequency_retains_only_the_owned_quantum(self):
+        driver, writer = self.set_up_driver(96000)
+        observe = self.bind_clock(driver, writer)
+        approved = audio.clock_consent(observe(), quantum=256)
+        after, error = self.command(driver, audio.change_quantum, 256, approved)
+        self.assertIsNone(error)
+        self.assertIsNotNone(after.clock_owner)
+        self.assertEqual(after.clock_owner.observation, after.clock_observation)
+        for rate in (192000, 48000, 0):
+            pref = rates.Preference(rate)
+            consent = audio.rate_consent(after, pref)
+            self.assertEqual(consent.plan, rates.RatePlan(rate, 256))
+            after, error = self.command(driver, audio.change_playback_rate, pref, approved_plan=consent)
+            self.assertIsNone(error)
+            self.assertEqual(after.clock_observation[1], consent.plan)
+        self.assertEqual(writer.writes, [("quantum", 256), ("rate", 192000), ("rate", 48000), ("rate", 0)])
+
+    def test_mode_clock_ignores_only_display_changes_between_writes(self):
+        for field in ("title", "volumes", "serial", "rate", "sink_nodes"):
+            with self.subTest(field=field):
+                driver, writer = self.set_up_driver(192000)
+                observe = self.bind_clock(driver, writer)
+                approved = audio.clock_consent(observe(), mode="SBX")
+
+                def changed(*_):
+                    session = driver.sample.session
+                    app, = session.applications
+                    values = {"title": "New title", "volumes": (.25, .25), "serial": 123,
+                              "rate": 44100, "sink_nodes": (300,)}
+                    driver.sample = replace(driver.sample, session=replace(
+                        session, applications=(replace(app, **{field: values[field]}),)))
+
+                writer.after_write = changed
+                after, error = self.command(driver, audio.change_processing, "SBX", approved_mode=approved)
+                self.assertEqual(writer.writes, [("rate", 96000)])
+                if field in ("title", "volumes"):
+                    self.assertIsNone(error)
+                    self.assertEqual(audio.processing_mode(after.card), "SBX")
+                else:
+                    self.assertTrue(error)
+                    self.assertFalse(driver.commands)
+
+    def test_confirmed_ae7_modes_force_best_rate_and_release_without_touching_quantum(self):
+        for mode, expanded, allowed, rate in (
+                ("DSP", True, (48000, 96000, 192000), 96000),
+                ("SBX", True, (48000, 192000), 48000),
+                ("SBX", False, (48000, 96000, 192000), 48000)):
+            with self.subTest(mode=mode, expanded=expanded, allowed=allowed):
+                driver, writer = self.set_up_driver(192000)
+                if not expanded:
+                    driver.sample = replace(driver.sample, card=replace(driver.sample.card, dsp_rates=(48000,)))
+                clock = rates.GraphClock(0, 256, allowed)
+                driver.sample = replace(driver.sample, session=replace(driver.sample.session, graph_clock=clock))
+                observe = self.bind_clock(driver, writer)
+                approved = audio.clock_consent(observe(), mode=mode)
+                self.assertEqual(approved.plan, rates.RatePlan(rate, 256))
+                after, error = self.command(driver, audio.change_processing, mode, approved_mode=approved)
+                self.assertIsNone(error)
+                self.assertEqual(after.card.pcm, (rate, 2))
+                self.assertEqual(audio.processing_mode(after.card), mode)
+                self.assertEqual(writer.writes, [("rate", rate)])
+                self.assertIsNone(writer.clock_owner)
+                approved = audio.clock_consent(after, mode="Direct")
+                after, error = self.command(driver, audio.change_processing, "Direct", approved_mode=approved)
+                self.assertIsNone(error)
+                self.assertEqual(after.card.pcm, (192000, 2))
+                self.assertEqual(writer.writes, [("rate", rate), ("rate", 0)])
+                self.assertEqual(after.session.graph_clock.forced_quantum, 256)
+
+    def test_quantum_and_mode_preserve_exact_consent_during_concurrent_writes(self):
+        for mode, quantum in (("SBX", None), (None, 1024)):
+            with self.subTest(mode=mode, quantum=quantum):
+                driver, writer = self.set_up_driver(192000)
+                observe = self.bind_clock(driver, writer)
+                approved = audio.clock_consent(observe(), mode=mode, quantum=quantum)
+                writer.after_write = lambda *_: writer.set_clock("quantum", 512)
+                if mode:
+                    _, error = self.command(driver, audio.change_processing, mode, approved_mode=approved)
+                else:
+                    _, error = self.command(driver, audio.change_quantum, quantum, approved)
+                self.assertTrue(error)
+                self.assertEqual(writer.writes, [("rate", 96000)] if mode else [("quantum", 1024)])
+                self.assertFalse(driver.commands)
+                self.assertIsNone(writer.clock_owner)
+
+    def test_mode_clock_refuses_missing_intersection_stale_revision_and_unconfirmed_pcm(self):
+        driver, writer = self.set_up_driver(192000)
+        observe = self.bind_clock(driver, writer)
+        sample = observe()
+        clock = replace(sample.session.graph_clock, allowed_rates=(44100, 192000))
+        self.assertIsNone(audio.clock_consent(replace(sample, session=replace(sample.session, graph_clock=clock)),
+                                              mode="DSP"))
+        approved = audio.clock_consent(sample, mode="DSP")
+        writer.revision += 1
+        _, error = self.command(driver, audio.change_processing, "DSP", approved_mode=approved)
+        self.assertTrue(error)
+        self.assertFalse(writer.writes)
+        writer.negotiate = False
+        approved = audio.clock_consent(observe(), mode="DSP")
+        _, error = self.command(driver, audio.change_processing, "DSP", approved_mode=approved)
+        self.assertTrue(error.startswith(audio.RATE_PCM_INCOMPLETE))
+        self.assertEqual(writer.writes, [("rate", 96000)])
+        self.assertFalse(driver.commands)
+
+    def test_quantum_is_independent_of_rate_and_never_adopts_an_external_setting(self):
+        driver, writer = self.set_up_driver(192000)
+        observe = self.bind_clock(driver, writer)
+        writer.set_clock("rate", 192000)
+        writer.set_clock("quantum", 256)
+        approved = audio.clock_consent(observe(), quantum=1024)
+        self.assertEqual(approved.plan, rates.RatePlan(192000, 1024))
+        for value in (True, 17, -1):
+            self.assertIsNone(audio.clock_consent(observe(), quantum=value))
+        _, error = self.command(driver, audio.change_quantum, 512, approved)
+        self.assertTrue(error)
+        self.assertFalse(writer.writes)
+        after, error = self.command(driver, audio.change_quantum, 1024, approved)
+        self.assertIsNone(error)
+        self.assertEqual(after.clock_observation[1], approved.plan)
+        self.assertEqual(writer.writes, [("quantum", 1024)])
+        self.assertIsNone(writer.clock_owner)
+        approved = audio.clock_consent(after, quantum=256)
+        writer.revision += 1
+        _, error = self.command(driver, audio.change_quantum, 256, approved)
+        self.assertTrue(error)
+        self.assertEqual(writer.writes, [("quantum", 1024)])
+        self.assertFalse(driver.commands)
+
     def test_auto_releases_only_its_temporary_limit_after_return_to_direct(self):
         driver, writer = self.set_up_driver(192000)
         auto = rates.Preference(0)
@@ -250,6 +410,7 @@ class RateTransitionTest(unittest.TestCase):
     @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
     def test_footer_alone_changes_processing_and_ignores_a_rapid_second_request(self):
         driver, writer = self.set_up_driver(192000)
+        self.bind_clock(driver, writer)
         app = Gtk.Application(application_id="org.openblaster.TestRateTransitions",
                               flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.assertTrue(app.register())
@@ -276,13 +437,18 @@ class RateTransitionTest(unittest.TestCase):
             wait_until(lambda: window.ready_target is not None)
             window.rate_control_target = window.ready_target
             window.preferences = rates.update_card({}, audio.rate_card_key(window.snapshot.card), "rate", 0)
+            dialog = self.enterContext(patch.object(Gtk, "AlertDialog")).return_value
+            dialog.choose_finish.return_value = 1
             window.mode_buttons["SBX"].emit("clicked")
+            self.assertFalse(writer.writes)
+            dialog.choose.call_args.args[2](dialog, None)
             window.mode_buttons["Direct"].emit("clicked")
             wait_until(lambda: not window.writing and window.ready_target
                        and window.mode_buttons["SBX"].has_css_class("selected"))
             self.assertFalse(any(w.get_name() == "audio-control-processing" for w in descendants(window.grid)))
             self.assertEqual(driver.commands, [("direct", False), ("sbx_master", True)])
             window.mode_buttons["Direct"].emit("clicked")
+            dialog.choose.call_args.args[2](dialog, None)
             wait_until(lambda: not window.writing and window.mode_buttons["Direct"].has_css_class("selected"))
             self.assertEqual(audio.processing_mode(window.snapshot.card), "Direct")
             self.assertEqual(writer.writes, [("rate", 96000), ("rate", 0)])
@@ -322,6 +488,21 @@ class ZxrTransitionTest(unittest.TestCase):
         self.writer.set_clock("quantum", 1024)
         self.writer.writes.clear()
         return self.observe()
+
+    def test_live_quantum_does_not_expand_a_persistent_zxr_grant(self):
+        self.driver.sample = replace(self.driver.sample, core_generation=3)
+        before = self.observe()
+        target = before.playback_target()
+        after, error = audio.change_quantum(target, 256, audio.clock_consent(before, quantum=256))
+        self.assertIsNone(error)
+        preference = rates.Preference(96000, 0, True)
+        approved = audio.rate_consent(after, preference)
+        self.assertEqual(approved.plan, rates.RatePlan(96000, 256))
+        after, error = audio.change_playback_rate(target, preference, approved_plan=approved)
+        self.assertIsNone(error)
+        self.assertEqual(self.writer.writes, [("quantum", 256), ("rate", 96000)])
+        self.assertEqual(after.rate_policy, before.rate_policy)
+        self.assertTrue(after.clock_owner.session_quantum)
 
     def test_auto_at_192_lowers_only_the_explicit_quantum_of_an_unowned_clock(self):
         for quantum in (512, 256, 128):

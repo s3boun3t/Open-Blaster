@@ -40,6 +40,8 @@ def remember_mixer_balances(writer, snapshot):
         if playback.model == "ae9":
             gains, _, channels = session.ae9_route_levels
             levels.append((playback, gains, channels))
+        elif playback.model == "ae7" and session.ae7_surround:
+            levels.append((playback, session.ae7_surround, playback.route.ae7_channels))
         else:
             levels.append((playback, session.stereo_gains, ("FL", "FR")))
     for target, gains, channels in levels:
@@ -100,6 +102,8 @@ def level_readback(snapshot, target, key):
                 return (level[1], snapshot.session.stereo_gains) if level and target.mute else None
             return (level[1],) if level else None
         if key in ("volume", "balance"):
+            if target.model == "ae7" and snapshot.session.ae7_surround:
+                return snapshot.session.ae7_surround, snapshot.session.volume
             return (playback_gains(snapshot),)
         return snapshot.card.settings.get(key)
 
@@ -401,6 +405,36 @@ def change_ae9_master(before, target, *, percent, muted, balance, trims, channel
     return after, None
 
 
+def change_ae7_surround(before, target, percent, *, observe):
+    writer = CURRENT.get()
+    if not writer or not target.volume or type(percent) is not int or not 0 <= percent <= 100:
+        return before, tr("Control unavailable for this output.")
+    if before.session.volume[0] == percent:
+        return before, None
+    route = target.route
+    basis = level_readback(before, target, "volume")
+    gains = scaled_gains(balance_reference(target, before.session.ae7_surround, route.ae7_channels), percent)
+    try:
+        with writer.bound(target.generation, route.node_id, route.serial,
+                          route.device_id, route.device_serial) as connection:
+            revision = writer.watch_mixer(connection, on_route=True, watch_links=False)
+            fresh = observe()
+            if fresh.playback_target() != target or level_readback(fresh, target, "volume") != basis:
+                return fresh, tr("The level, mute state, or target changed in the meantime.")
+            writer.enqueue_mixer(connection, revision, route.active_index, route.profile_device,
+                                 gains=gains, muted=None)
+            writer.finish(connection)
+    except WriteRefused as refusal:
+        return observe(), str(refusal)
+    after = observe()
+    if after.playback_target() != target:
+        return after, tr("The output changed during adjustment. Check the displayed value.")
+    if (not confirmed_gains(after.session.ae7_surround, gains)
+            or after.session.volume[1] != before.session.volume[1]):
+        return after, tr("The observed level or mute state differs from the expected values.")
+    return after, None
+
+
 def change_playback(target, *, percent=None, muted=None, balance=None, trims=None, channel_volume=None, expected_level=None,
                     observe, change_ae9_master, change_zxr_playback, write_route):
     """Apply one setting through ACP, then read back the identified route and ALSA."""
@@ -421,6 +455,10 @@ def change_playback(target, *, percent=None, muted=None, balance=None, trims=Non
         return before, tr("Request canceled: the output changed or is no longer confirmed.")
 
     volume, is_muted = session.volume
+    if target.model == "ae7" and target.route.ae7_channels:
+        if any(value is not None for value in (muted, balance, trims)):
+            return before, tr("Control unavailable for this output.")
+        return change_ae7_surround(before, target, percent, observe=observe)
     gains = session.stereo_gains
     old_balance = stereo_balance(gains)
     expected_balance = None

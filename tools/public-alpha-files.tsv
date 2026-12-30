@@ -79,12 +79,15 @@ python/audio_core/card_readback.py	python/audio_core/card_readback.py
 python/audio_core/effects.py	python/audio_core/effects.py
 python/audio_core/graph.py	python/audio_core/graph.py
 python/audio_core/levels.py	python/audio_core/levels.py
+python/audio_core/link_history.py	python/audio_core/link_history.py
 python/audio_core/listening.py	python/audio_core/listening.py
 python/audio_core/processing.py	python/audio_core/processing.py
 python/audio_core/profiles.py	python/audio_core/profiles.py
 python/audio_core/rate_control.py	python/audio_core/rate_control.py
 python/audio_core/routes.py	python/audio_core/routes.py
 python/audio_core/targets.py	python/audio_core/targets.py
+python/audio_core/zxr_routing.lua	python/audio_core/zxr_routing.lua
+python/audio_core/zxr_routing.py	python/audio_core/zxr_routing.py
 python/audio_math.py	python/audio_math.py
 python/audio_observer.py	python/audio_observer.py
 python/audio_simulation.py	python/audio_simulation.py
@@ -96,6 +99,8 @@ python/cards/ae9.py	python/cards/ae9.py
 python/cards/common.py	python/cards/common.py
 python/cards/zxr.py	python/cards/zxr.py
 python/commands.py	python/commands.py
+python/event_journal.c	python/event_journal.c
+python/event_journal.h	python/event_journal.h
 python/help_text.py	python/help_text.py
 python/i18n.py	python/i18n.py
 python/kit_boards.py	python/kit_boards.py
@@ -106,6 +111,7 @@ python/overview.py	python/overview.py
 python/peq.c	python/peq.c
 python/peq.py	python/peq.py
 python/pipewire_graph.c	python/pipewire_graph.c
+python/pipewire_graph.h	python/pipewire_graph.h
 python/pipewire_native.py	python/pipewire_native.py
 python/pipewire_writer.c	python/pipewire_writer.c
 python/preferences.py	python/preferences.py
@@ -127,6 +133,7 @@ python/tests/continuity_pipewire.py	python/tests/continuity_pipewire.py
 python/tests/expected_text.py	python/tests/expected_text.py
 python/tests/fixtures/pipewire/alsa-null.conf	python/tests/fixtures/pipewire/alsa-null.conf
 python/tests/fixtures/pipewire/banc.py	python/tests/fixtures/pipewire/banc.py
+python/tests/fixtures/pipewire/probe-journal.c	python/tests/fixtures/pipewire/probe-journal.c
 python/tests/fixtures/pipewire/probe-mixer.c	python/tests/fixtures/pipewire/probe-mixer.c
 python/tests/fixtures/pipewire/probe.c	python/tests/fixtures/pipewire/probe.c
 python/tests/metadata_pipewire.py	python/tests/metadata_pipewire.py
@@ -148,6 +155,7 @@ python/tests/test_audio_observer.py	python/tests/test_audio_observer.py
 python/tests/test_demo_cards.py	python/tests/test_demo_cards.py
 python/tests/test_distribution.py	python/tests/test_distribution.py
 python/tests/test_dsp_reopen.py	python/tests/test_dsp_reopen.py
+python/tests/test_event_journal.py	python/tests/test_event_journal.py
 python/tests/test_graph_observation.py	python/tests/test_graph_observation.py
 python/tests/test_gtk_resize.py	python/tests/test_gtk_resize.py
 python/tests/test_i18n.py	python/tests/test_i18n.py

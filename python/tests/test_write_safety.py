@@ -398,6 +398,39 @@ class QueuedAe7LevelsTest(unittest.TestCase):
         self.enterContext(patch.object(self.window, "worker", Mock()))
         self.start = self.enterContext(patch.object(self.window, "start_worker"))
 
+    def test_mint_profile_is_a_confirmed_switch_not_a_level(self):
+        window = self.window
+        sample = state()
+        route = replace(ROUTE, alternate_profile=4, profile_name="output:analog-stereo+input:analog-stereo",
+                        alternate_profile_name="output:analog-surround-51+input:analog-stereo")
+        session = replace(sample.session, playback_route=route, default_output="analogique",
+                          ae7_device=(route.device_id, route.device_serial, route.profile),
+                          analog_node=route.node_id, wireplumber_seen=True)
+        snap = replace(sample, session=session)
+        window.render(snap)
+        window.render(replace(snap))
+        window.show_page("playback")
+        button = next(widget for widget, key in window.setting_widgets if key == ("stream_layout", 6))
+        self.assertTrue(button.is_sensitive())
+        with patch.object(window, "choose_dialog") as prompt:
+            button.emit("clicked")
+            self.assertIsNone(window.write_message)
+            self.start.assert_not_called()
+            dialog, accept = prompt.call_args.args
+            self.assertEqual(dialog.get_default_button(), 0)
+            answer = Mock()
+            answer.choose_finish.return_value = 1
+            window.deferred_snapshot = replace(snap, generation=8)
+            accept(answer, None)
+            self.start.assert_not_called()
+            window.deferred_snapshot = None
+            button.emit("clicked")
+            prompt.call_args.args[1](answer, None)
+            self.assertTrue(window.switching)
+            self.assertIsNone(window.request_level)
+            self.start.assert_called_once_with(audio.change_setting, snap.playback_target(),
+                                               setting="stream_layout", value=6, mint_expected=audio.mint_context(snap))
+
     def test_identical_background_sample_confirms_once_then_skips_render(self):
         window = self.window
         snapshot = state()

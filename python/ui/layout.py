@@ -244,6 +244,9 @@ def place_panels(self):
         wide = bool(self.layout and self.layout.sbx_wide)
         positions = (((0, 0, 5, 1), (5, 0, 12, 1), (0, 1, 17, 1)) if wide else
                      ((0, 0, 1, 1), (0, 1, 1, 1), (0, 2, 1, 1)))
+    elif self.page == "diagnostic" and len(right_panels) == 3:
+        positions = (((0, 1, 1, 1), (1, 1, 1, 1), (0, 0, 2, 1)) if columns == 2 else
+                     ((0, 1, 1, 1), (0, 2, 1, 1), (0, 0, 1, 1)))
     elif self.page == "equalizer" and columns == 2:
         positions = ((0, 0, 2, 1), (0, 1, 1, 1), (1, 1, 1, 1))
     elif self.page == "playback" and columns == 2:

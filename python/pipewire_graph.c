@@ -19,10 +19,13 @@
 #include <pipewire/pipewire.h>
 #include <pipewire/extensions/metadata.h>
 #include <spa/debug/types.h>
+#include <spa/param/format.h>
 #include <spa/pod/iter.h>
+#include <spa/pod/parser.h>
 #include <spa/utils/json.h>
 #include <spa/utils/result.h>
 #include <spa/utils/string.h>
+#include "pipewire_graph.h"
 
 #define BYTES_LIMIT (16u * 1024u * 1024u)
 #define OBJECT_LIMIT 10000u
@@ -391,6 +394,8 @@ static void json_value(struct text *t, struct spa_json *it, const char *s, int l
 
 enum kind { NODE, DEVICE, PORT, LINK, CLIENT, METADATA, KINDS };
 enum state { WAITING, READY, FAILED };
+/* Never received, received, or changed to a value that was not received. */
+enum format_state { FORMAT_UNSEEN, FORMAT_KNOWN, FORMAT_UNKNOWN };
 
 static const struct { const char *type; uint32_t version; } kinds[] = {
     [NODE] = { PW_TYPE_INTERFACE_Node, PW_VERSION_NODE },
@@ -413,6 +418,9 @@ struct entry {
     uint32_t subject;
     size_t bytes;
     const char *key, *type, *value;
+    int64_t number; /* As journaled, when known. */
+    uint64_t owner; /* Serial of the subject when the value was set. */
+    bool known;
 };
 
 struct object {
@@ -428,6 +436,14 @@ struct object {
     uint32_t n_params;
     bool dirty;
     uint64_t revision;
+    /* Last notified facts, for the journal. IDs are recycled, serials are not. */
+    uint64_t serial, peer_serial[2];
+    uint32_t peer[2];
+    int64_t state, format[3];
+    enum format_state format_state;
+    bool state_known;
+    bool format_pending; /* The value was requested, no answer yet. */
+    bool format_changed; /* That request follows a notified change. */
 };
 
 struct ob_graph {
@@ -443,10 +459,11 @@ struct ob_graph {
     enum state state;
     int error, seq, notify;
     bool started, syncing, resync, permissions_seen;
+    struct ob_journal *journal;
+    struct spa_source *expiry;
+    uint64_t expiry_step;
+    bool expiry_armed;
 };
-
-/* Followed by size bytes of JSON: [[changed objects], [live ids]]. */
-struct ob_graph_blob { uint64_t revision, size; };
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 
@@ -508,6 +525,207 @@ static void changed(struct ob_graph *g)
         g->syncing = true;
 }
 
+/* ---- Transition journal, filled before notifications are merged ---- */
+
+static void arm_expiry(struct ob_graph *g, uint64_t next, uint64_t now)
+{
+    if (!next || g->expiry_armed)
+        return;
+    /* One wakeup covers a burst. Reads enforce the exact age. */
+    uint64_t delay = SPA_MAX(next > now ? next - now : 0, g->expiry_step);
+    struct timespec value = { delay / SPA_NSEC_PER_SEC, delay % SPA_NSEC_PER_SEC };
+    g->expiry_armed = pw_loop_update_timer(pw_thread_loop_get_loop(g->loop), g->expiry, &value, NULL, false) >= 0;
+}
+
+static void journal_expired(void *data, uint64_t expirations)
+{
+    struct ob_graph *g = data;
+    uint64_t now = now_ns();
+    (void)expirations;
+    g->expiry_armed = false;
+    arm_expiry(g, ob_journal_expire_v1(g->journal, now), now);
+}
+
+static struct object *find_node(struct ob_graph *g, uint32_t id)
+{
+    struct object *o;
+    spa_list_for_each(o, &g->objects, link)
+        if (o->id == id)
+            return o->kind == NODE ? o : NULL;
+    return NULL;
+}
+
+/* A node older than its port or link owns it. A newer one recycled the id. */
+static void resolve_peers(struct object *o)
+{
+    for (unsigned i = 0; i < 2; i++) {
+        struct object *node = o->peer_serial[i] || o->peer[i] == SPA_ID_INVALID
+            ? NULL : find_node(o->graph, o->peer[i]);
+        if (node && node->serial < o->serial)
+            o->peer_serial[i] = node->serial;
+    }
+}
+
+/* Discovering the initial inventory is not a transition. */
+static void record(struct object *o, uint16_t change, struct ob_event_v1 e)
+{
+    static const uint16_t types[] = { [NODE] = OB_EVENT_NODE, [DEVICE] = OB_EVENT_DEVICE, [PORT] = OB_EVENT_PORT,
+                                      [LINK] = OB_EVENT_LINK, [METADATA] = OB_EVENT_METADATA };
+    struct ob_graph *g = o->graph;
+    if (!g->journal || !g->revision || o->kind == CLIENT)
+        return;
+    resolve_peers(o);
+    e.kind = types[o->kind];
+    e.change = change;
+    e.generation = g->revision + 1;
+    if (!e.key) {
+        e.id = o->id;
+        e.serial = o->serial;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        e.peer[i] = o->peer[i];
+        e.peer_serial[i] = o->peer_serial[i];
+    }
+    uint64_t now = now_ns();
+    ob_journal_append_v1(g->journal, &e, now);
+    arm_expiry(g, ob_journal_expire_v1(g->journal, now), now);
+}
+
+static void record_removed(struct object *o)
+{
+    record(o, OB_EVENT_REMOVED, (struct ob_event_v1) {
+        .before = { o->state }, .flags = o->state_known ? OB_EVENT_BEFORE : 0 });
+}
+
+static void set_state(struct object *o, int64_t state)
+{
+    if (o->state_known && o->state == state)
+        return;
+    record(o, OB_EVENT_STATE, (struct ob_event_v1) { .before = { o->state }, .after = { state },
+        .flags = OB_EVENT_AFTER | (o->state_known ? OB_EVENT_BEFORE : 0) });
+    o->state = state;
+    o->state_known = true;
+}
+
+static struct ob_event_v1 format_event(const struct object *o)
+{
+    struct ob_event_v1 e = { 0 };
+    if (o->format_state == FORMAT_KNOWN) {
+        e.flags = OB_EVENT_BEFORE;
+        memcpy(e.before, o->format, sizeof(e.before));
+    }
+    return e;
+}
+
+/* Something changed, but the new value was superseded or is unreadable. The
+ * former value no longer describes the object: the next one is an event, even
+ * when it is the same or empty. */
+static void format_unknown(struct object *o)
+{
+    record(o, OB_EVENT_FORMAT, format_event(o));
+    o->format_state = FORMAT_UNKNOWN;
+}
+
+static void set_format(struct object *o, const struct spa_pod *pod)
+{
+    int32_t rate = 0, channels = 0;
+    uint32_t encoding = 0;
+    bool changed = o->format_changed;
+    o->format_pending = o->format_changed = false;
+    if (pod && spa_pod_parse_object(pod, SPA_TYPE_OBJECT_Format, NULL,
+                                    SPA_FORMAT_AUDIO_format, SPA_POD_OPT_Id(&encoding),
+                                    SPA_FORMAT_AUDIO_rate, SPA_POD_OPT_Int(&rate),
+                                    SPA_FORMAT_AUDIO_channels, SPA_POD_OPT_Int(&channels)) < 0) {
+        if (changed || o->format_state != FORMAT_UNKNOWN)
+            format_unknown(o);
+        return;
+    }
+    int64_t format[3] = { rate, channels, encoding };
+    if (o->format_state == FORMAT_KNOWN && !memcmp(format, o->format, sizeof(format)))
+        return;
+    struct ob_event_v1 e = format_event(o);
+    e.flags |= OB_EVENT_AFTER;
+    memcpy(e.after, format, sizeof(e.after));
+    if (o->format_state != FORMAT_UNSEEN || pod)
+        record(o, OB_EVENT_FORMAT, e);
+    memcpy(o->format, format, sizeof(format));
+    o->format_state = FORMAT_KNOWN;
+}
+
+/* A second change arrived before the first value: that value stays unknown.
+ * Repeating a request without any change loses nothing. */
+static void format_notified(struct object *o)
+{
+    if (o->format_changed)
+        format_unknown(o);
+    o->format_changed = true;
+}
+
+static uint16_t metadata_key(const struct object *o, const char *key)
+{
+    static const struct { const char *owner, *key; uint16_t code; } keys[] = {
+        { "settings", "clock.rate", OB_KEY_RATE },
+        { "settings", "clock.force-rate", OB_KEY_FORCE_RATE },
+        { "settings", "clock.quantum", OB_KEY_QUANTUM },
+        { "settings", "clock.force-quantum", OB_KEY_FORCE_QUANTUM },
+        { "settings", "clock.min-quantum", OB_KEY_MIN_QUANTUM },
+        { "settings", "clock.max-quantum", OB_KEY_MAX_QUANTUM },
+        { "settings", "clock.allowed-rates", OB_KEY_ALLOWED_RATES },
+        { "default", "default.audio.sink", OB_KEY_DEFAULT_SINK },
+        { "default", "default.audio.source", OB_KEY_DEFAULT_SOURCE },
+        { "default", "default.configured.audio.sink", OB_KEY_CONFIGURED_SINK },
+        { "default", "default.configured.audio.source", OB_KEY_CONFIGURED_SOURCE },
+        { "default", "target.object", OB_KEY_TARGET } };
+    const char *owner = pw_properties_get(o->global, PW_KEY_METADATA_NAME);
+    for (unsigned i = 0; owner && i < SPA_N_ELEMENTS(keys); i++)
+        if (spa_streq(key, keys[i].key) && spa_streq(owner, keys[i].owner))
+            return keys[i].code;
+    return OB_KEY_NONE;
+}
+
+/* Names stay here. The journal carries the serial of the one matching node. */
+static bool metadata_number(struct ob_graph *g, uint16_t key, const char *value, int64_t *number)
+{
+    char name[512];
+    struct object *o;
+    unsigned matches = 0;
+    if (key == OB_KEY_ALLOWED_RATES)
+        return false;
+    if (spa_atoi64(value, number, 10))
+        return key < OB_KEY_DEFAULT_SINK || key == OB_KEY_TARGET;
+    if (key < OB_KEY_DEFAULT_SINK)
+        return false;
+    if (key != OB_KEY_TARGET) {
+        if (spa_json_str_object_find(value, strlen(value), "name", name, sizeof(name)) <= 0)
+            return false;
+        value = name;
+    }
+    spa_list_for_each(o, &g->objects, link)
+        if (o->kind == NODE && o->serial && spa_streq(pw_properties_get(o->global, PW_KEY_NODE_NAME), value)) {
+            *number = o->serial;
+            matches++;
+        }
+    return matches == 1;
+}
+
+static void record_value(struct object *o, uint32_t subject, const struct entry *old, const struct entry *new)
+{
+    uint16_t key = metadata_key(o, new ? new->key : old->key);
+    bool target = key == OB_KEY_TARGET;
+    if (!key || (!target && subject))
+        return;
+    /* A recycled id does not inherit the destination of the former stream. */
+    bool same = old && (!new || !target || old->owner == new->owner);
+    if (same && new && spa_streq(old->value, new->value))
+        return;
+    bool before = same && old->known && (!target || old->owner), after = new && new->known;
+    record(o, OB_EVENT_VALUE, (struct ob_event_v1) {
+        .key = key, .id = target ? subject : o->id,
+        .serial = target ? (new ? new : old)->owner : o->serial,
+        .before = { before ? old->number : 0 }, .after = { after ? new->number : 0 },
+        .flags = (before ? OB_EVENT_BEFORE : 0) | (after ? OB_EVENT_AFTER : 0) });
+}
+
 static void *allocate(struct ob_graph *g, size_t bytes)
 {
     if (bytes > BYTES_LIMIT - g->bytes) {
@@ -553,11 +771,19 @@ static void request_params(struct object *o, bool all)
         struct spa_param_info *p = &o->param_info[i];
         if (!wanted(o, p->id) || (!all && !p->user))
             continue;
+        bool format = p->id == SPA_PARAM_Format, readable = p->flags & SPA_PARAM_INFO_READ;
+        if (format && p->user)
+            format_notified(o);
         p->user = 0;
         clear_params(o, p->id);
         o->dirty = true;
-        if (!(p->flags & SPA_PARAM_INFO_READ))
+        if (!readable) {
+            if (format)
+                set_format(o, NULL);
             continue;
+        }
+        if (format)
+            o->format_pending = true;
         int seq = o->kind == NODE
             ? pw_node_enum_params((struct pw_node *)o->proxy, ++p->seq, p->id, 0, UINT32_MAX, NULL)
             : pw_device_enum_params((struct pw_device *)o->proxy, ++p->seq, p->id, 0, UINT32_MAX, NULL);
@@ -612,9 +838,31 @@ static void param_event(void *data, int seq, uint32_t id, uint32_t index, uint32
     memcpy(&p->pod, pod, size);
     spa_list_append(&o->params, &p->link);
     o->dirty = true;
+    if (id == SPA_PARAM_Format && !index)
+        set_format(o, &p->pod);
 }
 
-#define PARAM_INFO(kind, KIND)                                                      \
+static void node_notified(struct object *o, const struct pw_node_info *info)
+{
+    if (info->change_mask & PW_NODE_CHANGE_MASK_STATE)
+        set_state(o, info->state);
+}
+
+static void link_notified(struct object *o, const struct pw_link_info *info)
+{
+    if (info->change_mask & PW_LINK_CHANGE_MASK_STATE)
+        set_state(o, info->state);
+    if (info->change_mask & PW_LINK_CHANGE_MASK_FORMAT)
+        set_format(o, info->format);
+}
+
+static void not_journaled(struct object *o, const void *info)
+{
+    (void)o;
+    (void)info;
+}
+
+#define PARAM_INFO(kind, KIND, notified)                                                     \
 static void kind##_info(void *data, const struct pw_##kind##_info *info)            \
 {                                                                                   \
     struct object *o = data;                                                        \
@@ -629,16 +877,17 @@ static void kind##_info(void *data, const struct pw_##kind##_info *info)        
     o->param_info = merged->params;                                                 \
     o->n_params = merged->n_params;                                                 \
     o->dirty = true;                                                                \
+    notified(o, info);                                                              \
     if (info->change_mask & PW_##KIND##_CHANGE_MASK_PARAMS)                         \
         request_params(o, false);                                                   \
     changed(o->graph); /* The barrier follows the requests above. */                \
 }                                                                                   \
 static const struct pw_##kind##_events kind##_events = {                            \
     PW_VERSION_##KIND##_EVENTS, .info = kind##_info, .param = param_event };
-PARAM_INFO(node, NODE)
-PARAM_INFO(device, DEVICE)
+PARAM_INFO(node, NODE, node_notified)
+PARAM_INFO(device, DEVICE, not_journaled)
 
-#define PLAIN_INFO(kind, KIND)                                                      \
+#define PLAIN_INFO(kind, KIND, notified)                                                     \
 static void kind##_info(void *data, const struct pw_##kind##_info *info)            \
 {                                                                                   \
     struct object *o = data;                                                        \
@@ -651,32 +900,40 @@ static void kind##_info(void *data, const struct pw_##kind##_info *info)        
     }                                                                               \
     o->info = merged;                                                               \
     o->dirty = true;                                                                \
+    notified(o, info);                                                              \
     changed(o->graph);                                                              \
 }                                                                                   \
 static const struct pw_##kind##_events kind##_events = {                            \
     PW_VERSION_##KIND##_EVENTS, .info = kind##_info };
-PLAIN_INFO(port, PORT)
-PLAIN_INFO(link, LINK)
-PLAIN_INFO(client, CLIENT)
+PLAIN_INFO(port, PORT, not_journaled)
+PLAIN_INFO(link, LINK, link_notified)
+PLAIN_INFO(client, CLIENT, not_journaled)
 
 static int metadata_property(void *data, uint32_t subject, const char *key, const char *type, const char *value)
 {
     struct object *o = data;
     struct ob_graph *g = o->graph;
-    struct entry *e, *next;
+    struct entry *e, *next, *old = NULL;
     if (g->state == FAILED)
         return 0;
     spa_list_for_each_safe(e, next, &o->entries, link)
         if (e->subject == subject && (!key || spa_streq(key, e->key))) {
             spa_list_remove(&e->link);
             g->bytes -= e->bytes;
+            if (key && value && !old) {
+                old = e; /* Compared below. */
+                continue;
+            }
+            record_value(o, subject, e, NULL);
             free(e);
         }
     if (key && value) {
         size_t keys = strlen(key) + 1, values = strlen(value) + 1, types = type ? strlen(type) + 1 : 0;
         size_t bytes = sizeof(*e) + keys + values + types;
-        if (!(e = allocate(g, bytes)))
+        if (!(e = allocate(g, bytes))) {
+            free(old);
             return 0;
+        }
         char *store = (char *)(e + 1);
         e->subject = subject;
         e->bytes = bytes;
@@ -684,6 +941,14 @@ static int metadata_property(void *data, uint32_t subject, const char *key, cons
         e->value = memcpy(store + keys, value, values);
         e->type = type ? memcpy(store + keys + values, type, types) : NULL;
         spa_list_append(&o->entries, &e->link);
+        uint16_t code = metadata_key(o, key);
+        if (code && g->journal) {
+            struct object *node = subject ? find_node(g, subject) : NULL;
+            e->owner = node ? node->serial : 0;
+            e->known = metadata_number(g, code, value, &e->number);
+        }
+        record_value(o, subject, old, e);
+        free(old);
     }
     o->dirty = true;
     changed(g);
@@ -728,6 +993,7 @@ static void proxy_removed(void *data)
 {
     struct object *o = data;
     struct ob_graph *g = o->graph;
+    record_removed(o);
     object_free(o);
     changed(g);
 }
@@ -800,6 +1066,17 @@ static void registry_global(void *data, uint32_t id, uint32_t permissions, const
     }
     pw_proxy_add_listener(o->proxy, &o->proxy_listener, &proxy_events, o);
     pw_proxy_add_object_listener(o->proxy, &o->listener, object_events[kind], o);
+    const char *serial = pw_properties_get(o->global, PW_KEY_OBJECT_SERIAL);
+    if (!serial || !spa_atou64(serial, &o->serial, 10))
+        o->serial = 0;
+    o->peer[0] = o->peer[1] = SPA_ID_INVALID;
+    if (kind == LINK) {
+        pw_properties_fetch_uint32(o->global, PW_KEY_LINK_OUTPUT_NODE, &o->peer[0]);
+        pw_properties_fetch_uint32(o->global, PW_KEY_LINK_INPUT_NODE, &o->peer[1]);
+    } else if (kind == PORT) {
+        pw_properties_fetch_uint32(o->global, PW_KEY_NODE_ID, &o->peer[0]);
+    }
+    record(o, OB_EVENT_ADDED, (struct ob_event_v1) { 0 });
     changed(g);
 }
 
@@ -809,6 +1086,7 @@ static void registry_global_remove(void *data, uint32_t id)
     struct object *o, *next;
     spa_list_for_each_safe(o, next, &g->objects, link)
         if (o->id == id) {
+            record_removed(o);
             object_free(o);
             changed(g);
             return;
@@ -867,6 +1145,9 @@ static void core_done(void *data, uint32_t id, int seq)
             fail(g, -EACCES);
             return;
         }
+    spa_list_for_each(o, &g->objects, link)
+        if (o->format_pending)
+            set_format(o, NULL); /* The complete answer was empty. */
     g->revision++;
     spa_list_for_each(o, &g->objects, link)
         if (o->dirty) {
@@ -1039,6 +1320,9 @@ void ob_graph_close_v1(struct ob_graph **slot)
     }
     if (g->context)
         pw_context_destroy(g->context);
+    if (g->expiry)
+        pw_loop_destroy_source(pw_thread_loop_get_loop(g->loop), g->expiry);
+    ob_journal_close_v1(&g->journal);
     if (g->loop)
         pw_thread_loop_destroy(g->loop);
     if (g->notify >= 0)
@@ -1046,8 +1330,23 @@ void ob_graph_close_v1(struct ob_graph **slot)
     free(g);
 }
 
-/* Takes ownership of a connected socket, whatever the outcome. */
+/* Unique on this machine until the next boot, and increasing in this process. */
+static uint64_t new_session(void)
+{
+    static uint64_t last;
+    uint64_t previous = __atomic_load_n(&last, __ATOMIC_RELAXED), next;
+    do
+        next = SPA_MAX(now_ns(), previous + 1);
+    while (!__atomic_compare_exchange_n(&last, &previous, next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return next;
+}
+
 int ob_graph_open_v1(int fd, struct ob_graph **out)
+{
+    return ob_graph_open_v2(fd, NULL, out);
+}
+
+int ob_graph_open_v2(int fd, const struct ob_journal_policy_v1 *policy, struct ob_graph **out)
 {
     bool valid = fd >= 0 && out && !*out;
     struct ob_graph *g = valid ? calloc(1, sizeof(*g)) : NULL;
@@ -1065,6 +1364,14 @@ int ob_graph_open_v1(int fd, struct ob_graph **out)
     if (!(g->loop = pw_thread_loop_new("ob-graph", NULL))
         || !(g->context = pw_context_new(pw_thread_loop_get_loop(g->loop), NULL, 0)))
         goto failed;
+    if (policy) {
+        if ((error = ob_journal_open_v1(policy, new_session(), &g->journal)) < 0)
+            goto failed;
+        error = -ENOMEM;
+        g->expiry_step = SPA_CLAMP(policy->max_age_ns / 100, (uint64_t)10 * SPA_NSEC_PER_MSEC, (uint64_t)SPA_NSEC_PER_SEC);
+        if (!(g->expiry = pw_loop_add_timer(pw_thread_loop_get_loop(g->loop), journal_expired, g)))
+            goto failed;
+    }
     g->core = pw_context_connect_fd(g->context, fd, NULL, 0);
     fd = -1; /* Closed by PipeWire on failure as well. */
     if (!g->core) {
@@ -1201,4 +1508,26 @@ int ob_graph_reconcile_v1(struct ob_graph *g)
     changed(g);
     pw_thread_loop_unlock(g->loop);
     return 0;
+}
+
+int ob_graph_journal_v1(struct ob_graph *g, const struct ob_journal_cursor_v1 *cursor,
+                        struct ob_event_v1 *out, uint32_t capacity, struct ob_journal_status_v1 *status)
+{
+    if (!g || !cursor || !status)
+        return -EINVAL;
+    if (!g->journal)
+        return -ENOTSUP;
+    pw_thread_loop_lock(g->loop);
+    int count = ob_journal_read_v1(g->journal, cursor, now_ns(), out, capacity, status);
+    if (count >= 0) {
+        status->generation = g->revision;
+        if (g->state == WAITING)
+            status->flags |= OB_JOURNAL_INCOMPLETE;
+        if (g->state == FAILED) {
+            status->flags |= OB_JOURNAL_FAILED;
+            status->error = g->error;
+        }
+    }
+    pw_thread_loop_unlock(g->loop);
+    return count;
 }

@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 import audio
+import pipewire_native as native
 from audio_writer import AudioWriter, Operation
 from banc import Probe, RT, call, env, event, launch, obj, param, wait_socket
 from rate_pipewire import configure_wp, wait_metadata
@@ -158,7 +159,7 @@ def identity(row):
 
 
 class Session:
-    def __init__(self, stack, model):
+    def __init__(self, stack, model, *, pinned=False):
         self.stack = stack
         self.model = model
         self.direct = False
@@ -180,8 +181,9 @@ class Session:
         self.sink_name = "analog"
         self.sink = self.hub.create("node", self.sink_name)
         self.monitor = Monitor(stack, self.sink)
+        props = "target.object=analog node.dont-fallback=true node.linger=true node.dont-move=true" if pinned else ""
         self.player = client(stack, ["pw-play", "--raw", "--rate", "48000", "--format", "s16",
-                                     "--channels", "2", "-P", "{ node.name=continuity }", str(source())])
+                                     "--channels", "2", "-P", "{ node.name=continuity " + props + " }", str(source())])
         self.marker = -1
         self.stream = None
         self.previous_monitor = self.monitor
@@ -327,7 +329,7 @@ class Session:
         self.confirm_device(route)
         return fresh
 
-    def switch(self, value, destination="analog"):
+    def switch(self, value, destination="analog", *, on_drop=None):
         mode = value in ("DSP", "Direct")
         profile = mode and self.model == "zxr"
         if profile:
@@ -351,6 +353,8 @@ class Session:
                         self.direct = value == "Direct"
                         self.base = fixture(self.model, self.direct)
                         self.hub.send("drop", self.sink_name)
+                        if on_drop:
+                            on_drop()
                         self.sink_name = destination
                         self.sink = self.hub.create("node", self.sink_name)
                         self.monitor = Monitor(self.stack, self.sink)
@@ -488,6 +492,66 @@ def pinned_control(bench):
     return lambda: verify("still-pinned", pinned, 0)
 
 
+def two_outputs(bench, pinned):
+    """Expose fallback between two successful profile reads, even if the final route is right."""
+    call("pw-cli", "create-node", "adapter",
+         "{ factory.name=support.null-audio-sink node.name=other media.class=Audio/Sink "
+         "priority.session=-100 object.linger=true audio.position=[ FL FR ] }")
+    reader = native.GraphReader(env, journal=native.JournalPolicy(300 * 10**9, 2 * 1024 * 1024, 4096))
+    bench.stack.callback(reader.close)
+    graph, stream, _ = bench.graph()
+    other, = [identity(row) for row in graph if row.get("info", {}).get("props", {}).get("node.name") == "other"]
+    assert reader.read(2) not in (None, native.PENDING)
+    assert not reader.events()[1]  # Start at the inventory barrier, before either profile request.
+    assert links(graph, stream["id"]) == [(bench.sink[0], ch, ch) for ch in ("FL", "FR")]
+
+    def gap():
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            view = json.loads(call("pw-dump").stdout)
+            default = metadata(view, "default").get("default.audio.sink", {}).get("name")
+            outgoing = links(view, bench.stream[0])
+            if default == "other" and outgoing == expected:
+                assert identity(next(row for row in view if row["id"] == bench.stream[0])) == bench.stream
+                event("profile-gap", player=bench.stream, other=other, default=default, links=outgoing)
+                return
+            time.sleep(.02)
+        raise AssertionError((default, outgoing, expected))
+
+    expected = [] if pinned else [(other[0], ch, ch) for ch in ("FL", "FR")]
+    for mode in ("Direct", "DSP"):
+        old = bench.sink
+        # A player can wait for a stable name, not infer a different profile's name.
+        destination = "analog" if pinned or mode == "DSP" else "direct"
+        with patch.object(bench.writer, "enqueue", wraps=bench.writer.enqueue) as enqueue:
+            bench.switch(mode, destination, on_drop=gap)
+        enqueue.assert_called_once()
+        bench.check(mode, time.monotonic_ns())
+        assert reader.read(2) not in (None, native.PENDING)
+        rows, lost = reader.events()
+        assert rows and not lost and not reader.status().flags & (native.INCOMPLETE | native.FAILED)
+        assert [e.sequence for e in rows] == list(range(rows[0].sequence, rows[-1].sequence + 1))
+        active = []
+        previous = set()
+        for e in rows:
+            if e.kind != native.KIND_LINK or e.change not in (native.CHANGE_STATE, native.CHANGE_REMOVED):
+                continue
+            assert e.serial and all(e.peer_serial)
+            if e.peer_serial[0] != bench.stream[1]:
+                continue
+            event("player-link", sequence=e.sequence, time_ns=e.time_ns, player=bench.stream,
+                  link=e.serial, sink=e.peer_serial[1], before=e.before[0], after=e.after[0], flags=e.flags)
+            if e.flags & native.KNOWN_AFTER and e.after[0] == native.LINK_ACTIVE:
+                assert e.serial not in previous
+                previous.add(e.serial)
+                active.append(e.peer_serial[1])
+        # The initial pair belongs to the inventory, only transitions are journaled.
+        path = ([] if pinned else [other[1]]) + [bench.sink[1]]
+        event("two-outputs", mode=mode, pinned=pinned, player=bench.stream, old=old,
+              fallback=other, replacement=bench.sink, active=active, lost=lost)
+        assert active == [serial for serial in path for _ in range(2)]
+
+
 def delay_policy():
     # Only the disposable WirePlumber sees this fault injection. Keep the
     # default, profile and monitor observable even when playback cannot link.
@@ -608,8 +672,8 @@ def main():
     conf = RT / "config/pipewire/pipewire.conf.d"
     conf.mkdir(parents=True)
     (conf / "test.conf").write_text("context.properties = { default.clock.allowed-rates = [ 48000 96000 192000 ] }\n")
-    for case in ("ae7", "ae9", "zxr", "delayed", "return"):
-        model = "zxr" if case in ("delayed", "return") else case
+    for case in ("ae7", "ae9", "zxr", "fallback", "pinned", "delayed", "return"):
+        model = case if case in ("ae7", "ae9") else "zxr"
         with ExitStack() as stack, patch.dict(os.environ, XDG_CONFIG_HOME=env["XDG_CONFIG_HOME"]):
             if case == "delayed":
                 delay_policy()
@@ -617,8 +681,11 @@ def main():
             wait_socket("pipewire-0")
             launch(stack, "wireplumber", "wp")
             wait_metadata("default")
-            bench = Session(stack, model)
+            bench = Session(stack, model, pinned=case == "pinned")
             with patch.object(audio, "observe", side_effect=bench.observe):
+                if case in ("fallback", "pinned"):
+                    two_outputs(bench, case == "pinned")
+                    continue
                 if case in ("delayed", "return"):
                     delayed_links(bench, case == "return")
                     continue

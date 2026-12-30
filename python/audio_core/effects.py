@@ -20,7 +20,7 @@ from cards.zxr import ZXR_PLAYBACK_CONTROLS, ZXR_SCOUT_SETTINGS, zxr_effect_choi
 from .card_readback import ae7_dsp_rates, mixer_control, mixer_lists_name
 from .profiles import ae9_setup_basis
 from .rate_control import ae9_format_basis
-from .routes import ae9_switch_basis, ae9_same_defaults
+from .routes import ae9_switch_basis, ae9_same_defaults, mint_context
 
 LOG = logging.getLogger("open_blaster.audio")
 
@@ -117,6 +117,7 @@ def ae7_setting_unchanged(fresh, before, key, value, *, choices_for):
     if key in DSP_CONTROLS:
         guards += ("sbx_master", "sbx_scout")
     return (all(live.get(name) == previous.get(name) for name in guards)
+            and (key != "output" or mint_context(fresh) == mint_context(before))
             and value in choices_for(fresh, key))
 
 
@@ -181,6 +182,8 @@ def set_alsa_setting(target, key, value, before, *,
                 return flatten_bands(handle, before, target)
             name = PLAYBACK_CONTROLS[key][0]
             raw = value + 12 if key in EQ_GAINS else value
+            if key == "output":
+                raw = next(item for item, label in ae9_card.PORTS.items() if label == value)
             LOG.debug("Écriture ALSA · carte %s · %s = %r.", card.id, name, raw)
             if key in ("direct", "sbx_master"):
                 handle.set(name, raw, write=lambda ctl, element: write_ae7_switch(handle, target, key, before, ctl, element))

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import socket
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -29,6 +30,7 @@ class Reader:
 
     def __init__(self, *views):
         self.views = list(views)
+        self.transitions = []
         self.closed = self.reconciled = 0
 
     def read(self, _timeout=0):
@@ -36,6 +38,9 @@ class Reader:
         if isinstance(view, Exception):
             raise view
         return view
+
+    def events(self):
+        return self.transitions.pop(0) if self.transitions else ([], 0)
 
     def reconcile(self):
         self.reconciled += 1
@@ -179,6 +184,92 @@ class MonitorTest(unittest.TestCase):
         first = seen[0][1]
         self.assertEqual([revision - first for _, revision in seen], [0, 0, 1, 2, 2])
         process.assert_not_called()
+
+    def test_history_follows_views_and_is_discarded_with_the_connection(self):
+        from test_event_journal import LinkHistoryTest, view
+        rows = view((60, 43))
+        reader = Reader((rows, [row["id"] for row in rows]), pipewire_native.PENDING, ([], [row["id"] for row in rows]),
+                        OSError("lost"))
+        start = time.monotonic_ns() // 10**6
+        reader.transitions = [([], 0), (LinkHistoryTest.cycle(start, start + 5), 0)]
+        with patch("audio_observer.GraphReader", return_value=reader) as create:
+            self.monitor.poll(self.environment, 1)
+            revision = self.monitor.revision
+            self.assertIsNone(self.monitor.poll(self.environment, 2))
+            self.assertEqual(self.monitor.links.reading(time.monotonic_ns()).breaks, ())
+            self.monitor.poll(self.environment, 3)
+            self.assertEqual(len(self.monitor.links.reading(time.monotonic_ns()).breaks), 1)
+            self.assertEqual(self.monitor.revision, revision)
+            self.assertIsNone(self.monitor.poll(self.environment, 4))
+            self.assertIsNone(self.monitor.links)
+            create.return_value = Reader((rows, [row["id"] for row in rows]))
+            self.monitor.poll(self.environment, 5)
+            reading = self.monitor.links.reading(time.monotonic_ns())
+            self.assertEqual((reading.breaks, reading.complete), ((), False))
+            self.assertTrue(self.monitor.links.reading(time.monotonic_ns() + 300 * 10**9).complete)
+        self.assertEqual(create.call_args.kwargs["journal"].max_events, 4096)
+
+    def reading(self):
+        reading = self.monitor.link_reading()
+        return reading.breaks, reading.complete
+
+    def replace_socket(self):
+        path = Path(self.environment["XDG_RUNTIME_DIR"], "pipewire-0")
+        other = socket.socket(socket.AF_UNIX)
+        self.addCleanup(other.close)
+        other.bind(f"{path}.new")
+        os.replace(f"{path}.new", path)
+
+    def test_a_replaced_or_missing_socket_leaves_a_gap_without_any_read_error(self):
+        path = Path(self.environment["XDG_RUNTIME_DIR"], "pipewire-0")
+        with patch("audio_observer.GraphReader", side_effect=lambda *_a, **_k: Reader(([node(1, "a")], [1]))) as create:
+            self.assertEqual(self.names(1), {1: "a"})
+            self.assertEqual(self.reading(), ((), True))
+            self.replace_socket()
+            self.assertEqual(self.names(2), {1: "a"})
+            self.assertEqual((create.call_count, self.reading()), (2, ((), False)))
+            end = self.monitor.links.gap_ns
+            self.assertTrue(self.monitor.links.reading(end + 300 * 10**9).complete)
+            path.unlink()
+            self.assertIsNone(self.names(3))
+            self.assertEqual(self.reading(), ((), False))
+            path.touch()
+            self.assertEqual(self.names(4), {1: "a"})
+            self.assertEqual(self.reading(), ((), False))
+            self.assertGreater(self.monitor.links.gap_ns, end)
+            self.monitor.close()  # As before any command.
+            self.assertEqual(self.names(5), {1: "a"})
+            self.assertEqual(self.reading(), ((), False))
+
+    def test_the_pw_dump_period_belongs_to_the_gap(self):
+        readers = Reader(([node(1, "a")], [1]), PermissionError(errno.EACCES, "revoked")), Reader(([node(1, "b")], [1]))
+        records = b'[\n{"id": 1, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "dump"}}}\n]\n'
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, write_end)
+        os.write(write_end, records)
+        process = Mock(stdout=os.fdopen(read_end, "rb"), poll=Mock(return_value=None))
+        with patch("audio_observer.GraphReader", side_effect=readers), \
+                patch("audio_observer.subprocess.Popen", return_value=process):
+            self.names(1)
+            self.assertIsNone(self.names(2))
+            self.assertEqual(self.names(3), {1: "dump"})
+            self.assertEqual(self.reading(), ((), False))
+            during = time.monotonic_ns()
+            self.assertEqual(self.names(self.monitor.deadline), {1: "b"})
+            self.assertEqual(self.reading(), ((), False))
+            self.assertGreater(self.monitor.links.gap_ns, during)
+
+    def test_a_first_connection_is_not_a_gap(self):
+        failing, reader = Reader(OSError("starting")), Reader(([node(1, "a")], [1]))
+        with patch("audio_observer.GraphReader", side_effect=[reader]):
+            self.names(1)
+        self.assertEqual(self.reading(), ((), True))
+        self.monitor = GraphMonitor()
+        self.addCleanup(self.monitor.close)
+        with patch("audio_observer.GraphReader", side_effect=[failing, reader]), \
+                patch("audio_observer.subprocess.Popen", side_effect=OSError("stop here")):
+            self.assertIsNone(self.names(1))
+        self.assertFalse(self.monitor.interrupted)
 
     def test_reconciliation_keeps_the_core(self):
         reader = Reader(([node(1, "a")], [1]))

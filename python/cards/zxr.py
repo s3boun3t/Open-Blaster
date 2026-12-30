@@ -408,11 +408,11 @@ def processed_clock_block(card, session, *, output=None):
                 rate=active, limit=max(compatible))
 
 
-def processed_mode_block(card, session, outputs):
+def processed_mode_block(card, session, outputs, *, preparing=False):
     clock = session.graph_clock if session else None
     if not clock:
         return tr("PipeWire clock unconfirmed.")
-    if reason := processed_clock_block(card, session, output="Enceintes"):
+    if not preparing and (reason := processed_clock_block(card, session, output="Enceintes")):
         return reason
     scout = card.settings.get("sbx_scout")
     if scout and scout.value is not False:
@@ -422,10 +422,10 @@ def processed_mode_block(card, session, outputs):
     return None
 
 
-def processing_choices(snapshot, outputs, *, direct_pcm1):
+def processing_choices(snapshot, outputs, *, direct_pcm1, preparing=False):
     card = snapshot.card
     if direct_pcm1:
-        return () if processed_mode_block(card, snapshot.session, outputs) else ("DSP", "SBX")
+        return () if processed_mode_block(card, snapshot.session, outputs, preparing=preparing) else ("DSP", "SBX")
     output = card.settings.get("output")
     master = card.settings.get("sbx_master")
     if not output or not output.writable or output.value not in (*ZXR_PORTS.values(), "Direct Stereo"):
@@ -434,7 +434,7 @@ def processing_choices(snapshot, outputs, *, direct_pcm1):
     if (all(port in output.choices for port in ZXR_PORTS.values()) and master and master.value is not None
             and (output.value == "Direct Stereo" or zxr_processed_controls(card)
                  or zxr_sbx_master_choices(snapshot))
-            and (card.requested_output != "Enceintes" or not processed_clock_block(card, snapshot.session))):
+            and (preparing or card.requested_output != "Enceintes" or not processed_clock_block(card, snapshot.session))):
         scout = card.settings.get("sbx_scout")
         if not (scout and scout.value is not False):
             modes.extend(("DSP", "SBX") if master.writable else ("SBX" if master.value else "DSP",))
@@ -596,7 +596,7 @@ def zxr_effect_choices(snapshot, key):
     return ()
 
 
-def choices_for(snapshot, key, target, *, direct_pcm1, processing_choices):
+def choices_for(snapshot, key, target, *, direct_pcm1, processing_choices, preparing=False):
     card, session = snapshot.card, snapshot.session
     setting = card.settings.get("output")
     if key == "processed_mode" and direct_pcm1(snapshot):
@@ -609,7 +609,7 @@ def choices_for(snapshot, key, target, *, direct_pcm1, processing_choices):
             if not profile_ready:
                 return ()
             processed = tuple(port for port in ZXR_PORTS if port in route.alternate_outputs
-                              and not processed_clock_block(card, session, output=port))
+                              and (preparing or not processed_clock_block(card, session, output=port)))
             if not separate_pcms(card):
                 return processed
             jack = card.settings.get("jack_headphones")

@@ -3,11 +3,13 @@
 from dataclasses import replace
 import gc
 import math
+import time
 import unittest
 from unittest.mock import patch
 
 from expected_text import localized
 import audio
+import audio_types
 from overview import DRAWING_AVAILABLE, ROOT, Gdk, Gio, Gtk, Overview, application_image
 from test_gtk_resize import pump_until
 from test_widget_lifetime import descendants
@@ -365,6 +367,72 @@ class SignalPathTest(unittest.TestCase):
                     return all(reference() is None for reference in retained)
                 pump_until(released)
                 window.close()
+
+    def test_restored_link_restarts_the_pulse_then_returns_to_the_measured_state(self):
+        app = Gtk.Application(application_id="org.openblaster.TestLinkNotice", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1920, 1080))
+        self.addCleanup(window.close)
+        base = state()
+        stream = audio.PlaybackApplication("Player", "A", 44100, None, sink_nodes=(21,), serial=61, running=True)
+        now = time.monotonic_ns()
+        restored = audio_types.LinkBreak(61, 44, 44, now - 60 * 10**6, now, True)
+
+        def snapshot(*breaks, applications=(stream,), sinks=frozenset({(21, 44)})):
+            return replace(base, session=replace(
+                base.session, analog_node=21, analog_sink="A", applications=applications,
+                playback_active=True, link_history=audio_types.LinkReading(breaks, True, sinks)))
+
+        def show(snap):
+            window.render(snap)
+            window.follow_links(snap)
+            return window.path_status.get_label()
+
+        window.show_page("playback")
+        streaming = localized("Flux actif sans mesure", "Streaming · unmetered")
+        notice = localized("Lien rétabli", "Link restored")
+        plain = snapshot()
+        self.assertEqual(show(plain), streaming)
+        diagram = window.path_diagram
+        self.assertEqual(plain.session, snapshot(restored).session)
+        for ignored in (replace(restored, removed=False), replace(restored, stream=99), replace(restored, after=45),
+                        replace(restored, restored_ns=now - 11 * 10**9)):
+            self.assertEqual(show(snapshot(ignored)), streaming)
+        diagram.phase = .5
+        self.assertEqual(show(snapshot(restored)), notice)
+        self.assertEqual(diagram.phase, 0)
+        self.assertTrue(diagram.active)
+        self.assertIn("60 ms", window.path_status.get_tooltip_text())
+        diagram.phase = .5
+        self.assertEqual(show(snapshot(restored)), notice)
+        self.assertEqual(diagram.phase, .5)
+        self.assertNotEqual(show(snapshot(restored, applications=(replace(stream, running=False),))), notice)
+        with patch("overview.time.monotonic_ns", return_value=now + 11 * 10**9):
+            self.assertEqual(show(snapshot(restored)), streaming)
+
+    def test_diagnostic_tells_an_incomplete_history_without_any_stream_or_break(self):
+        app = Gtk.Application(application_id="org.openblaster.TestLinkGap", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1920, 1080))
+        self.addCleanup(window.close)
+        base = replace(state(), simulated=False)
+        incomplete = localized("Historique des liens incomplet", "Link history incomplete")
+
+        def lines(reading):
+            snap = replace(base, session=replace(base.session, applications=(), link_history=reading))
+            window.render(snap)
+            window.follow_links(snap)
+            details = next(widget for widget in descendants(window) if isinstance(widget, Gtk.Expander)
+                           and widget.get_label() == localized("Liaisons PipeWire", "PipeWire links"))
+            return details.get_visible(), [widget.get_label() for widget in descendants(details.get_child())
+                                           if isinstance(widget, Gtk.Label) and widget.get_visible()]
+
+        window.show_page("diagnostic")
+        self.assertFalse(lines(audio_types.LinkReading((), True, frozenset()))[0])
+        visible, texts = lines(audio_types.LinkReading((), False, frozenset()))
+        self.assertTrue(visible)
+        self.assertIn(incomplete, texts)
+        self.assertFalse(lines(audio_types.LinkReading((), True, frozenset()))[0])
 
     def assert_clear_track(self, diagram):
         for stage in diagram.stages:

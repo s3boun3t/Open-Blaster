@@ -32,6 +32,142 @@ class PlaybackPageTest(unittest.TestCase):
                 for w in descendants(self.window.grid)
                 if isinstance(w, Gtk.Button) and w.get_name().startswith("audio-control-speakers-")}
 
+    def test_native_selectors_confirm_before_dispatch(self):
+        from test_session_defaults import native_sample
+
+        w = self.window
+        for model in ("ae7", "ae9"):
+            for digital in (False, True):
+                with (self.subTest(model=model, optical=digital), patch.object(w, "worker", Mock()),
+                      patch.object(w, "start_worker") as start, patch.object(Gtk, "AlertDialog") as dialog):
+                    sample = native_sample(model, digital=digital)
+                    w.render(sample)
+                    w.show_page("playback")
+                    key = "analog" if digital else "optical"
+                    button = w.path_buttons[key]
+                    self.assertFalse(button.is_sensitive())
+                    w.render(replace(sample))
+                    self.assertTrue(button.is_sensitive())
+                    for answer in (0, 1):
+                        button.emit("clicked")
+                        start.assert_not_called()
+                        self.assertEqual(dialog.call_args.kwargs["default_button"], 0)
+                        dialog.return_value.choose_finish.return_value = answer
+                        dialog.return_value.choose.call_args.args[-1](dialog.return_value, Mock())
+                    start.assert_called_once_with(audio.change_default, audio.optical_target(sample),
+                                                  destination="analogique" if digital else "optique",
+                                                  context=audio.optical_context(sample), port=None)
+                    w.writing = w.switching = False
+                    w.output_pending = None
+            sample = native_sample(model, basic=True, optical=False)
+            w.render(sample)
+            w.render(replace(sample))
+            self.assertFalse(w.path_buttons["optical"].is_sensitive())
+            self.assertEqual(w.path_buttons["optical"].get_tooltip_text(), tr("No confirmed optical output"))
+            with patch.object(w, "queue_request") as queue, patch.object(Gtk, "AlertDialog") as dialog:
+                w.output_buttons["Casque"].emit("clicked")
+                dialog.return_value.choose.assert_called_once()
+                queue.assert_not_called()
+                dialog.return_value.choose_finish.return_value = 1
+                dialog.return_value.choose.call_args.args[-1](dialog.return_value, Mock())
+                queue.assert_called_once_with(sample.playback_target(), setting="output", value="Casque",
+                                              mint_expected=(audio.ae9_switch_basis if model == "ae9"
+                                                             else audio.mint_context)(sample))
+
+    def test_native_pcm4_format_without_meter_and_loss_of_sync(self):
+        from test_session_defaults import native_sample
+
+        w = self.window
+        for model in ("ae7", "ae9"):
+            with self.subTest(model=model):
+                playing = native_sample(model, digital=True, rate=48000)
+                w.render(playing)
+                w.show_page("overview")
+                for rate in (48000, 44100, 48000):
+                    w.render(replace(playing, session=replace(playing.session, optical_rate=rate)))
+                    labels = {widget.get_text() for widget in descendants(w.grid) if isinstance(widget, Gtk.Label)}
+                    confirmed = rate == 48000
+                    self.assertEqual("PCM 4 · 48 kHz · S32_LE" in labels, confirmed)
+                    self.assertEqual("S/PDIF · PCM 4" in labels, confirmed)
+                    self.assertEqual(w.optical_caption.get_label(), tr("Measurement unavailable") if confirmed
+                                     else tr("No confirmed optical PCM stream"))
+                    self.assertIsNone(w.optical_meter.requested)
+                w.show_page("playback")
+                stage = w.path_diagram.stages[2]
+                self.assertEqual(stage.rate.get_label(), "48 kHz")
+                self.assertIn("S32_LE", stage.get_tooltip_text())
+                w.render(replace(playing, card=replace(playing.card, ae9_optical_pcm_audio=False)))
+                self.assertEqual(w.path_diagram.stages[2].rate.get_label(), "? kHz")
+
+    def test_external_default_is_not_a_missing_optical_output(self):
+        from test_session_defaults import native_sample
+
+        w = self.window
+        for model in ("ae7", "ae9"):
+            with self.subTest(model=model), patch.object(w, "queue_request") as queue:
+                snap = native_sample(model, external=True)
+                w.render(snap)
+                w.render(replace(snap))
+                w.show_page("playback")
+                self.assertEqual(snap.session.default_sink, "HDMI")
+                self.assertIsNone(audio.optical_target(snap))
+                button = w.path_buttons["optical"]
+                self.assertFalse(button.get_sensitive())
+                self.assertEqual(button.get_tooltip_text(), tr("The default output is on another device."))
+                button.emit("clicked")
+                queue.assert_not_called()
+                w.render(native_sample(model, external=True, basic=True, optical=False))
+                self.assertEqual(w.path_buttons["optical"].get_tooltip_text(), tr("No confirmed optical output"))
+
+    def test_native_confirmation_expires_on_transient_change(self):
+        from test_session_defaults import native_sample
+
+        w = self.window
+        for model in ("ae7", "ae9"):
+            base = native_sample(model)
+            for key, changed in (("default", native_sample(model, digital=True)),
+                                 ("port", native_sample(model, phones=True))):
+                with (self.subTest(model=model, command=key), patch.object(w, "queue_request") as queue,
+                      patch.object(Gtk, "AlertDialog") as dialog):
+                    w.render(base)
+                    w.render(replace(base))
+                    w.show_page("playback")
+                    button = w.path_buttons["optical"] if key == "default" else w.output_buttons["Casque"]
+                    button.emit("clicked")
+                    dialog.return_value.choose.assert_called_once()
+                    finish = dialog.return_value.choose.call_args.args[-1]
+                    w.render(changed)
+                    w.render(base)
+                    w.render(replace(base))
+                    self.assertIsNotNone(w.ready_optical)
+                    self.assertIsNotNone(w.ready_target)
+                    dialog.return_value.choose_finish.return_value = 1
+                    finish(dialog.return_value, Mock())
+                    queue.assert_not_called()
+
+    def test_native_direct_silence_and_external_default(self):
+        from test_session_defaults import native_sample
+
+        w = self.window
+        base = native_sample()
+        direct = replace(base, card=replace(base.card, processing="Direct", pcm=(44100, 2),
+                         settings=dict(base.card.settings, direct=audio.Setting(True, (False, True), True))))
+        with patch.object(w, "queue_request") as queue:
+            w.render(direct)
+            w.show_page("playback")
+            w.render(replace(direct))
+            button = w.path_buttons["optical"]
+            self.assertFalse(button.is_sensitive())
+            self.assertIn("Direct", button.get_tooltip_text())
+            digital = native_sample(digital=True)
+            app = audio.PlaybackApplication("Pinned", "Analog", 48000, None, running=True, sink_nodes=(21,))
+            w.render(replace(digital, session=replace(digital.session, playback_active=True, applications=(app,))))
+            self.assertTrue(w.path_buttons["optical"].has_css_class("capture-selected"))
+            self.assertEqual(w.path_view, "analog")
+            w.render(digital)
+            self.assertEqual(w.path_view, "optical")
+            queue.assert_not_called()
+
     def test_demo_readback_and_formats(self):
         w = self.window
         with patch.object(w, "queue_request") as queue:
@@ -293,6 +429,77 @@ class PlaybackPageTest(unittest.TestCase):
             meter.sample_time = GLib.get_monotonic_time()
             w.playback_meter_changed()
             self.assertEqual(self.bass_radii(room), [])
+
+    def test_ae7_surround_room_and_volume(self):
+        from gi.repository import GLib
+        from test_gtk_resize import pump_until
+        from test_rate_preferences import ae7
+
+        w = self.window
+        sample = ae7(mode="DSP", channels=6)
+        layout = audio.ae9_card.SURROUND_CHANNELS
+        route = replace(sample.session.playback_route, name=audio.ae7.SPEAKERS_51, ae7_channels=layout)
+        monitor = audio.PlaybackMonitor(sample.card.pci, route.serial, route.name, route.profile,
+                                        sample.generation, channels=layout, rate=44100)
+        stream = audio.PlaybackApplication("Plex", "Analogique", 44100, None, sink_nodes=(21,), running=True)
+        session = replace(sample.session, playback_route=route, monitor=monitor, analog_node=21,
+                          applications=(stream,), stereo_gains=None, ae7_surround=(1.,) * 6,
+                          wireplumber_seen=True, default_output="analogique", speaker_test_output=(1.,) * 12,
+                          node_rate=44100, node_format="S32LE")
+        settings = dict(sample.card.settings, speakers=audio.Setting("5.1", ("5.1",), True),
+                        mirror=audio.Setting(False, (False, True), True))
+        card = replace(sample.card, driver="0.15.1", module=audio.ae9.DRIVER, pcm=(44100, 6),
+                       pcm_endpoint="pcm0p", pcm_started="12.30", pcm_format="S32_LE",
+                       master_raw=180, master_enabled=True, settings=settings)
+        snap = replace(sample, card=card, session=session)
+        with patch.object(w.playback_meter, "start"), patch.object(w, "queue_request") as queue:
+            w.render(snap)
+            w.render(replace(snap))
+            w.show_page("playback")
+            w.present()
+            room = w.channel_plan.room
+            pump_until(lambda: "LFE" in room.positions and not w.resize_animations_paused)
+            meter = w.playback_meter
+            self.assertEqual(meter.requested, monitor)
+            meter.target = monitor
+            meter.levels = (-9., -10., -11., -12., -13., -14.)
+            meter.sample_time = GLib.get_monotonic_time()
+            w.playback_meter_changed()
+            self.assertEqual(room.levels, dict(zip(layout, meter.levels)))
+            self.assertEqual(set(room.origins), set(layout))
+            self.assertEqual(len(self.bass_radii(room)), 3)
+            meter.levels = (-float("inf"),) * 6
+            w.playback_meter_changed()
+            self.assertFalse(room.origins)
+            plan = w.channel_plan
+            self.assertTrue(plan.start.is_sensitive())
+            with patch.object(w, "choose_dialog") as dialog:
+                plan.buttons["LFE"].emit("clicked")
+                prompt, accept = dialog.call_args.args
+                self.assertEqual(prompt.get_default_button(), 0)
+                answer = Mock()
+                answer.choose_finish.return_value = 1
+                w.deferred_snapshot = replace(snap, card=replace(card, master_raw=179))
+                accept(answer, None)
+                queue.assert_not_called()
+                w.deferred_snapshot = None
+                plan.start.emit("clicked")
+                dialog.call_args.args[1](answer, None)
+                change = dict(channels=layout, mint_expected=audio.channel_test_basis(snap))
+                queue.assert_called_once_with(snap.playback_target(), **change)
+                self.assertFalse(w.refuse_ae9_request(snap, snap.playback_target(), change))
+                w.sync_channel_plan()
+                self.assertTrue(plan.stop.get_visible())
+                token = w.test_cancel
+                plan.stop.emit("clicked")
+                self.assertTrue(token.is_set())
+                w.test_cancel = None
+                queue.reset_mock()
+                w.sync_controls()
+            self.assertTrue(w.scale.is_sensitive())
+            w.scale.set_value(50)
+            pump_until(lambda: queue.called)
+            queue.assert_called_once_with(snap.playback_target(), percent=50)
 
     def test_measured_channels_and_optical_are_independent(self):
         from gi.repository import GLib

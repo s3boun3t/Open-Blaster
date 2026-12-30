@@ -13,7 +13,8 @@ RECIPES = ("VERSION", "meson.build", "python/meson.build", "po/meson.build",
            "packaging/build_proof.py")
 PRODUCERS = {
     "native": (("python/pipewire_writer.c", "python/meter_peaks.c", "python/peq.c", "python/tone.c", "python/tone.h",
-                "python/pipewire_graph.c"),
+                "python/pipewire_graph.c", "python/pipewire_graph.h", "python/event_journal.c",
+                "python/event_journal.h"),
                "python/pipewire_writer.so"),
     "catalog": (("po/openblaster-python-fr.po",), "po/openblaster.mo"),
 }

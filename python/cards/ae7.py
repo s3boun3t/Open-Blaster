@@ -4,10 +4,10 @@ from dataclasses import replace
 
 import rate_preferences as rates
 from i18n import gettext_text as tr
-from audio_types import CardState, Session, route_binding, volume_percent
+from audio_types import CardState, Session, route_binding, route_identity, volume_percent
 import kit_boards as boards
-from sbae9kit import mixer
-from . import common
+from sbae9kit import ae9, mixer
+from . import ae9 as ae9_card, common
 from .common import EQ_CONTROLS, EQ_BAND_KEYS, bass_supported, equalizer_path
 
 # Control names and wpctl volume convention from SbAe9-SBC 0.25.0.
@@ -117,12 +117,37 @@ def ae7_reported_path(card):
     return None
 
 
+def native_output(card):
+    setting = card.settings.get("output")
+    if (card.key == "ae7" and card.alsa and card.module == ae9.DRIVER and card.mixer_readable
+            and card.pci and card.pci_id in ae9_card.PCI_IDS and card.subsystem_id == "1102:0081"
+            and ae9_card.single_port_driver(card.driver) and setting and setting.writable
+            and not setting.inactive and setting.choices == tuple(ae9_card.PORTS)
+            and ae9_card.PORTS.get(setting.value) == card.output):
+        return card.output
+
+
+def speaker_channels(route):
+    if route.name == ae9_card.UPSTREAM_OUTPUT_PORT and route.output == "Enceintes":
+        if route.profile_name in ae9_card.ACP_SURROUND:
+            return 6
+        if route.profile_name in ae9_card.ACP_STEREO:
+            return 2
+    return {SPEAKERS_STEREO: 2, SPEAKERS_51: 6}.get(route.name)
+
+
 def playback_controls(card: CardState, session: Session):
     """An ACP route can remain usable without stereo level controls."""
     route = session.playback_route
     if (not route or route.output != card.output or session.volume is None
             or not ((route.hw_volume and card.master_writable) or (route.hw_mute and card.switch_writable))):
         return None
+    if speaker_channels(route) == 6:
+        surround = (session.channels == 6 and session.ae7_surround is not None
+                    and route_identity(route) and card.pcm_confirmed
+                    and (not card.pcm or card.pcm[1] == 6)
+                    and card.processing != "Direct")
+        return surround and route.hw_volume and card.master_writable, False
     stereo = session.channels == 2 and session.stereo_gains is not None
     return stereo and route.hw_volume and card.master_writable, stereo and route.hw_mute and card.switch_writable
 
@@ -146,7 +171,10 @@ def alternate_profile(profile_name, profiles, candidates):
         and any(r.get("name") == other_port and r.get("available") != "no"
                 and p["index"] in (r.get("profiles") or []) for r in candidates)
     ]
-    return matches[0] if len(matches) == 1 else None
+    if (len(matches) == 1 and 0 <= matches[0] < 2**31
+            and sum(p.get("index") == matches[0] for p in profiles) == 1):
+        return matches[0], other_name
+    return None, None
 
 
 def capture_choices(settings, key, setting):
@@ -253,9 +281,18 @@ def choices_for(snapshot, key, target, *, choices_for, headphone_profiles):
     card, session = snapshot.card, snapshot.session
     if key == "stream_layout":
         route = target.route
+        if route.name == ae9_card.UPSTREAM_OUTPUT_PORT:
+            clock = session.graph_clock
+            if (ae9_card.active_value(card.settings, "direct") is not False
+                    or clock and clock.forced_rate and clock.forced_rate not in card.dsp_rates):
+                return ()
         if (route_binding(target) and card.output == "Enceintes" and (card.processing or "").startswith("DSP")
-                and type(route.device_id) is int and type(route.device_serial) is int
-                and route.alternate_profile is not None and session.channels in (2, 6)):
+                and session.wireplumber_seen and session.default_output == "analogique"
+                and session.analog_node == route.node_id and len(session.configured_sinks) <= 1
+                and None not in session.configured_sinks
+                and session.ae7_device == (route.device_id, route.device_serial, route.profile)
+                and route.alternate_profile is not None and route.alternate_profile_name
+                and session.channels in (2, 6) and speaker_channels(route) == session.channels):
             return (6 if session.channels == 2 else 2,)
         return ()
     if key in EQ_CONTROLS or key == "eq_flat":
@@ -272,6 +309,8 @@ def choices_for(snapshot, key, target, *, choices_for, headphone_profiles):
         route = target.route
         if not route_binding(target):
             return ()
+        if route.name == ae9_card.UPSTREAM_OUTPUT_PORT:
+            return tuple(ae9_card.PORTS.values()) if route.profile_name in ae9_card.ACP_STEREO else ()
         if not any(choice.name == route.name for choice in route.routes):
             return ()
         return tuple(
@@ -316,5 +355,5 @@ def choices_for(snapshot, key, target, *, choices_for, headphone_profiles):
         return tuple(choice for choice in choices if choice in compatible)
     if key == "direct":
         return tuple(choice for choice in choices if choice is False or session.channels == 2)
-    # Virtualization stays forced on with AE-7 DSP. Optical paths are unqualified.
+    # Neither virtualization nor the optical switches are written here.
     return choices if key == "filter" else ()

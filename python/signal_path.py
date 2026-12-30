@@ -281,6 +281,11 @@ class SignalPathDiagram(Gtk.Overlay):
             self.active = active
             self.sync_animation()
 
+    def restart(self):
+        """Send the pulse from the source again. The path itself has not changed."""
+        self.phase = 0.
+        self.origin = self.next_frame = 0
+
     def track_visible(self):
         root = self.get_root()
         viewport = getattr(root, "scroll", None)

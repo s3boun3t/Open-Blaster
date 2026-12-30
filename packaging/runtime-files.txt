@@ -30,6 +30,7 @@ python/audio_core/__init__.py
 python/audio_core/card_readback.py
 python/audio_core/graph.py
 python/audio_core/levels.py
+python/audio_core/link_history.py
 python/audio_core/routes.py
 python/audio_core/rate_control.py
 python/audio_core/processing.py
@@ -37,6 +38,8 @@ python/audio_core/effects.py
 python/audio_core/profiles.py
 python/audio_core/listening.py
 python/audio_core/targets.py
+python/audio_core/zxr_routing.py
+python/audio_core/zxr_routing.lua
 python/audio_math.py
 python/audio_observer.py
 python/audio_simulation.py

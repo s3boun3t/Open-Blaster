@@ -279,7 +279,7 @@ def channel_block(layout, channel, start, *, _producer=None):
     return producer(layout, channel, start)
 
 
-def zxr_pcm(card):
+def test_pcm(card):
     if card.pcm:
         return card.pcm_endpoint, card.pcm_started, card.pcm, card.pcm_format
 
@@ -287,8 +287,17 @@ def zxr_pcm(card):
 def channel_test_basis(snapshot):
     if snapshot.card and snapshot.card.key == "zxr":
         basis = zxr_test_basis(snapshot)
-        return (basis, zxr_pcm(snapshot.card)) if basis else None
-    return ae9_setup_basis(snapshot)
+        return (basis, test_pcm(snapshot.card)) if basis else None
+    if snapshot.card and snapshot.card.key == "ae7":
+        if not test_layout(snapshot):
+            return None
+        card, session = snapshot.card, snapshot.session
+        return (snapshot.playback_target(), card.driver, card.module_build_id, card.module_srcversion,
+                card.pci_id, card.subsystem_id, card.master_raw, card.master_enabled, card.settings,
+                session.configured_sinks, session.volume, session.speaker_test_output)
+    if snapshot.card and snapshot.card.key == "ae9" and testable_channels(snapshot):
+        return (ae9_setup_basis(snapshot), snapshot.session.speaker_test_output,
+                snapshot.card.settings.get("mirror"))
 
 
 def test_channels(target, channels, cancelled, on_channel, *, expected=None,
@@ -305,7 +314,7 @@ def test_channels(target, channels, cancelled, on_channel, *, expected=None,
         return first, refused
     route = target.route
     binding = (writer.bound(target.generation, route.node_id, route.serial, route.device_id, route.device_serial)
-               if target.model == "zxr" else nullcontext())
+               if target.model in ("ae7", "zxr") else nullcontext())
     try:
         with binding:
             return stream_channels(first, target, channels, cancelled, on_channel, expected, writer,
@@ -318,7 +327,7 @@ def stream_channels(first, target, channels, cancelled, on_channel, expected, wr
                     refused, observe, session_environment, Thread, TEST_TOKEN):
     layout = test_layout(first)
     zxr = target.model == "zxr"
-    pcm = expected[1] if zxr else None
+    pcm = expected[1] if zxr else test_pcm(first.card)
     stream = ()
     try:
         producer = NativeTone()
@@ -411,28 +420,28 @@ def stream_channels(first, target, channels, cancelled, on_channel, expected, wr
                     break
                 if done.is_set() or proc.poll() is not None:
                     raise WriteRefused(incomplete)
-                if zxr and now >= observed_at + .18:
+                if now >= observed_at + .18:
                     raise WriteRefused(tr("Test interrupted: check exceeded 180 ms."))
                 if snap.playback_target() != target or test_layout(snap) != layout:
                     raise changed
                 linked = snap.session.ae9_test_links == tuple(sorted(layout))
-                if zxr:
-                    current = zxr_pcm(snap.card)
-                    links = snap.session.zxr_test_stream
-                    if not writer.matches(target.generation) or zxr_test_basis(snap) != expected[0]:
-                        raise changed
-                    if pcm and current != pcm:
-                        raise WriteRefused(tr("Test interrupted: PCM changed."))
-                    if stream and links != stream:
-                        raise WriteRefused(tr("Test interrupted: playback stream changed."))
-                    pcm = current
-                    ready = linked and pcm and links and snap.session.playback_active
-                    if ready:
-                        stream = links
-                else:
-                    if ae9_setup_basis(snap) != expected:
-                        raise WriteRefused(refused)
-                    ready = linked and snap.card.pcm and snap.card.pcm_endpoint == "pcm0p" and snap.card.processing
+                current = test_pcm(snap.card)
+                links = snap.session.zxr_test_stream if zxr else snap.session.speaker_test_stream
+                basis = zxr_test_basis(snap) if zxr else channel_test_basis(snap)
+                if not writer.matches(target.generation) or basis != (expected[0] if zxr else expected):
+                    raise changed
+                if pcm and current != pcm:
+                    raise WriteRefused(tr("Test interrupted: PCM changed."))
+                if stream and links != stream:
+                    raise WriteRefused(tr("Test interrupted: playback stream changed."))
+                pcm = current
+                ready = linked and pcm and links and snap.session.playback_active
+                if ready and target.model == "ae9":
+                    monitor = snap.ae9_playback_pcm()
+                    ready = (monitor and monitor.channels == layout and monitor.serial == target.route.serial
+                             and snap.card.pcm_endpoint == "pcm0p" and snap.card.processing)
+                if ready:
+                    stream = links
                 if start is None and now >= deadline:
                     raise WriteRefused(tr("Test unavailable: playback not ready in 2 s."))
                 if not ready:
@@ -450,7 +459,7 @@ def stream_channels(first, target, channels, cancelled, on_channel, expected, wr
                         if lane != channel or frames != duration:
                             raise WriteRefused(incomplete)
                         break
-                    lease = (channel, min(start + .85, (observed_at if zxr else now) + .18))
+                    lease = (channel, min(start + .85, observed_at + .18))
                 cancelled.wait(.03)
             lease = (None, 0)
             if cancelled.is_set() or writer.closing.is_set():
@@ -470,16 +479,18 @@ def stream_channels(first, target, channels, cancelled, on_channel, expected, wr
             pass
     if error is not None:
         error = (tr("Test interrupted: output or settings changed.")
-                 if zxr and emitted and error is changed else str(error))
+                 if emitted and error is changed else str(error))
     final = observe()
     if writer.closing.is_set():
         cancelled.set()
-    if not error and not cancelled.is_set() and zxr:
+    if not error and not cancelled.is_set():
         # The player consumed every channel before shutdown. Its PCM may now
         # be between running and closed. Keep the final check independent.
         if not writer.matches(target.generation) or final.playback_target() != target:
             error = tr("Test sent. Output unconfirmed.")
-        elif (basis := zxr_test_basis(final)) != expected[0]:
+        elif not zxr and channel_test_basis(final) != expected:
+            error = tr("Test sent. Final check inconclusive.")
+        elif zxr and (basis := zxr_test_basis(final)) != expected[0]:
             if basis:
                 error = tr("Test sent. Settings changed.")
             elif not zxr_test_pcm_valid(final.card, final.session, final.session.analog_pcm == "1"):

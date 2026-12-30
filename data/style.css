@@ -195,6 +195,15 @@ scale.ob-volume-fader:disabled slider {
 }
 .identity-disclosure:hover { text-decoration: underline; }
 .identity-details { border-top: 1px solid @ob_line; padding-top: 15px; }
+.diagnostic-routes flowboxchild { padding: 0; }
+.diagnostic-routes button:checked {
+  background-color: @ob_accent_soft;
+  color: @ob_accent;
+}
+.diagnostic-default { padding: 0; }
+.diagnostic-row { padding: 8px 0; border-bottom: 1px solid @ob_line; }
+.diagnostic-arrow { color: @ob_accent; font-size: 1.25em; font-weight: 650; }
+.diagnostic-unconfirmed { color: @ob_red; font-weight: 650; }
 .identity-code { font-family: monospace; }
 .identity-copy {
   min-height: 28px;

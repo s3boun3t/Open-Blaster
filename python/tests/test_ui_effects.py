@@ -22,6 +22,30 @@ class EffectsPageTest(TestCase):
         window.queue_request = Mock()
         return window
 
+    def test_sbx_master_uses_the_same_approval_on_ae7_and_zxr(self):
+        from test_rate_preferences import ae7, zxr
+        window = self.window("Modes")
+        first = replace(ae7(mode="DSP"), clock_observation=(4, audio.rates.RatePlan(0, 0)))
+        second = replace(zxr(), core_generation=3)
+        with patch.object(Gtk, "AlertDialog") as dialog:
+            for snap in (first, second):
+                with self.subTest(card=snap.card.key):
+                    window.render(snap)
+                    window.render(replace(snap))
+                    window.show_page("sbx")
+                    toggle = next(w for w, key in window.setting_widgets if key == "sbx_master")
+                    self.assertTrue(toggle.is_sensitive())
+                    toggle.emit("clicked")
+                    window.queue_request.assert_not_called()
+                    self.assertIn("96000", dialog.call_args.kwargs["detail"])
+                    response = dialog.return_value
+                    response.choose_finish.return_value = 1
+                    response.choose.call_args.args[2](response, None)
+                    self.assertEqual(window.queue_request.call_args.kwargs["processing"], "SBX")
+                    self.assertEqual(window.queue_request.call_args.kwargs["approved_mode"],
+                                     audio.clock_consent(snap, mode="SBX"))
+                    window.queue_request.reset_mock()
+
     def test_loss_and_reappearance_of_each_card_on_both_pages(self):
         window = self.window("Loss")
         absent = audio.Snapshot(None, "Identité de la carte Creative non confirmée.")

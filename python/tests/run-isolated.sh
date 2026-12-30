@@ -135,6 +135,12 @@ print("Relevé de simulation AE-9 confirmé.")
         # pkg-config supplies separate compiler and linker arguments.
         # shellcheck disable=SC2046
         cc -std=gnu11 -O2 "$fixtures/$probe" -o "$temp/probe" $(pkg-config --cflags --libs libpipewire-0.3)
+        if test "$bench" = metadata; then
+            # shellcheck disable=SC2046
+            cc -std=gnu11 -O2 "$fixtures/probe-journal.c" -o "$temp/probe-journal" \
+                $(pkg-config --cflags --libs libpipewire-0.3) -lm
+            "$temp/probe-journal"
+        fi
         exec dbus-run-session -- /usr/bin/python3 -B "python/tests/${bench}_pipewire.py"
         ;;
     *) printf 'Usage: %s distribution (GTK and PipeWire tests via Meson)\n' "$0" >&2; exit 2 ;;

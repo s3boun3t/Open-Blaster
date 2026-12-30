@@ -99,6 +99,145 @@ class ApplicationVersionTest(unittest.TestCase):
             (system / "open-blaster").unlink()
             self.assertFalse(diagnostic.coexisting_installations(user, system))
 
+    def test_routes_compare_and_filter_without_commands(self):
+        from dataclasses import replace
+        import audio
+        from i18n import gettext_text as tr
+
+        app = Gtk.Application(application_id="org.openblaster.TestRoutes",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1080, 780))
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+        base = audio.demo("zxr")
+        player = audio.PlaybackApplication("VLC", "Analog", 48000, None, serial=7, sink_nodes=(21,))
+        other = replace(player, title="Radio", serial=8, sink_nodes=(22,))
+        before = replace(base, session=replace(base.session, applications=(player, other),
+                         analog_node=21, optical_node=22, analog_pcm="0"))
+        after = replace(before, session=replace(before.session, applications=(other,),
+                        zxr_playback_nodes=frozenset({7, 8})))
+        with patch.object(window, "queue_request") as queue:
+            window.render(before)
+            window.show_page("diagnostic")
+            panel = window.panels[2]
+
+            def button(text):
+                return next(item for item in descendants(panel)
+                            if isinstance(item, Gtk.Button) and item.get_label() == tr(text))
+
+            def labels():
+                return {item.get_text() for item in descendants(panel) if isinstance(item, Gtk.Label)}
+
+            self.assertIn("VLC", labels())
+            self.assertIn("S/PDIF", labels())
+            self.assertNotIn(tr("Observed"), labels())
+            self.assertFalse(button("Last comparison").get_parent().get_visible())
+            self.assertFalse(button("Changed").get_parent().get_visible())
+            button("Save current outputs").emit("clicked")
+            window.render(after)
+            button("Compare outputs").emit("clicked")
+            self.assertIn(tr("Player present · link unconfirmed"), labels())
+            self.assertIn("Radio", labels())
+            button("Unconfirmed links").emit("clicked")
+            self.assertNotIn("Radio", labels())
+            self.assertIn("VLC", labels())
+            button("Unconfirmed links").emit("clicked")
+            self.assertIn("Radio", labels())
+            button("Unconfirmed links").emit("clicked")
+            button("Current outputs").emit("clicked")
+            self.assertNotIn("VLC", labels())
+            self.assertIn("Radio", labels())
+            button("Last comparison").emit("clicked")
+            self.assertIn("VLC", labels())
+            button("Unconfirmed links").emit("clicked")
+            copy = next(item for item in descendants(panel)
+                        if isinstance(item, Gtk.Button) and item.get_tooltip_text() == tr("Copy report"))
+            copy.emit("clicked")
+            clipboard = window.get_clipboard()
+            result = []
+            clipboard.read_text_async(None, lambda clip, ready: result.append(clip.read_text_finish(ready)))
+            settle()
+            self.assertTrue(result)
+            self.assertIn(tr("Last comparison"), result[0])
+            self.assertIn(tr("Before") + " · ", result[0])
+            self.assertNotIn("Radio", result[0])
+            window.render(replace(after, session=replace(after.session, default_sink="Other output")))
+            self.assertFalse(button("Unconfirmed links").get_active())
+            self.assertIn("Radio", labels())
+            self.assertNotIn("VLC", labels())
+            window.render(before)
+            button("Save current outputs").emit("clicked")
+            window.render(replace(after, session=replace(after.session, zxr_playback_nodes=None)))
+            button("Compare outputs").emit("clicked")
+            self.assertIn(tr("Destination unconfirmed"), labels())
+            self.assertTrue(any(value.startswith(tr("Before") + " · ") for value in labels()))
+            button("Current outputs").emit("clicked")
+            button("Save current outputs").emit("clicked")
+            unlinked = replace(player, serial=9, sink_nodes=())
+            uncertain = replace(player, serial=10, sink_nodes=(21, 22))
+            window.render(replace(after, session=replace(after.session, applications=(other, unlinked, uncertain))))
+            button("Compare outputs").emit("clicked")
+            button("Unconfirmed links").emit("clicked")
+            self.assertIn(tr("No confirmed link"), labels())
+            self.assertIn(tr("Destination unconfirmed"), labels())
+            self.assertNotIn(tr("New stream"), labels())
+            self.assertNotIn("Radio", labels())
+            queue.assert_not_called()
+
+    def test_route_history_follows_inventory_only_refresh(self):
+        from concurrent.futures import Future
+        from dataclasses import replace
+        from unittest.mock import Mock
+        import audio
+
+        app = Gtk.Application(application_id="org.openblaster.TestInventory",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1080, 780))
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+        base = audio.demo("zxr")
+        before = replace(base, session=replace(base.session, zxr_playback_nodes=frozenset({17})))
+        after = replace(before, session=replace(before.session, zxr_playback_nodes=frozenset()))
+        self.assertEqual(before, after)
+        with patch.object(window, "worker", Mock()):
+            window.render(before)
+            window.show_page("diagnostic")
+            window.render(before)
+            for sample in (after, before):
+                window.pending = Future()
+                window.pending.set_result(sample)
+                window.refreshed(window.pending)
+                self.assertEqual(window.route_history.current.inventory, sample.session.zxr_playback_nodes)
+
+    def test_ae9_route_filter_retains_focus(self):
+        from dataclasses import replace
+        import audio
+        from i18n import gettext_text as tr
+
+        app = Gtk.Application(application_id="org.openblaster.TestRouteFocus",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1080, 780))
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+        window.present()
+        window.show_page("diagnostic")
+        settle()
+        panel = window.panels[2]
+        button = next(item for item in descendants(panel)
+                      if isinstance(item, Gtk.Button) and item.get_label() == tr("Unconfirmed links"))
+        base = window.snapshot
+        player = audio.PlaybackApplication("Radio", "Unknown", 48000, None, serial=17)
+        window.render(replace(base, session=replace(base.session, applications=(player,), default_sink="Other")))
+        button.emit("clicked")
+        button.grab_focus()
+        window.render(replace(base, session=replace(base.session, applications=(player,), default_sink="Other 2")))
+        self.assertIs(window.panels[2], panel)
+        self.assertTrue(button.get_active())
+        self.assertIs(window.get_focus(), button)
+
     def test_diagnostic_without_card_shows_running_installation(self):
         import audio
 

@@ -44,6 +44,40 @@ class Blob(C.Structure):
     _fields_ = [("revision", C.c_uint64), ("size", C.c_uint64)]
 
 
+class Event(C.Structure):
+    """One received notification, see event_journal.h."""
+    _fields_ = [("sequence", C.c_uint64), ("time_ns", C.c_uint64), ("generation", C.c_uint64),
+                ("serial", C.c_uint64), ("peer_serial", C.c_uint64 * 2),
+                ("before", C.c_int64 * 3), ("after", C.c_int64 * 3),
+                ("id", C.c_uint32), ("peer", C.c_uint32 * 2),
+                ("kind", C.c_uint16), ("change", C.c_uint16), ("key", C.c_uint16), ("flags", C.c_uint16),
+                ("reserved", C.c_uint32)]
+
+
+class JournalPolicy(C.Structure):
+    _fields_ = [("max_age_ns", C.c_uint64), ("max_bytes", C.c_uint64),
+                ("max_events", C.c_uint32), ("reserved", C.c_uint32)]
+
+
+class JournalCursor(C.Structure):
+    _fields_ = [("session", C.c_uint64), ("next", C.c_uint64)]
+
+
+class JournalStatus(C.Structure):
+    _fields_ = [("session", C.c_uint64), ("first", C.c_uint64), ("next", C.c_uint64), ("lost", C.c_uint64),
+                ("expired", C.c_uint64), ("overflowed", C.c_uint64), ("generation", C.c_uint64),
+                ("now_ns", C.c_uint64), ("cursor", JournalCursor), ("flags", C.c_uint32), ("error", C.c_int32)]
+
+
+KIND_NODE, KIND_DEVICE, KIND_PORT, KIND_LINK, KIND_METADATA = range(1, 6)
+CHANGE_ADDED, CHANGE_REMOVED, CHANGE_STATE, CHANGE_FORMAT, CHANGE_VALUE = range(1, 6)
+KNOWN_BEFORE, KNOWN_AFTER = 1, 2
+SESSION_CHANGED, MORE, INCOMPLETE, FAILED = 1, 2, 4, 8
+KEY_FORCE_RATE, KEY_FORCE_QUANTUM = 2, 4
+LINK_ACTIVE = 4
+JOURNAL_BATCH = 256
+
+
 @lru_cache(maxsize=1)
 def load(path=LIBRARY):
     lib = C.CDLL(str(path))
@@ -59,11 +93,20 @@ def load(path=LIBRARY):
         "graph_release": (None, blob),
         "graph_reconcile": (integer, ptr),
         "graph_close": (None, slot),
+        "graph_journal": (integer, ptr, C.POINTER(JournalCursor), C.POINTER(Event), u32, C.POINTER(JournalStatus)),
+        "journal_abi": (u32,),
+        "journal_open": (integer, C.POINTER(JournalPolicy), u64, slot),
+        "journal_close": (None, slot),
+        "journal_append": (None, ptr, C.POINTER(Event), u64),
+        "journal_expire": (u64, ptr, u64),
+        "journal_read": (integer, ptr, C.POINTER(JournalCursor), u64, C.POINTER(Event), u32, C.POINTER(JournalStatus)),
     }.items():
         function = getattr(lib, f"ob_{name}_v1")
         function.restype = restype
         function.argtypes = args
-    if lib.ob_graph_abi_v1() != 1 << 16 | C.sizeof(Blob):
+    lib.ob_graph_open_v2.restype = integer
+    lib.ob_graph_open_v2.argtypes = integer, C.POINTER(JournalPolicy), slot
+    if lib.ob_graph_abi_v1() != 1 << 16 | C.sizeof(Blob) or lib.ob_journal_abi_v1() != 1 << 16 | C.sizeof(Event):
         raise OSError(errno.ENOTSUP, "Unexpected PipeWire reader ABI")
     return lib
 
@@ -120,13 +163,14 @@ def full_access(objects, client_id):
 class GraphReader:
     """One Core, one owner. Terminal after its first error."""
 
-    def __init__(self, environment, deadline=None):
+    def __init__(self, environment, deadline=None, *, journal=None):
         self.lib = library()
         self.handle = C.c_void_p()
+        self.cursor = JournalCursor()
         self.revision = 0
         self.client_id = None
         descriptor, self.endpoint = connect(environment, deadline)
-        check(self.lib.ob_graph_open_v1(descriptor, C.byref(self.handle)))
+        check(self.lib.ob_graph_open_v2(descriptor, journal, C.byref(self.handle)))
         try:
             self.fd = check(self.lib.ob_graph_fd_v1(self.handle))
         except BaseException:
@@ -158,6 +202,29 @@ class GraphReader:
             raise PermissionError(errno.EACCES, "Restricted PipeWire client")
         self.revision = revision
         return objects, live
+
+    def events(self):
+        """The events confirmed by the view last read, and how many were lost.
+
+        Later notifications stay in the journal until read() returns their view.
+        """
+        rows, lost = [], 0
+        batch, status = (Event * JOURNAL_BATCH)(), JournalStatus()
+        while True:
+            count = check(self.lib.ob_graph_journal_v1(self.handle, C.byref(self.cursor), batch, JOURNAL_BATCH,
+                                                       C.byref(status)))
+            lost += status.lost
+            confirmed = next((i for i in range(count) if batch[i].generation > self.revision), count)
+            rows.extend(Event.from_buffer_copy(batch[i]) for i in range(confirmed))
+            self.cursor = JournalCursor(status.session, status.cursor.next - count + confirmed)
+            if confirmed < count or not status.flags & MORE:
+                return rows, lost
+
+    def status(self):
+        """Session, limits and barrier of the journal, without reading any event."""
+        status = JournalStatus()
+        check(self.lib.ob_graph_journal_v1(self.handle, C.byref(self.cursor), None, 0, C.byref(status)))
+        return status
 
     def reconcile(self):
         check(self.lib.ob_graph_reconcile_v1(self.handle))

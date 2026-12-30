@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise consent and metadata topology on an isolated PipeWire server."""
 from contextlib import ExitStack
+import ctypes as C
 from dataclasses import replace
+import errno
 import json
 import os
 import signal
@@ -14,6 +16,7 @@ from unittest.mock import patch
 import audio
 from audio_writer import AudioWriter, WriteRefused
 from audio_observer import GraphMonitor, relevant
+from audio_core.link_history import LinkHistory
 from banc import Probe, call, env, launch, wait_socket
 from mixer_pipewire import refuse
 import pipewire_native
@@ -360,6 +363,143 @@ def verify_reader_failures(core, probe):
         monitor.close()
 
 
+def verify_first_interface():
+    """A caller of the first ABI gets the same inventory, and no journal."""
+    lib, first = pipewire_native.library(), C.c_void_p()
+    descriptor, _ = pipewire_native.connect(env)
+    assert lib.ob_graph_open_v1(descriptor, C.byref(first)) == 0
+    second = pipewire_native.GraphReader(env)
+    try:
+        views = []
+        for handle in (first, second.handle):
+            blob = C.POINTER(pipewire_native.Blob)()
+            assert lib.ob_graph_read_v1(handle, 0, time.monotonic_ns() + 3 * 10**9, C.byref(blob)) == 0
+            rows, live = json.loads(C.string_at(C.addressof(blob.contents) + C.sizeof(pipewire_native.Blob),
+                                                blob.contents.size).decode())
+            lib.ob_graph_release_v1(blob)
+            views.append({row["id"]: row for row in rows if not row["type"].endswith(":Client")})
+            assert views[-1].keys() <= set(live)
+            status = lib.ob_graph_journal_v1(handle, pipewire_native.JournalCursor(), None, 0,
+                                             pipewire_native.JournalStatus())
+            assert status == -errno.ENOTSUP
+        assert views[0] == views[1] and views[0]
+    finally:
+        second.close()
+        lib.ob_graph_close_v1(C.byref(first))
+    assert not first
+    print("Interface v1 : même inventaire, aucun journal.")
+
+
+def verify_journal(core, probe):
+    """Real transitions between two reads, a slow reader and a lost server."""
+    policy = pipewire_native.JournalPolicy(300 * 10**9, 2 * 1024 * 1024, 4096)
+    names = {value: name for name, value in vars(pipewire_native).items() if name.startswith("KIND_")}
+    with ExitStack() as stack:
+        source, source_serial = probe.create("node", "journal-source")
+        sink, sink_serial = probe.create("node", "journal-sink")
+        stack.callback(probe.send, "drop", "journal-sink")
+        stack.callback(probe.send, "drop", "journal-source")
+        channels = [(f"journal-source:monitor_{name}", f"journal-sink:playback_{name}") for name in ("FL", "FR")]
+
+        def connect():
+            for pair in channels:
+                # An adapter publishes its ports after the node itself.
+                for _ in range(80):
+                    if not call("pw-link", *pair, check=False).returncode:
+                        break
+                    time.sleep(.025)
+                else:
+                    raise AssertionError(f"Ports never linked: {pair}")
+
+        connect()
+        reader = pipewire_native.GraphReader(env, journal=policy)
+        stack.callback(reader.close)
+        slow = pipewire_native.GraphReader(env, journal=pipewire_native.JournalPolicy(0, 2**20, 8))
+        stack.callback(slow.close)
+        history, objects = LinkHistory(), {}
+
+        def follow(done):
+            until = time.monotonic() + 5
+            received = []
+            while time.monotonic() < until:
+                changes = reader.read(.1)
+                if changes not in (None, pipewire_native.PENDING):
+                    objects.update((row["id"], row) for row in changes[0])
+                    for ident in objects.keys() - set(changes[1]):
+                        del objects[ident]
+                    events, lost = reader.events()
+                    assert not lost and all(event.generation <= reader.revision for event in events)
+                    received += events
+                    history.update(events, lost, objects.values(), time.monotonic_ns())
+                    if done(received):
+                        return received
+            raise AssertionError([(names[row.kind], row.change, row.id) for row in received])
+
+        def active():
+            return sum(row["type"].endswith(":Link") and row["info"]["state"] == "active"
+                       and (row["info"]["output-node-id"], row["info"]["input-node-id"]) == (source, sink)
+                       for row in objects.values()) == 2
+
+        assert follow(lambda _: active()) is not None
+        time.sleep(.3)
+        while reader.read() not in (None, pipewire_native.PENDING):
+            reader.events()
+        before = time.monotonic_ns()
+        for pair in channels:
+            call("pw-link", "-d", *pair)
+        connect()
+        received = follow(lambda rows: active() and sum(
+            row.kind == pipewire_native.KIND_LINK and row.change == pipewire_native.CHANGE_REMOVED for row in rows) == 2)
+        assert [row.sequence for row in received] == list(range(received[0].sequence, received[-1].sequence + 1))
+        assert before < received[0].time_ns <= received[-1].time_ns < time.monotonic_ns()
+        found, = history.reading(time.monotonic_ns()).breaks
+        assert (found.stream, found.before, found.after, found.removed) == (source_serial, sink_serial, sink_serial, True)
+        print(f"Lien perdu puis recréé : {len(received)} événements, coupure du lien "
+              f"{(found.restored_ns - found.lost_ns) / 1e6:.1f} ms, état final identique.")
+
+        for key, value in (("rate", 96000), ("rate", 0), ("quantum", 256), ("quantum", 0)):
+            set_clock(key, value)
+        keys = {pipewire_native.KEY_FORCE_RATE: "rate", pipewire_native.KEY_FORCE_QUANTUM: "quantum"}
+
+        def settings(rows):
+            return [(keys[row.key], row.before[0], row.after[0]) for row in rows if row.key in keys]
+        expected = [("rate", 0, 96000), ("rate", 96000, 0), ("quantum", 0, 256), ("quantum", 256, 0)]
+        assert settings(follow(lambda rows: len(settings(rows)) >= 4)) == expected
+        print("Fréquence et quantum forcés puis relâchés : quatre consignes distinctes dans l’ordre.")
+
+        until = time.monotonic() + 3
+        while (changes := slow.read(.2)) is not None and time.monotonic() < until:
+            pass
+        rows, lost = slow.events()
+        assert len(rows) == 8 and lost == rows[0].sequence - 1 > 0 and changes is None
+        print(f"Lecteur lent : 8 événements disponibles, {lost} pertes annoncées, inventaire toujours exact.")
+
+        verify_first_interface()
+        core.send_signal(signal.SIGSTOP)
+        try:
+            reader.reconcile()
+            assert reader.read() is pipewire_native.PENDING
+            assert reader.status().flags & pipewire_native.INCOMPLETE and reader.events() == ([], 0)
+        finally:
+            core.send_signal(signal.SIGCONT)
+        follow(lambda _: True)
+        assert not reader.status().flags & pipewire_native.INCOMPLETE
+        call("pw-cli", "permissions", str(reader.client_id), str(sink), "0610")
+        try:
+            # The notification alone may already have revoked the reader.
+            reader.reconcile()
+            while reader.read(2) is not pipewire_native.PENDING:
+                pass
+        except PermissionError:
+            pass
+        status = reader.status()
+        assert status.flags & pipewire_native.FAILED and status.error == -13 and reader.events()[1] == 0
+        renewed = pipewire_native.GraphReader(env, journal=policy)
+        stack.callback(renewed.close)
+        assert renewed.status().session > status.session and renewed.read(2) and renewed.events() == ([], 0)
+        print("Barrière incomplète, droits révoqués et nouvelle session : trois états explicites.")
+
+
 def verify_observer_monitor(direct):
     """Real monitor deltas, removals and reconnection on a private Core."""
     monitor = GraphMonitor()
@@ -397,6 +537,8 @@ def verify_observer_monitor(direct):
                 added = until(lambda objects: has_node(objects, name))
                 process = monitor.reader if direct else monitor.process
                 assert process, "Unexpected monitor transport"
+                # The second server follows a silent replacement of the socket.
+                assert monitor.link_reading().complete is (direct and not iteration)
                 set_clock("rate", 48000)
                 changed = until(lambda objects: clock(objects, 48000))
                 assert (monitor.reader if direct else monitor.process) is process, "Explicit metadata delta restarted monitor"
@@ -429,6 +571,7 @@ def main(executable=None):
         target = target_for(writer, Probe(stack, "metadata-probe"))
         verify_inventory()
         verify_reader_failures(core, Probe(stack, "barrier-probe"))
+        verify_journal(core, Probe(stack, "journal-probe"))
         initial = writer.read_clock(target)
         assert initial[1] == RatePlan(0, 0)
         set_default("elsewhere")

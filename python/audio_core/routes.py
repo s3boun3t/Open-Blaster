@@ -16,10 +16,11 @@ from audio_writer import CURRENT, Operation, WriteRefused
 from audio_observer import OBSERVATION
 from audio_math import scaled_gains
 from audio_types import OpticalPath, route_binding, route_identity, volume_percent
+from cards import ae7, ae9 as ae9_card
 from cards.ae9 import ae9_master_basis
 from cards.zxr import DIRECT_PORTS, RCA_DIRECT, ZXR_PORTS, zxr_processed_output
 from .levels import balance_reference, level_readback
-from .targets import (optical_destination, optical_rca_target, optical_return_ports,
+from .targets import (native_optical_blocker, optical_destination, optical_rca_target, optical_return_ports,
                       optical_target, direct_pcm1, requested_processing)
 
 LOG = logging.getLogger("open_blaster.audio")
@@ -104,7 +105,15 @@ def mint_context(snapshot):
 
 def optical_context(snapshot):
     manager = bool(snapshot and snapshot.session and snapshot.session.wireplumber_seen)
-    return optical_target(snapshot), mint_context(snapshot), manager
+    path = optical_target(snapshot)
+    context = path, mint_context(snapshot), manager
+    if path and path.native_model:
+        card, session = snapshot.card, snapshot.session
+        return (*context, card.driver, card.module_build_id, card.module_srcversion,
+                card.settings.get("optical"), card.settings.get("mirror"), card.optical_pcm,
+                card.ae9_optical_pcm_audio, session.optical_rate, session.optical_format,
+                session.optical_running, optical_destination(snapshot))
+    return context
 
 
 def mint_default_compatible(before, after, expected=None):
@@ -118,11 +127,17 @@ def send_optical(path, node, operation, validate, gains=(0., 0.), *, observe):
     if not writer or not node:
         return tr("PipeWire target unavailable.")
     try:
-        with writer.bound(path.generation, *node[:2], *path.device) as connection:
+        scope = {"ae9_scope": "sink"} if path.native_model == "ae9" else {}
+        with writer.bound(path.generation, *node[:2], *path.device, **scope) as connection:
             revision = writer.watch_route(connection, operation)
             fresh = observe()
             if optical_target(fresh) != path or not validate(fresh):
                 return tr("Target, profile or level changed before the command was sent.")
+            if path.native_model:
+                destination = optical_destination(fresh)
+                if (operation != Operation.SET_DEFAULT or not destination
+                        or node != (path.optical if destination == "optique" else path.analog)):
+                    return tr("Output changed since confirmation.")
             writer.enqueue(connection, revision, operation, path.default, node[2], *gains)
             writer.finish(connection)
     except WriteRefused as error:
@@ -215,7 +230,7 @@ def change_default(path, *, destination, context, port=None,
     if error:
         return observe(), partial + error
     deadline = time.monotonic() + 3
-    default_seen = False
+    default_seen = configured_seen = False
     while True:
         after = observe()
         current = optical_target(after)
@@ -228,7 +243,22 @@ def change_default(path, *, destination, context, port=None,
             output = {"analogique": tr("analog"), "optique": tr("optical")}.get(state)
             notice = tr("Target changed. Default read back: {output}. No port change requested.")
             return after, partial + notice.format(output=output or tr("unconfirmed output"))
-        if current.default == node[2]:
+        if path.native_model:
+            configured = after.session.configured_sinks
+            if (not mint_default_compatible(before, after, node[2])
+                    or configured_seen and configured != (node[2],)
+                    or requested_processing(before.card) != requested_processing(after.card)
+                    or before.card.driver != after.card.driver
+                    or before.card.settings.get("optical") != after.card.settings.get("optical")
+                    or before.card.settings.get("mirror") != after.card.settings.get("mirror")
+                    or before.card.ae9_optical_pcm_audio != after.card.ae9_optical_pcm_audio):
+                return after, tr("Device or default output changed during the switch.")
+            configured_seen = configured == (node[2],)
+            default_seen = current.default == node[2]
+            if default_seen and configured_seen and (
+                    destination == "analogique" or not native_optical_blocker(after.card, after.session)):
+                return after, None
+        elif current.default == node[2]:
             if destination == "optique":
                 return after, None
             default_seen = True
@@ -254,7 +284,7 @@ def change_default(path, *, destination, context, port=None,
                     return result, partial + tr("Observed port: {port}. ").format(port=port) + error
                 return result, None
         if CURRENT.get().closing.is_set() or time.monotonic() >= deadline:
-            reason = (tr("PCM 0 target unverified. Port unchanged.") if current.default == node[2]
+            reason = (tr("PCM 0 target unverified. Port unchanged.") if not path.native_model and current.default == node[2]
                       else tr("Default output requested but unconfirmed by WirePlumber."))
             return after, partial + reason
         time.sleep(.05)
@@ -265,6 +295,61 @@ def change_optical_rca(path, *, context, observe, switch_mint_output):
     if not path or path != optical_rca_target(before) or context != optical_context(before):
         return before, tr("Output changed since confirmation.")
     return switch_mint_output(before, path, RCA_DIRECT)
+
+
+def profile_default_matches(before, after, route):
+    """Only the replacement mapping may supersede the configured analog sink."""
+    old, new = before.session, after.session
+    return (new.configured_sinks == old.configured_sinks or
+            route and route.name == ae9_card.UPSTREAM_OUTPUT_PORT and route.sink_name
+            and old.default_output == new.default_output == "analogique"
+            and new.configured_sinks == (route.sink_name,))
+
+
+def wait_ae7_profile(before, target, value, *, observe, report):
+    """Wait for the requested Mint port, its ALSA selection and the negotiated layout."""
+    route = target.route
+    parent = route.device_id, route.device_serial
+    port, config = (ae7.SPEAKERS_51, "5.1") if value == 6 else (ae7.SPEAKERS_STEREO, "2.0")
+    native = route.name == ae9_card.UPSTREAM_OUTPUT_PORT
+    if native:
+        port = route.name
+    deadline = time.monotonic() + 4
+    while True:
+        after = observe()
+        if report:
+            report(after)
+        card, session = after.card, after.session
+        if (not card or not session or after.generation != target.generation
+                or (card.alsa, card.pci) != (target.alsa, target.pci)):
+            return after, tr("The card changed during adjustment.")
+        if session.ae7_device and (session.ae7_device[:2] != parent
+                                   or session.ae7_device[2] not in (None, route.profile, route.alternate_profile)):
+            return after, tr("The device or profile changed during the switch.")
+        current = session.playback_route
+        if native and (current and not profile_default_matches(before, after, current)
+                       or requested_processing(card) != requested_processing(before.card)
+                       or card.output != route.output):
+            return after, tr("Device or default output changed during the switch.")
+        if current and ((current.device_id, current.device_serial) != parent
+                        or current.profile not in (route.profile, route.alternate_profile)):
+            return after, tr("The device or profile changed during the switch.")
+        if current and current.profile == route.alternate_profile:
+            if (current.profile_name != route.alternate_profile_name or current.name != port
+                    or native and current.serial == route.serial):
+                return after, tr("The new profile or replacement node is unconfirmed.")
+            if (current.profile_confirmed and session.wireplumber_seen and session.default_output == "analogique"
+                    and session.ae7_device == (*parent, route.alternate_profile)
+                    and session.channels == value and card.output == "Enceintes"
+                    # The stock mapping does not set Speaker Config. Only
+                    # the local Mint speaker paths set that ALSA control.
+                    and (native or card.settings.get("speakers") and card.settings["speakers"].value == config)
+                    and card.pcm_confirmed and (not card.pcm or card.pcm[1] == value)
+                    and after.playback_target()):
+                return after, None
+        if time.monotonic() >= deadline or CURRENT.get().closing.is_set():
+            return after, tr("Switch unconfirmed: check the profile, port and default output in Mint.")
+        time.sleep(.2)
 
 
 def switch_mint_output(before, target, value, *, return_path=None,
@@ -384,7 +469,8 @@ def ae9_switch_basis(snapshot):
 
 def ae9_same_defaults(before, after, *, profile=False):
     old, new = before.session, after.session
-    if (new.configured_sinks != old.configured_sinks
+    if (new.configured_sinks != old.configured_sinks and not (
+            profile and profile_default_matches(before, after, new.ae9_analog_route))
             or new.default_output != old.default_output or new.default_capture != old.default_capture):
         return False
     if profile and old.default_output == "analogique" and old.ae9_defaults and new.ae9_defaults:
@@ -468,7 +554,9 @@ def wait_ae9_output(before, writer, connection, revision, target, index, output,
         device, current = session.ae9_device, session.ae9_analog_route
         if device and (device[:2] != parent or device[2] not in (base.profile, index if profile else base.profile)):
             return after, tr("The device or profile changed during the switch.")
-        if session.configured_sinks != before.session.configured_sinks:
+        native = profile and base.name == ae9_card.UPSTREAM_OUTPUT_PORT
+        if session.configured_sinks != before.session.configured_sinks and not (
+                native and (not current or profile_default_matches(before, after, current))):
             return after, tr("The default output changed during the switch.")
         wanted_profile = index if profile else base.profile
         if current:
@@ -478,7 +566,11 @@ def wait_ae9_output(before, writer, connection, revision, target, index, output,
             if current.profile == wanted_profile:
                 if profile and (current.profile_name != base.alternate_profile_name or current.serial == base.serial):
                     return after, tr("The new profile or replacement node is unconfirmed.")
+                count = 6 if current.profile_name in ae9_card.ACP_SURROUND else 2
                 if (session.wireplumber_seen and current.output == after.card.requested_output
+                        and (not native or current.name == base.name and session.channels == count
+                             and after.card.pcm_confirmed and (not after.card.pcm or after.card.pcm[1] == count)
+                             and after.playback_target())
                         and (current.output == output or profile
                              and before.card.requested_output != base.output
                              and current.output in (port.output for port in current.routes))

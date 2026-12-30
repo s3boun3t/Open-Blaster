@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Qualify outputs and inputs from complete PipeWire observations."""
 from dataclasses import replace
+from copy import deepcopy
 import json
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import audio
 from audio_writer import AudioWriter
@@ -58,7 +59,400 @@ def defaults(*entries):
     return {"id": 3, "type": "Metadata", "props": {"metadata.name": "default"}, "metadata": entries}
 
 
+def native_sample(model="ae7", count=2, *, phones=False, digital=False, basic=False, optical=True,
+                  analog_props=None, optical_props=None, rate=None, external=False):
+    from test_ae9_master import ae9_sample
+
+    sample = ae7(mode="DSP") if model == "ae7" else ae9_sample()
+    board = audio.boards.Card(index=2, id=sample.card.alsa, model=audio.boards.MODELS[model])
+    output = "Casque" if phones else "Enceintes"
+    controls = dict(sample.card.settings,
+                    output=audio.Setting("Headphones" if phones else "Speakers", ("Speakers", "Headphones"), True),
+                    speakers=audio.Setting("2.0" if count == 2 else "5.1", ("2.0", "5.1"), True),
+                    optical=audio.Setting(True, (False, True), True),
+                    mirror=audio.Setting(False, (False, True), True))
+    state = replace(sample.card, module=audio.ae9.DRIVER, driver="0.15.1", settings=controls,
+                    output=output, requested_output=output, ae9_port_writable=True, pcm_confirmed=True,
+                    pcm=None, optical_pcm=(None, None), ae9_optical_pcm_audio=True)
+    if model == "ae9":
+        state = replace(state, ae9_rates=(48000, 96000), ae9_surround=True)
+    parent, sink = deepcopy((device, analog))
+    parent["info"]["props"]["device.bus-path"] = f"pci-{state.pci}"
+    params = parent["info"]["params"]
+    profiles = [dict(index=n, available="yes",
+                     name=("basic:" if basic else "") + f"output:{mapping}+input:analog-stereo")
+                for n, mapping in ((2, "analog-stereo"), (6, "analog-surround-51"))]
+    profile = profiles[0 if count == 2 else 1]
+    params.update(Profile=[profile], EnumProfile=profiles, EnumRoute=[
+        dict(name="analog-output", direction="Output", index=1, profiles=[2, 6], devices=[3], available="unknown")])
+    route = params["Route"][0]
+    route.update(name="analog-output", profile=count, available="unknown")
+    layout = audio.ae9_card.STEREO_CHANNELS if count == 2 else audio.ae9_card.SURROUND_CHANNELS
+    route["props"].update(channelMap=list(layout), channelVolumes=[.125] * count, mute=False)
+    prefix = "alsa_output.pci-" + state.pci.replace(":", "_") + "."
+    mapping = "analog-stereo" if count == 2 else "analog-surround-51"
+    sink["info"]["props"].update({"node.name": prefix + mapping, "object.serial": 100 + count,
+                                  "api.alsa.pcm.stream": "playback", "device.profile.name": mapping,
+                                  "audio.channels": count})
+    spdif = deepcopy(sink)
+    spdif["id"] = 25
+    spdif["info"].update(state="suspended")
+    spdif["info"]["props"].update({"node.name": prefix + "optical_out", "object.serial": 125,
+                                   "api.alsa.pcm.device": 4, "card.profile.device": 5,
+                                   "device.profile.name": "optical_out", "audio.channels": 2})
+    sink["info"]["props"].update(analog_props or {})
+    spdif["info"]["props"].update(optical_props or {})
+    if rate:
+        spdif["info"].update(state="running", params={"Format": [
+            dict(mediaSubtype="raw", channels=2, rate=rate, format="S32LE", position=["FL", "FR"])]})
+        state = replace(state, optical_pcm=((rate, 2), "S32_LE"), ae9_running_pcms=frozenset(("pcm4p",)))
+    name = prefix + ("optical_out" if digital else mapping)
+    if external:
+        name = "HDMI"
+    objects = [parent, sink, {"id": 50, "type": "Client", "info": {
+        "props": {"application.process.binary": "wireplumber"}}},
+        defaults(entry(0, "sink", name), dict(entry(0, "sink", name), key="default.configured.audio.sink"))]
+    if external:
+        objects.append(hdmi)
+    if optical:
+        objects.append(spdif)
+    with patch("audio_core.graph.pcm_directory") as pcm, patch.object(audio, "command", return_value="Volume: 0.50"):
+        pcm.return_value.is_dir.return_value = True
+        session = audio.decode_session(json.loads(json.dumps(objects)), board, state.pci, upstream_output=output)
+    return replace(sample, card=state, session=session)
+
+
+class NativeOutputsTest(unittest.TestCase):
+    def setUp(self):
+        self.writer = MagicMock()
+        self.writer.closing.is_set.return_value = False
+        token = audio.CURRENT.set(self.writer)
+        self.addCleanup(audio.CURRENT.reset, token)
+
+    def test_native_ae7_prepared_selector_only(self):
+        for phones in (True, False):
+            before, after = native_sample(phones=not phones), native_sample(phones=phones)
+            target = before.playback_target()
+            request = dict(setting="output", value=after.card.output, mint_expected=audio.mint_context(before))
+            handle = MagicMock()
+            handle.set.side_effect = lambda name, raw, write: write(1, 2)
+            self.writer.reset_mock()
+            with (patch.object(audio, "observe", side_effect=[before, before, after]),
+                  patch.object(audio, "alsa_target_card", return_value=card),
+                  patch.object(audio, "read_settings", return_value=before.card.settings),
+                  patch.object(audio.mixer, "Mixer", return_value=handle)):
+                self.assertEqual(audio.change_setting(target, **request), (after, None))
+            self.assertEqual(handle.set.call_args.args, ("Head Unit Output", after.card.settings["output"].value))
+            self.writer.write_alsa_bound.assert_called_once()
+            self.writer.enqueue.assert_not_called()
+
+    def test_native_ae7_profile_replacement(self):
+        for count in (2, 6):
+            before, after = native_sample(count=8 - count), native_sample(count=count)
+            gap = replace(after, session=replace(after.session, playback_route=None, analog_node=None))
+            self.writer.reset_mock()
+            with (patch.object(audio, "observe", side_effect=[before, before, gap, after]),
+                  patch("audio_core.routes.time.sleep")):
+                self.assertEqual(audio.change_setting(before.playback_target(), setting="stream_layout",
+                                                      value=count, mint_expected=audio.mint_context(before)),
+                                 (after, None))
+            self.writer.enqueue.assert_called_once()
+            self.assertEqual(self.writer.enqueue.call_args.args[2:4], (audio.Operation.PROFILE, count))
+
+    def test_native_profile_keeps_family_and_rejects_foreign_configured_default(self):
+        for model in ("ae9", "ae7"):
+            for count in (2, 6):
+                with self.subTest(model=model, count=count):
+                    before, after = (native_sample(model, n, basic=True, optical=False) for n in (8 - count, count))
+                    basis = audio.ae9_switch_basis if model == "ae9" else audio.mint_context
+                    request = dict(setting="stream_layout", value=count, mint_expected=basis(before))
+                    self.assertEqual(audio.choices_for(before, "stream_layout"), (count,))
+                    self.assertTrue(before.playback_target().route.alternate_profile_name.startswith("basic:"))
+                    foreign = replace(after, session=replace(after.session, configured_sinks=("HDMI",)))
+                    for last in (after, foreign):
+                        self.writer.reset_mock()
+                        with patch.object(audio, "observe", side_effect=[before, before, last]):
+                            result, error = audio.change_setting(before.playback_target(), **request)
+                        self.writer.enqueue.assert_called_once()
+                        self.assertEqual(bool(error), last is foreign)
+
+    def test_native_ae7_single_port_and_paired_profiles(self):
+        for basic in (False, True):
+            stereo = native_sample(basic=basic, optical=not basic)
+            self.assertEqual(set(audio.choices_for(stereo, "output")), {"Casque", "Enceintes"})
+            self.assertEqual(audio.choices_for(stereo, "stream_layout"), (6,))
+            surround = native_sample(count=6, basic=basic, optical=not basic)
+            self.assertEqual(audio.choices_for(surround, "stream_layout"), (2,))
+            self.assertFalse(audio.choices_for(surround, "output"))
+            self.assertTrue(surround.playback_target().volume)
+            self.assertEqual(surround.session.ae7_surround, (.125,) * 6)
+            self.assertEqual(surround.playback_target().route.name, "analog-output")
+        self.assertIsNone(native_sample(count=6, phones=True).playback_target())
+
+    def test_native_surround_requires_hardware_support(self):
+        sample = native_sample("ae9")
+        for change in (dict(ae9_surround=False), dict(ae9_rates=())):
+            self.assertFalse(audio.choices_for(replace(sample, card=replace(sample.card, **change)), "stream_layout"))
+        sample = native_sample()
+        settings = dict(sample.card.settings, direct=audio.Setting(True, (False, True), True))
+        self.assertFalse(audio.choices_for(replace(sample, card=replace(sample.card, settings=settings)),
+                                           "stream_layout"))
+
+    def test_independent_default_and_return(self):
+        for model in ("ae7", "ae9"):
+            with self.subTest(model=model):
+                self.assertEqual(audio.optical_destination(native_sample(model)), "optique")
+                self.assertEqual(audio.optical_destination(native_sample(model, digital=True)), "analogique")
+                self.assertIsNone(audio.optical_destination(native_sample(model, basic=True)))
+                self.assertIsNone(audio.optical_destination(native_sample(model, optical=False)))
+
+    def test_native_pcm4_readback_does_not_grant_control(self):
+        for model in ("ae7", "ae9"):
+            sample = native_sample(model, rate=48000, external=True)
+            card, session = sample.card, sample.session
+            self.assertEqual(audio.optical_playback_pcm(sample), ((48000, 2), "S32_LE"))
+            self.assertIsNone(audio.optical_target(sample))
+            self.assertIsNone(audio.optical_destination(sample))
+            self.assertFalse(session.optical_path.pcm)
+            self.assertIsNone(sample.ae9_playback_monitor(optical=True))
+            for change in (dict(ae9_optical_pcm_audio=False), dict(ae9_running_pcms=frozenset()),
+                           dict(optical_pcm=((48000, 6), "S32_LE")), dict(optical_pcm=((48000, 2), "S16_LE")),
+                           dict(subsystem_id="1102:0033"), dict(module="snd_hda_intel"),
+                           dict(settings=dict(card.settings, optical=replace(card.settings["optical"], value=False)))):
+                self.assertIsNone(audio.optical_playback_pcm(replace(sample, card=replace(card, **change))))
+            for change in (dict(optical_node=71), dict(optical_running=False), dict(optical_rate=96000),
+                           dict(optical_format="F32LE"), dict(wireplumber_seen=False)):
+                self.assertIsNone(audio.optical_playback_pcm(replace(sample, session=replace(session, **change))))
+            self.assertIsNone(audio.optical_playback_pcm(replace(sample, generation=None)))
+            self.assertIsNone(audio.optical_playback_pcm(native_sample(model, rate=176400)))
+            self.assertIsNone(audio.optical_playback_pcm(native_sample(model)))
+
+    def test_native_mappings_reject_conflicts_and_recheck_rate(self):
+        for model in ("ae7", "ae9"):
+            for change in ({"api.alsa.pcm.device": 5}, {"object.serial": 102}, {"device.id": 44},
+                           {"device.profile.name": "iec958-stereo"}, {"audio.channels": 6}):
+                self.assertIsNone(audio.optical_destination(native_sample(model, optical_props=change)))
+            for rate in (44100, 48000, 88200, 96000, 176400, 192000):
+                sample = native_sample(model, rate=rate)
+                expected = "optique" if rate <= 96000 or model == "ae9" and rate == 192000 else None
+                self.assertEqual(audio.optical_destination(sample), expected)
+            wrong = native_sample(model, analog_props={"device.profile.name": "analog-surround-51"})
+            self.assertIsNone(wrong.playback_target())
+
+    def test_native_default_aborts_on_reversal_without_second_write(self):
+        for model in ("ae7", "ae9"):
+            before, after = native_sample(model), native_sample(model, digital=True)
+            waiting = replace(after, session=replace(after.session, configured_sinks=before.session.configured_sinks))
+            for drift in (before, native_sample(model, optical=False), replace(after, generation=8)):
+                self.writer.reset_mock()
+                with (patch.object(audio, "observe", side_effect=[before, before, waiting, drift]),
+                      patch("audio_core.routes.time.sleep")):
+                    result, error = audio.change_default(audio.optical_target(before), destination="optique",
+                                                         context=audio.optical_context(before))
+                self.assertTrue(error)
+                self.assertIs(result, drift)
+                self.writer.enqueue.assert_called_once()
+
+    def test_native_default_waits_for_both_metadata_and_keeps_pinned_player(self):
+        app = audio.PlaybackApplication("Pinned", "Analog", 48000, None, serial=301,
+                                        running=True, sink_nodes=(21,))
+        for model in ("ae7", "ae9"):
+            for digital in (True, False):
+                with self.subTest(model=model, optical=digital):
+                    before, after = (native_sample(model, digital=flag) for flag in (not digital, digital))
+                    before = replace(before, session=replace(before.session, applications=(app,)))
+                    after = replace(after, session=replace(after.session, applications=(app,)))
+                    path = audio.optical_target(before)
+                    node = path.optical if digital else path.analog
+                    delayed = replace(after, session=replace(after.session,
+                                                            configured_sinks=before.session.configured_sinks))
+                    self.writer.reset_mock()
+                    with (patch.object(audio, "observe", side_effect=[before, before, delayed, after]),
+                          patch("audio_core.routes.time.sleep")):
+                        result = audio.change_default(path, destination=after.session.default_output,
+                                                      context=audio.optical_context(before))
+                    self.assertEqual(result, (after, None))
+                    self.writer.enqueue.assert_called_once_with(self.writer.bound.return_value.__enter__.return_value,
+                                                               self.writer.watch_route.return_value,
+                                                               audio.Operation.SET_DEFAULT, path.default, node[2], 0., 0.)
+                    self.writer.write_alsa_bound.assert_not_called()
+                    if model == "ae9":
+                        self.assertEqual(self.writer.bound.call_args.kwargs, {"ae9_scope": "sink"})
+
+    def test_native_optical_refusals(self):
+        for model in ("ae7", "ae9"):
+            sample = native_sample(model)
+            settings = dict(sample.card.settings, optical=audio.Setting(False, (False, True), True),
+                            mirror=audio.Setting(True, (False, True), True))
+            for change in (dict(settings=settings), dict(optical_pcm=None), dict(ae9_optical_pcm_audio=False),
+                           dict(optical_pcm=((48000, 2), "S32_LE")), dict(module="snd_hda_intel"),
+                           dict(subsystem_id="1102:0033"), dict(driver="0.14.1-zxr")):
+                self.assertIsNone(audio.optical_destination(replace(sample, card=replace(sample.card, **change))))
+            self.assertIsNone(audio.optical_destination(replace(sample, generation=None)))
+            path = audio.optical_target(sample)
+            self.assertIsNone(audio.level_readback(sample, path, "volume"))
+            drift = replace(sample, generation=sample.generation + 1)
+            with patch.object(audio, "observe", side_effect=[sample, drift, drift]):
+                self.assertTrue(audio.change_default(path, destination="optique",
+                                                     context=audio.optical_context(sample))[1])
+            self.writer.enqueue.assert_not_called()
+        sample = native_sample()
+        for rate in (44100, 88200):
+            direct = replace(sample.card, processing="Direct", pcm=(rate, 2))
+            self.assertIsNone(audio.optical_destination(replace(sample, card=direct)))
+
+    def test_ae9_default_scope_excludes_route_gain_and_legacy_driver(self):
+        writer = AudioWriter()
+        writer.lib = MagicMock()
+        writer.lib.ob_pw_watch_route.return_value = 0
+        writer.card_identity = ("ae9", "AE9", 2, "0000:01:00.0", None, "0.15.1", None, "1102:0010", "1102:0071")
+        writer.require_writable_card("sink")
+        writer.ae9_scope = "sink"
+        writer.watch_route(1, audio.Operation.SET_DEFAULT)
+        for op in (audio.Operation.OPTICAL_GAIN, audio.Operation.PROFILE, audio.Operation.AE9_SOURCE):
+            with self.assertRaises(audio.WriteRefused):
+                writer.watch_route(1, op)
+        writer.card_identity = (*writer.card_identity[:5], "0.14.1-zxr", *writer.card_identity[6:])
+        with self.assertRaises(audio.WriteRefused):
+            writer.require_writable_card("sink")
+
+
 class DefaultMetadataTest(unittest.TestCase):
+    def test_ae7_mint_profile_switch_and_readback(self):
+        names = {2: "output:analog-stereo+input:analog-stereo",
+                 6: "output:analog-surround-51+input:analog-stereo"}
+        ports = {2: audio.ae7.SPEAKERS_STEREO, 6: audio.ae7.SPEAKERS_51}
+        profiles = [{"name": name, "index": count} for count, name in names.items()]
+        candidates = [dict(direction="Output", name=name, index=count, profiles=[count], devices=[3])
+                      for count, name in ports.items()]
+        client = {"id": 50, "type": "Client", "info": {"props": {"application.process.binary": "wireplumber"}}}
+
+        def observed(count):
+            parent, sink = deepcopy((device, analog))
+            params = parent["info"]["params"]
+            params.update(Profile=[profiles[0 if count == 2 else 1]], EnumProfile=profiles, EnumRoute=candidates)
+            route = params["Route"][0]
+            route.update(name=ports[count], index=count, profile=count)
+            layout = audio.ae9_card.SURROUND_CHANNELS if count == 6 else audio.ae9_card.STEREO_CHANNELS
+            route["props"].update(channelMap=list(layout), channelVolumes=[.125] * count, mute=False)
+            sink["info"]["props"].update({"audio.channels": count, "object.serial": 100 + count})
+            sink["info"]["params"] = {"Format": [dict(mediaSubtype="raw", format="S32LE",
+                                                       rate=44100, channels=count, position=list(layout))]}
+            dump = json.dumps([parent, sink, client, defaults(entry(0, "sink", "creative"))])
+            with patch.object(audio, "command", side_effect=lambda *args: dump if args[0] == "pw-dump" else "Volume: 0.50"):
+                session = audio.observe_session(card, snapshot.card.pci)
+            sample = ae7(mode="DSP", channels=count)
+            controls = dict(sample.card.settings, speakers=audio.Setting("5.1" if count == 6 else "2.0",
+                                                                         ("2.0", "5.1"), True))
+            return replace(sample, session=session, card=replace(sample.card, pcm=(44100, count), settings=controls))
+
+        writer = MagicMock()
+        writer.closing.is_set.return_value = False
+        token = audio.CURRENT.set(writer)
+        self.addCleanup(audio.CURRENT.reset, token)
+        for count in (2, 6):
+            before, after = observed(8 - count), observed(count)
+            target = before.playback_target()
+            self.assertEqual(audio.choices_for(before, "stream_layout"), (count,))
+            self.assertEqual(target.route.alternate_profile_name, names[count])
+            self.assertEqual(before.session.ae7_device, (22, 101, 8 - count))
+            request = dict(setting="stream_layout", value=count, mint_expected=audio.mint_context(before))
+            writer.reset_mock()
+            gap = replace(after, session=replace(after.session, playback_route=None, analog_node=None))
+            delayed = replace(after, card=replace(after.card, settings=before.card.settings))
+            with patch.object(audio, "observe", side_effect=[before, before, gap, delayed, after]), \
+                    patch("audio_core.routes.time.sleep"):
+                self.assertEqual(audio.change_setting(target, **request), (after, None))
+            writer.enqueue.assert_called_once_with(writer.bound.return_value.__enter__.return_value,
+                                                  writer.watch_route.return_value, audio.Operation.PROFILE,
+                                                  count, 3, 0., 0.)
+            writer.reset_mock()
+            drift = replace(before, session=replace(before.session, graph_rate=96000))
+            with patch.object(audio, "observe", side_effect=[before, drift, drift]):
+                self.assertTrue(audio.change_setting(target, **request)[1])
+            writer.enqueue.assert_not_called()
+            other = replace(after, session=replace(after.session, ae7_device=(22, 102, count)))
+            with patch.object(audio, "observe", side_effect=[before, before, other]):
+                self.assertTrue(audio.change_setting(target, **request)[1])
+            writer.enqueue.assert_called_once()
+
+    def test_ae7_speaker_test_requires_confirmed_output(self):
+        layout = audio.ae9_card.SURROUND_CHANNELS
+        parent, sink = deepcopy((device, analog))
+        route = parent["info"]["params"]["Route"][0]
+        route["name"] = audio.ae7.SPEAKERS_51
+        route["props"].update(channelMap=list(layout), channelVolumes=[.125] * 6, mute=False)
+        sink["info"]["props"]["audio.channels"] = 6
+        sink["info"]["params"] = {"Props": [dict(route["props"], softMute=False, softVolumes=[1.] * 6)]}
+        client = {"id": 50, "type": "Client", "info": {"props": {"application.process.binary": "wireplumber"}}}
+        dump = json.dumps([parent, sink, client, defaults(entry(0, "sink", "creative"))])
+        with patch.object(audio, "command", side_effect=lambda *args: dump if args[0] == "pw-dump" else "Volume: 0.50"):
+            session = audio.observe_session(card, snapshot.card.pci)
+        sample = ae7(mode="DSP", channels=6)
+        settings = dict(sample.card.settings, speakers=audio.Setting("5.1", ("5.1",), True),
+                        mirror=audio.Setting(False, (False, True), True))
+        state = replace(sample.card, driver="0.15.1", module=audio.ae9.DRIVER, pcm=None, pcm_released=True,
+                        master_raw=144, master_enabled=True, settings=settings)
+        idle = replace(sample, card=state, session=session)
+        self.assertEqual(audio.testable_channels(idle), layout)
+        self.assertTrue(audio.channel_test_basis(idle))
+        for change in (dict(master_enabled=False), dict(master_raw=0), dict(pcm_released=False),
+                       dict(settings=dict(settings, mirror=replace(settings["mirror"], value=True)))):
+            self.assertFalse(audio.testable_channels(replace(idle, card=replace(state, **change))))
+        self.assertFalse(audio.testable_channels(replace(idle, session=replace(session, ae7_surround=(0.,) * 6))))
+        self.assertFalse(audio.testable_channels(replace(idle, simulated=True)))
+        stereo = replace(session.playback_route, name=audio.ae7.SPEAKERS_STEREO, ae7_channels=())
+        stereo_session = replace(session, playback_route=stereo, channels=2, ae7_surround=None,
+                                 stereo_gains=(.125, .125), speaker_test_output=(.125, .125, 1., 1.))
+        stereo_state = replace(state, settings=dict(settings, speakers=audio.Setting("2.1", ("2.1",), True)))
+        self.assertEqual(audio.testable_channels(replace(idle, card=stereo_state, session=stereo_session)),
+                         ("FL", "FR"))
+        self.assertFalse(audio.testable_channels(replace(idle, session=stereo_session)))
+
+    def test_ae7_surround_monitor_and_master(self):
+        layout = ("FL", "FR", "FC", "LFE", "RL", "RR")
+        parent, sink = deepcopy((device, analog))
+        route = parent["info"]["params"]["Route"][0]
+        route["name"] = "ae7-mint-speakers-51"
+        gains = [1., .5, .25, .125, .5, .25]
+        route["props"].update(channelMap=list(layout), channelVolumes=gains, mute=False)
+        sink["info"]["props"]["audio.channels"] = 6
+        fmt = dict(mediaSubtype="raw", format="S32LE", channels=6, rate=44100,
+                   position=["FL", "FR", "RL", "RR", "FC", "LFE"])
+        sink["info"]["params"] = {"Format": [fmt]}
+        def observe():
+            dump = json.dumps([parent, sink, defaults(entry(0, "sink", "creative"))])
+            with patch.object(audio, "command", side_effect=lambda *args: dump if args[0] == "pw-dump" else "Volume: 1.00"), \
+                    patch("shutil.which", return_value="/usr/bin/pw-record"):
+                session = audio.observe_session(card, snapshot.card.pci)
+            sample = ae7(mode="DSP", channels=6)
+            return replace(sample, card=replace(sample.card, pcm=(44100, 6)), session=session)
+
+        before = observe()
+        self.assertEqual(before.session.monitor.channels, layout)
+        self.assertEqual(before.session.monitor.rate, 44100)
+        target = before.playback_target()
+        self.assertTrue(target.volume)
+        self.assertFalse(audio.can_balance(before, target))
+        route["props"]["channelVolumes"] = [gain / 8 for gain in gains]
+        after = observe()
+        writer = MagicMock()
+        token = audio.CURRENT.set(writer)
+        self.addCleanup(audio.CURRENT.reset, token)
+        with patch.object(audio, "observe", side_effect=[before, before, after]):
+            _, error = audio.change_playback(target, percent=50)
+        self.assertIsNone(error)
+        self.assertEqual(writer.enqueue_mixer.call_args.kwargs["gains"], tuple(gain / 8 for gain in gains))
+        writer.reset_mock()
+        with patch.object(audio, "observe", side_effect=[before, after]):
+            _, error = audio.change_playback(target, percent=50)
+        self.assertTrue(error)
+        writer.enqueue_mixer.assert_not_called()
+        route["props"]["channelMap"] = ["FL", "FR"] * 3
+        self.assertFalse(observe().playback_target().volume)
+        fmt["position"] = ["FL", "FR"] * 3
+        self.assertIsNone(observe().session.monitor)
+
     def observe(self, *metadata, extra=()):
         dump = json.dumps([device, analog, hdmi, mic, other_input, settings, *metadata, *extra])
         with patch.object(audio, "command", side_effect=lambda *args: dump if args[0] == "pw-dump" else "Volume: 0.80"):

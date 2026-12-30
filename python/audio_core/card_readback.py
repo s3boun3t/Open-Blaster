@@ -268,6 +268,7 @@ def observe_card(card, pci, *, read_control, read_settings, master_control, pcm_
                 output = {"Headphones": "Casque", "Speakers": "Enceintes"}.get(raw_output)
             if card.key == "ae7":
                 settings = read_settings(handle)
+                ae9_optical_pcm_audio = ae9_iec958_pcm_audio(handle)
                 capture_settings = read_settings(handle, CAPTURE_CONTROLS)
                 dsp_rates = ae7_dsp_rates(card, handle)
                 direct_supported = mixer_lists_name(handle, DIRECT)
@@ -321,17 +322,18 @@ def observe_card(card, pci, *, read_control, read_settings, master_control, pcm_
     mix_pcm_closed = False
     optical_pcm = None
     capture_pcms = {"ae7": CAPTURE_PCMS, "zxr": ZXR_CAPTURE_PCMS, "ae9": ae9_card.CAPTURE_PCMS}
-    optical_endpoint = {"ae9": f"pcm{ae9_card.OPTICAL_PCM}p", "zxr": "pcm4p"}.get(card.key)
+    optical_endpoint = {"ae9": f"pcm{ae9_card.OPTICAL_PCM}p", "ae7": "pcm4p", "zxr": "pcm4p"}.get(card.key)
     if optical_endpoint and pcm_directory(card, optical_endpoint).is_dir():
-        params, fmt, _ = pcm_format_at(card, optical_endpoint)
-        optical_pcm = params, fmt
+        params, fmt, confirmed = pcm_format_at(card, optical_endpoint)
+        if confirmed or card.key == "zxr":
+            optical_pcm = params, fmt
+        if card.key in ("ae7", "ae9") and params and confirmed and ae9_pcm_running(card, optical_endpoint):
+            ae9_running_pcms.add("pcm4p")
     if card.key == "ae9":
         if pcm and ae9_pcm_running(card, "pcm0p"):
             ae9_running_pcms.add("pcm0p")
         if pcm and pcm_confirmed:
             pcm_endpoint = "pcm0p"
-        if optical_pcm and optical_pcm[0] and ae9_pcm_running(card, "pcm4p"):
-            ae9_running_pcms.add("pcm4p")
     for key, number in capture_pcms.get(card.key, {}).items():
         if pcm_directory(card, f"pcm{number}c").is_dir():
             params, fmt, confirmed = pcm_format_at(card, f"pcm{number}c")
@@ -357,6 +359,9 @@ def observe_card(card, pci, *, read_control, read_settings, master_control, pcm_
         port = settings.get("direct_output") if requested_direct else selected
         if port:
             requested_output = {"Headphones": "Casque", "Speakers": "Enceintes"}.get(port.value)
+    if card.key in ("ae7", "zxr"):
+        if card.key == "ae7":
+            endpoint = "pcm0p"
         status = pcm_status_at(card, endpoint) if pcm_confirmed else ""
         pcm_released = bool(pcm is None and status.strip() == "closed")
         if pcm and pcm_confirmed:
@@ -364,7 +369,7 @@ def observe_card(card, pci, *, read_control, read_settings, master_control, pcm_
         if re.search(r"^state:\s*RUNNING\s*$", status, re.M):
             trigger = re.search(r"^trigger_time\s*:\s*(\d+\.\d+)\s*$", status, re.M)
             pcm_started = trigger[1] if trigger and float(trigger[1]) > 0 else None
-            if endpoint == "pcm1p" and requested_direct:
+            if card.key == "zxr" and endpoint == "pcm1p" and requested_direct:
                 processing = "Direct"
     bound_module = driver = None
     try:

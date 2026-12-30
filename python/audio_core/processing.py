@@ -21,22 +21,28 @@ from cards.zxr import (
     ZXR_PORTS, zxr_playing_streams, zxr_processed_output, zxr_sbx_master_choices, zxr_speaker_direct,
 )
 from .rate_control import (
-    admit_rate_change, ae9_format_basis, check_clock,
-    observed_clock_text, processing_rate_plan, retain_confirmed_clock,
+    admit_rate_change, ae9_format_basis, check_clock, clock_consent,
+    observed_clock_text, processing_rate_plan, retain_confirmed_clock, prepare_mode_clock, rate_stream_identity,
+    RATE_PREVIEW_CHANGED, RATE_AWAITING_PCM, transfer_profile_clock,
 )
-from .routes import ae9_switch_basis
+from .routes import ae9_switch_basis, mint_context
 from .targets import processing_mode, direct_pcm1, requested_processing, zxr_processing_clock_block
 
 LOG = logging.getLogger("open_blaster.audio")
 
 
-class PlaybackContinued(str):
+class ProcessingReadback(str):
+    """An ALSA setting was confirmed without measuring the effective converter path."""
+
+
+class PlaybackContinued(ProcessingReadback):
     """Confirmed SBX readback with uninterrupted PCM and stream identity."""
 
 
 def processed_mode_block(snapshot, *, choices_for):
-    outputs = choices_for(snapshot, "output") if direct_pcm1(snapshot) else None
-    reason = zxr_card.processed_mode_block(snapshot.card, snapshot.session, outputs)
+    preparing = bool(clock_consent(snapshot, mode="DSP"))
+    outputs = choices_for(snapshot, "output", preparing=preparing) if direct_pcm1(snapshot) else None
+    reason = zxr_card.processed_mode_block(snapshot.card, snapshot.session, outputs, preparing=preparing)
     if reason and outputs is not None and snapshot.session.graph_clock:
         clock = snapshot.session.graph_clock
         if ((clock.forced_rate or clock.forced_quantum)
@@ -50,12 +56,13 @@ def processing_choices(snapshot, *, choices_for):
     target = snapshot.playback_target()
     if snapshot.generation is None or not card or not target or not route_binding(target):
         return ()
+    preparing = bool(clock_consent(snapshot, mode="DSP"))
     if card.key == "ae9":
-        return ae9_card.processing_choices(snapshot, choices_for)
+        return ae9_card.processing_choices(snapshot, choices_for, preparing=preparing)
     if card.key == "zxr":
         direct = direct_pcm1(snapshot)
-        outputs = choices_for(snapshot, "output") if direct or zxr_speaker_direct(card) else ()
-        return zxr_card.processing_choices(snapshot, outputs, direct_pcm1=direct)
+        outputs = choices_for(snapshot, "output", preparing=preparing) if direct or zxr_speaker_direct(card) else ()
+        return zxr_card.processing_choices(snapshot, outputs, direct_pcm1=direct, preparing=preparing)
     if not card.settings.get("direct"):
         return ()
     return ae7.processing_choices(card, choices_for(snapshot, "direct"), choices_for(snapshot, "sbx_master"))
@@ -73,12 +80,86 @@ def trace_processing(snapshot, mode):
               session.node_format if session else None, session.node_rate if session else None, snapshot.generation)
 
 
-def change_processing(target, mode, *, report=None, preference=None, mint_expected=None,
+def change_confirmed_mode(target, mode, approved, *, report, mint_expected, observe,
+                          processing_choices, ae9_processing_basis, change_mode, return_to_processed_mode, wait_rate):
+    """Use one approval for one clock key and one qualified mode change."""
+    before = observe()
+    writer = CURRENT.get()
+    if (not writer or target != approved.target or approved != clock_consent(before, mode=mode)
+            or mode not in processing_choices(before)
+            or (target.model == "ae9" and mint_expected != ae9_processing_basis(before, mode))
+            or (target.model == "zxr" and mint_expected != mint_context(before))):
+        return before, RATE_PREVIEW_CHANGED
+    active = bool(before.card.pcm or before.session.playback_active)
+    try:
+        if mode == "Direct":
+            check_clock(target, before, before.clock_observation)
+            after, error = change_mode(target, mode, report=report, mint_expected=mint_expected,
+                                       expected_clock=before.clock_observation)
+            if error and not isinstance(error, ProcessingReadback):
+                return after, f"{error} {observed_clock_text(after)}"
+            renewed = clock_consent(after, mode=mode)
+            # The legacy PCM 0 Direct switch disables the master controls.
+            current = after.playback_target()
+            same = current == target or (target.model == "zxr" and current
+                                        and replace(current, volume=target.volume, mute=target.mute) == target)
+            if (not renewed or not same or renewed.plan != approved.plan
+                    or requested_processing(after.card) != "Direct"
+                    or after.core_generation != before.core_generation or after.rate_policy != before.rate_policy
+                    or after.clock_observation != before.clock_observation
+                    or after.session.graph_clock != before.session.graph_clock
+                    or rate_stream_identity(before) != rate_stream_identity(after)):
+                raise WriteRefused(RATE_PREVIEW_CHANGED)
+            after, expected, error = prepare_mode_clock(
+                after, mode, renewed, observe=observe, wait_rate=wait_rate, report=report)
+        else:
+            ready, expected, error = prepare_mode_clock(
+                before, mode, approved, observe=observe, wait_rate=wait_rate, report=report)
+            if error:
+                return ready, f"{error} {observed_clock_text(ready)}"
+            if direct_pcm1(ready):
+                after, error = return_to_processed_mode(ready, target, mode)
+            else:
+                basis = ae9_processing_basis(ready, mode) if target.model == "ae9" else None
+                after, error = change_mode(target, mode, report=report, mint_expected=basis,
+                                           expected_clock=expected)
+        if error and not isinstance(error, ProcessingReadback):
+            return after, f"{error} {observed_clock_text(after)}"
+        final = after.playback_target()
+        profile_return = target.model == "zxr" and direct_pcm1(before) and mode != "Direct"
+        if (not final or not after.session or after.clock_observation != expected
+                or after.core_generation != before.core_generation
+                or after.rate_policy != before.rate_policy
+                or after.session.graph_clock != replace(before.session.graph_clock, forced_rate=approved.plan.rate)):
+            raise WriteRefused(RATE_PREVIEW_CHANGED)
+        path = "DSP" if mode == "SBX" and target.model == "ae9" else mode
+        fresh, message = wait_rate(final, expected, approved.plan, mode=path, active=active, report=report)
+        observed = requested_processing(fresh.card) if target.model == "zxr" else processing_mode(fresh.card)
+        if target.model == "ae9" and not fresh.card.settings.get("sbx_master"):
+            observed = fresh.card.processing
+        if not message and observed != mode:
+            return fresh, tr("The requested processing mode is not confirmed by the PCM.") + " " + observed_clock_text(fresh)
+        if message and message != RATE_AWAITING_PCM:
+            return fresh, f"{message} {observed_clock_text(fresh)}"
+        if profile_return and (not message or message == RATE_AWAITING_PCM and fresh.card.pcm_released):
+            if final.route.output != "Enceintes":
+                raise WriteRefused(RATE_PREVIEW_CHANGED)
+            fresh = transfer_profile_clock(ready, fresh)
+        return fresh, message or error
+    except WriteRefused as error:
+        fresh = observe()
+        retain_confirmed_clock(target, fresh)
+        return fresh, tr("Switch interrupted; changes may have been partially applied: {error} {clock}").format(
+            error=error, clock=observed_clock_text(fresh))
+
+
+def change_processing(target, mode, *, report=None, preference=None, mint_expected=None, expected_clock=None,
                       observe, processing_choices, ae9_processing_basis, change_ae9_scalar, choices_for,
                       change_zxr_processing, _change_processing):
     if target and target.model == "ae9":
         before = observe()
         if (mint_expected is None or before.playback_target() != target
+                or expected_clock is not None and before.clock_observation != expected_clock
                 or mode not in processing_choices(before)
                 or mint_expected != ae9_processing_basis(before, mode)):
             return before, tr("Control unavailable for this output.")
@@ -89,7 +170,8 @@ def change_processing(target, mode, *, report=None, preference=None, mint_expect
             if error or want_direct:
                 return after, error
             if (after.playback_target() != target or ae9_switch_basis(after) != ae9_switch_basis(before)
-                    or after.ae9_command_blocker(before, "identity")):
+                    or after.ae9_command_blocker(before, "identity")
+                    or expected_clock is not None and after.clock_observation != expected_clock):
                 return after, tr("The output changed during the switch.")
             before = after
             if report:
@@ -104,9 +186,12 @@ def change_processing(target, mode, *, report=None, preference=None, mint_expect
         return change_ae9_scalar(before, target, "sbx_master", want_sbx,
                                  ae9_switch_basis(before))
     if target and target.model == "zxr":
-        return change_zxr_processing(target, mode, report)
+        before = observe() if expected_clock else None
+        if before and before.clock_observation != expected_clock:
+            return before, RATE_PREVIEW_CHANGED
+        return change_zxr_processing(target, mode, report, before=before)
     try:
-        return _change_processing(target, mode, report, preference)
+        return _change_processing(target, mode, report, preference, expected_clock=expected_clock)
     except WriteRefused as error:
         fresh = observe()
         retain_confirmed_clock(target, fresh)
@@ -239,10 +324,10 @@ def change_zxr_processing(target, mode, report, *, before=None,
                 state = tr("PCM still playing · ")
     if mode != "Direct" and (reason := zxr_processing_clock_block(before)):
         return before, reason
-    return before, tr("ALSA command read back · {state}effective path not measured.").format(state=state)
+    return before, ProcessingReadback(tr("ALSA command read back · {state}effective path not measured.").format(state=state))
 
 
-def _change_processing(target, mode, report, preference, *,
+def _change_processing(target, mode, report, preference, *, expected_clock=None,
                        observe, processing_choices, change_setting, apply_rate_plan, wait_rate):
     snapshot = observe()
     trace_processing(snapshot, mode)
@@ -259,7 +344,9 @@ def _change_processing(target, mode, report, preference, *,
     started_with_pcm = bool(card.pcm or session.playback_active)
     writer = CURRENT.get()
     owner = writer.clock_owner if writer else None
-    expected = None
+    expected = expected_clock
+    if expected and snapshot.clock_observation != expected:
+        return snapshot, RATE_PREVIEW_CHANGED
     if (want_direct and preference and preference.rate == 0 and owner
             and owner.auto_before_limit is not None):
         # Refuse a stale restoration before touching even the ALSA switch.
@@ -309,6 +396,8 @@ def _change_processing(target, mode, report, preference, *,
             if plan:
                 expected = apply_rate_plan(target, snapshot, expected, plan, mode=mode)
                 return wait_rate(target, expected, plan, mode=mode, active=started_with_pcm, report=report)
+            if expected_clock:
+                return snapshot, None
             return snapshot, tr("Direct reported by ALSA · DAC confirmation unavailable.")
         if pcm_ready and not want_direct and master and reported:
             break
@@ -395,8 +484,8 @@ class _ProfilePlayback:
                     if now < self.recreate_until:
                         return tr("No playback stream observed"), None
                     return None, tr("No playback stream observed")
-                notice = tr("ALSA command read back · {state}effective path not measured.").format(
-                    state=tr("stream replaced · "))
+                notice = ProcessingReadback(tr("ALSA command read back · {state}effective path not measured.").format(
+                    state=tr("stream replaced · ")))
             if not session.playback_active or not remaining <= running:
                 return tr("{mode} unconfirmed.").format(mode=tr("Playback stream")), None
         # A mono player still needs a running PCM, without a stereo link requirement.

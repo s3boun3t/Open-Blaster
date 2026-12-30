@@ -5,7 +5,8 @@ Inventory ownership and process lifetime stay with the observer and facade.
 PCM facts remain live reads; wpctl fallback and the listen token are supplied
 by the facade so that read contexts and existing test substitutions are kept.
 """
-from dataclasses import replace
+from collections import Counter
+from dataclasses import dataclass, replace
 import re
 import shutil
 
@@ -19,6 +20,126 @@ from audio_types import (CaptureBinding, CaptureSource, CaptureTarget, Node, Opt
                          OutputRoute, PlaybackApplication, PlaybackMonitor, PlaybackRoute,
                          Session, StreamTarget, route_identity, volume_percent)
 from .card_readback import pcm_directory, pcm_status_at
+from . import zxr_routing
+
+
+@dataclass(frozen=True)
+class StreamRoute:
+    serial: int | None
+    title: str
+    nodes: tuple[int, ...]
+    destination: str
+    pcm: str | None
+    confirmed: bool
+
+
+@dataclass(frozen=True)
+class RouteReading:
+    identity: tuple
+    default: str | None
+    default_kind: str | None
+    analog: tuple | None
+    optical: int | None
+    streams: tuple[StreamRoute, ...]
+    inventory: frozenset[int] | None
+
+    @property
+    def output(self):
+        return self.default, self.default_kind, self.analog, self.optical
+
+
+def route_reading(snapshot):
+    """Keep only passive facts. A PipeWire node ID can be reused after a profile change."""
+    card, session = snapshot.card, snapshot.session
+    if not card or not session:
+        return None
+    identity = (card.key, card.alsa, card.pci, card.driver, snapshot.generation,
+                snapshot.core_generation, snapshot.simulated)
+    route = session.ae9_analog_route or session.playback_route
+    if not route and session.optical_path and session.optical_path.native_model:
+        route = session.optical_path.analog_route
+    analog = (route.serial, route.profile, route.output) if route and route.profile_confirmed else None
+    streams = []
+    for app in session.applications:
+        if app.system_sound:
+            continue
+        name, pcm = app.destination, None
+        confirmed = len(app.sink_nodes) == 1
+        if app.sink_nodes and app.sink_nodes == (session.analog_node,):
+            confirmed = bool(analog and route.node_id == session.analog_node)
+            if confirmed:
+                name = route.output
+            pcm = session.analog_pcm
+            if card.key == "zxr" and app.serial is not None and app.running:
+                confirmed = confirmed and app.serial in session.zxr_linked_streams
+        elif app.sink_nodes and app.sink_nodes == (session.optical_node,):
+            name = "S/PDIF"
+        streams.append(StreamRoute(app.serial, app.title, app.sink_nodes, name, pcm, confirmed))
+    return RouteReading(identity, session.default_sink, session.default_output, analog, session.optical_node,
+                        tuple(streams), session.zxr_playback_nodes)
+
+
+class RouteHistory:
+    """One completed comparison per window. Intermediate reads are never baselines."""
+
+    def __init__(self):
+        self.current = self.last = self.reference = self.baseline = None
+
+    def observe(self, snapshot):
+        reading = route_reading(snapshot)
+        previous = self.current
+        self.current = reading
+        if not reading or not previous or reading.identity != previous.identity:
+            self.last = self.reference = None
+            self.baseline = None
+        if not reading or not reading.analog:
+            # During an external profile change the sink may temporarily disappear.
+            # Keep the live reading visible but never replace a confirmed departure.
+            return
+        if self.reference is None and self.baseline and reading.output != self.baseline.output:
+            self.last = self.baseline, reading
+        self.baseline = reading
+
+    def mark(self):
+        self.reference = self.current
+
+    def compare(self):
+        if self.reference and self.current:
+            self.last = self.reference, self.current
+        self.reference = None
+
+
+def compare_routes(before, after):
+    """Pair only unique serials on the same connection. Never match by title."""
+    if before.identity != after.identity:
+        return ()
+    old = Counter(stream.serial for stream in before.streams)
+    new = Counter(stream.serial for stream in after.streams)
+    by_serial = {stream.serial: stream for stream in after.streams}
+    rows = []
+    for stream in before.streams:
+        serial = stream.serial
+        if serial is None or old[serial] != 1 or new[serial] > 1:
+            rows.append((stream, None, "unknown"))
+            continue
+        current = by_serial.get(serial)
+        if current is None:
+            state = ("gone" if after.inventory is not None and serial not in after.inventory
+                     else "missing" if after.inventory is not None else "unknown")
+        elif not current.nodes:
+            state = "unlinked"
+        elif not stream.confirmed or not current.confirmed:
+            state = "unknown"
+        elif (current.nodes, current.destination, current.pcm) == (stream.nodes, stream.destination, stream.pcm):
+            state = "same"
+        else:
+            state = "changed"
+        rows.append((stream, current, state))
+    for stream in after.streams:
+        if stream.serial is None or old[stream.serial] != 1 or new[stream.serial] != 1:
+            rows.append((None, stream, "new" if stream.serial is not None and not old[stream.serial]
+                         and new[stream.serial] == 1 else "unknown"))
+    return tuple(rows)
 
 
 def device_params(info, *keys):
@@ -83,9 +204,11 @@ def playback_route(sink, device_info, model):
     profile_name = next((p.get("name") or "" for p in profiles if p.get("index") == profile), "")
     if not isinstance(profile_name, str):
         return None
-    if model == "ae7":
-        alternate = ae7.alternate_profile(profile_name, profiles, candidates)
     profile_confirmed = len(active_profiles) == 1 and active_profiles[0].get("index") == profile
+    if (model == "ae7" and profile_confirmed and active_profiles[0].get("name", profile_name) == profile_name
+            and sum(p.get("index") == profile for p in profiles) == 1
+            and sum(p.get("name") == profile_name for p in profiles) == 1):
+        alternate, alternate_profile_name = ae7.alternate_profile(profile_name, profiles, candidates)
     if model == "zxr":
         direct = outputs[name] in DIRECT_PORTS
         if direct != (alsa_pcm_number(sink) == "1"):
@@ -130,11 +253,18 @@ def playback_route(sink, device_info, model):
     if (props.get("channelMap") == ["FL", "FR"] and isinstance(values, list) and len(values) == 2
             and all(type(value) in (float, int) and 0 <= value <= 10 for value in values)):
         gains = tuple(values)
+    ae7_channels = ()
+    if model == "ae7" and name == ae7.SPEAKERS_51:
+        values, _, positions = mixer_levels(props)
+        if len(positions) == 6 and set(positions) == set(ae9_card.SURROUND_CHANNELS):
+            gains = values
+            ae7_channels = positions
     return PlaybackRoute(
         sink.id, serial, name, profile, outputs[name],
         flags.get("route.hw-volume") == "true", flags.get("route.hw-mute") == "true",
         device_id, device_serial, profile_device, choices, alternate, route.get("index"), profile_confirmed,
-        profile_name if model == "zxr" else "", alternate_outputs, alternate_profile_name,
+        profile_name, alternate_outputs, alternate_profile_name,
+        ae7_channels=ae7_channels,
     ), gains, props.get("mute")
 
 
@@ -405,9 +535,14 @@ def ae9_mint_analog_route(sink, parent, device_info, *, upstream_output=None):
     if name == ae9_card.UPSTREAM_OUTPUT_PORT:
         # Upstream ACP exposes a single port for both hardware outputs.
         # Only the confirmed ALSA selector says where that port is playing.
+        surround = profile_name in ae9_card.ACP_SURROUND
+        mapping = "analog-surround-51" if surround else "analog-stereo"
         if (upstream_output not in ae9_card.PORTS.values() or profile_name not in profile_names
+                or sink.props.get("device.profile.name", mapping) != mapping
+                or sink.props.get("audio.channels", 6 if surround else 2) != (6 if surround else 2)
+                or not isinstance(sink.name, str) or "\x00" in sink.name
                 or route.get("available") not in ("yes", "unknown")
-                or (profile_name in ae9_card.ACP_SURROUND and upstream_output != "Enceintes")):
+                or (surround and upstream_output != "Enceintes")):
             return None
         current = [row for row in profiles if row.get("index") == profile or row.get("name") == profile_name]
         if (len(current) != 1 or current[0].get("index") != profile
@@ -443,7 +578,7 @@ def ae9_mint_analog_route(sink, parent, device_info, *, upstream_output=None):
                              flags.get("route.hw-volume") == "true", flags.get("route.hw-mute") == "true",
                              device, device_serial, profile_device, alternate_profile=alternate,
                              active_index=index, profile_confirmed=True, profile_name=profile_name,
-                             alternate_profile_name=alternate_name)
+                             alternate_profile_name=alternate_name, sink_name=sink.name)
     if name not in ae9_card.ACP_PORTS:
         return None
     choices, alternate, alternate_name = (), None, None
@@ -635,6 +770,34 @@ def ae9_playback_graph_monitor(node, pci, parent, nodes, channel_links, ports, o
                            channels=layout, rate=rate)
 
 
+def native_outputs(card, pci, route, analog, optical, default, sinks):
+    """Observe both mappings even with an external default. Grant no mixer rights."""
+    if (not route or route.name != ae9_card.UPSTREAM_OUTPUT_PORT or not route_identity(route)
+            or route.profile_name.startswith("basic:") or not optical or not default
+            or alsa_pcm_number(optical) != "4" or optical.props.get("audio.channels") != 2
+            or not graph_index(optical.props.get("card.profile.device"))
+            or optical.props["card.profile.device"] == route.profile_device):
+        return None
+    mapping = "analog-surround-51" if route.profile_name in ae9_card.ACP_SURROUND else "analog-stereo"
+    for node, kind in ((analog, mapping), (optical, "optical_out")):
+        if (node.props.get("device.id") != route.device_id
+                or node.props.get("device.profile.name") != kind
+                or node.props.get("api.alsa.pcm.stream") != "playback"
+                or not object_serial(node.props.get("object.serial"))
+                or not isinstance(node.name, str) or not node.name or "\x00" in node.name
+                or sum(other.name == node.name for other in sinks.values()) != 1):
+            return None
+    formats = (optical.info.get("params") or {}).get("Format")
+    if formats and ae9_playback_layout(optical) != (ae9_card.STEREO_CHANNELS, ae9_card.STEREO_CHANNELS):
+        return None
+    if optical.info.get("state") not in ("suspended", "idle", "running"):
+        return None
+    return OpticalPath(pci, card.id, (route.device_id, route.device_serial), route.profile, route.profile,
+                       (route.node_id, route.serial, analog.name), route,
+                       (optical.id, optical.props["object.serial"], optical.name),
+                       default.name, False, None, native_model=card.key)
+
+
 def observe_optical(card, pci, analog, optical, devices, default, sinks, *, pcm_format_at):
     if not pci or len(analog) != 1 or len(optical) > 1:
         return None, None
@@ -725,11 +888,15 @@ def zxr_test_levels(sink, device, route):
 
 
 def stereo_test_gains(node):
+    return test_gains(node, ("FL", "FR"))
+
+
+def test_gains(node, layout):
     props = node_mixer_props(node)
     gains, muted, order = mixer_levels(props)
     soft = props.get("softVolumes")
-    if (order != ("FL", "FR") or muted is not False or props.get("softMute") is not False
-            or not isinstance(soft, list) or len(soft) != 2):
+    if (order != layout or muted is not False or props.get("softMute") is not False
+            or not isinstance(soft, list) or len(soft) != len(layout)):
         return ()
     values = gains + tuple(soft)
     if not all(type(v) in (float, int) and 0 < v <= 1 for v in values):
@@ -769,6 +936,7 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
     settings_objects = 0
     clock_ambiguous = False
     wireplumber_seen = False
+    wireplumber_versions = set()
     ids = set()
     for obj in objects:
         if not isinstance(obj, dict) or not graph_index(obj.get("id")) or not isinstance(obj.get("type"), str):
@@ -808,6 +976,8 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
             port_nodes[ident] = props.get("node.id")
         elif kind == "Client" and props.get("application.process.binary") == "wireplumber":
             wireplumber_seen = True
+            version = props.get("application.version")
+            wireplumber_versions.add(version if isinstance(version, str) else None)
         elif kind == "Metadata":
             metadata_props = obj.get("props")
             if metadata_props is not None and not isinstance(metadata_props, dict):
@@ -862,8 +1032,8 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
         if (pci and parent.get("device.bus-path") == f"pci-{pci}"
                 and hardware_audio_node(node)):
             return Session(default, None, None, None, ())
-    zxr_device = zxr_profile_name = None
-    if card.key == "zxr" and pci and wireplumber_seen:
+    ae7_device = zxr_device = zxr_profile_name = None
+    if card.key in ("ae7", "zxr") and pci and wireplumber_seen:
         if len(parents) == 1:
             ident, info = parents[0]
             props = info.get("props") or {}
@@ -872,8 +1042,11 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
                     and alsa_identity_matches(Node(ident, {}, {}), props, card, pci)):
                 params = device_params(info, "Profile")
                 profile = params[0][0].get("index") if params and len(params[0]) == 1 else None
-                zxr_device = ident, serial, profile if graph_index(profile) else None
-                if graph_index(profile):
+                if card.key == "ae7":
+                    ae7_device = ident, serial, profile if graph_index(profile) else None
+                else:
+                    zxr_device = ident, serial, profile if graph_index(profile) else None
+                if card.key == "zxr" and graph_index(profile):
                     name = params[0][0].get("name")
                     if isinstance(name, str) and name:
                         zxr_profile_name = name
@@ -890,14 +1063,32 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
     else:
         sink = analog[0] if len(analog) == 1 else None
     route = gains = route_mute = None
+    native_route = None
+    if (ae7_device and sink and upstream_output and graph_index(ae7_device[2])
+            and sink.props.get("api.alsa.pcm.stream") == "playback"):
+        ident, serial, profile = ae7_device
+        info = devices[str(ident)]
+        name = info["params"]["Profile"][0].get("name")
+        candidate = ae9_mint_analog_route(sink, (ident, profile, serial, name, ()), info,
+                                          upstream_output=upstream_output)
+        if candidate and candidate.name == ae9_card.UPSTREAM_OUTPUT_PORT:
+            native_route = candidate
     rca_mute_available = False
     if (sink and sink is default_sink and (card.key == "ae7"
             or card.key == "zxr" and len(analog) == 1
             and sum(n.props.get("object.serial") == sink.props.get("object.serial") for n in nodes) == 1
             and sink.props.get("api.alsa.pcm.stream", "playback") == "playback")):
-        routed = playback_route(sink, devices[str(sink.props["device.id"])], card.key)
-        if routed:
-            route, gains, route_mute = routed
+        if native_route:
+            route = native_route
+            levels = ae9_mint_route_levels(route, devices[str(route.device_id)])
+            if levels:
+                gains, route_mute, positions = levels
+                if len(positions) == 6:
+                    route = replace(route, ae7_channels=positions)
+        else:
+            routed = playback_route(sink, devices[str(sink.props["device.id"])], card.key)
+            if routed:
+                route, gains, route_mute = routed
     if card.key == "zxr" and sink and alsa_pcm_number(sink) == "1":
         props = node_mixer_props(sink)
         gains, mute, positions = mixer_levels(props)
@@ -910,9 +1101,18 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
         volume = None
     else:
         volume = sink_volume(sink, gains, route_mute) if sink else None
-    if card.key == "ae7":
-        volume = ae7.playback_volume(volume, gains)
     node_rate, channels, node_format = negotiated_format(sink)
+    ae7_surround = None
+    if card.key == "ae7":
+        if route and ae7.speaker_channels(route) == 6:
+            if (route.ae7_channels and type(route_mute) is bool
+                    and route_identity(route) and sink.props.get("audio.channels", channels) == 6
+                    and channels in (None, 6)):
+                ae7_surround = gains
+                volume = volume_percent(gains), route_mute
+            gains = None
+        else:
+            volume = ae7.playback_volume(volume, gains)
     optical_pcm = {"ae9": ae9_card.OPTICAL_PCM, "zxr": 4}.get(card.key)
     if optical_pcm is None:
         optical_nodes = [n for n in owned if n.id in sinks and ae9.output_kind(n.props) == "optical_out"]
@@ -942,6 +1142,13 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
     ae9_optical_monitor = None
     if route and pci and shutil.which("pw-record"):
         monitor = PlaybackMonitor(pci, route.serial, route.name, route.profile)
+        if card.key == "ae7" and (ae7.speaker_channels(route) == 6 or channels == 6):
+            layout = ae9_playback_layout(sink)
+            monitor = None
+            if (ae7.speaker_channels(route) == 6 and route_identity(route) and layout and channels == 6
+                    and sink.props.get("audio.channels", 6) == 6):
+                monitor = PlaybackMonitor(pci, route.serial, route.name, route.profile,
+                                          channels=layout[0], rate=node_rate, observation=layout[1])
     activity = bool(sink and sink.info.get("state") == "running"
                     and any(sink.id in targets for targets in links.values()))
     inputs = capture_sources(card, pci, owned, devices, nodes)
@@ -985,6 +1192,8 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
     app_route = route or ae9_analog_route or (path.analog_route if path and path.optical else None)
     applications = playback_applications(nodes, links, sinks, sink, app_route, topology,
                                          model=card.key, digital=path)
+    if card.key in ("ae7", "ae9") and wireplumber_seen:
+        path = native_outputs(card, pci, native_route or ae9_analog_route, sink, optical, default_sink, sinks)
     default_capture = next((key for key, source in inputs.items()
                             if default_input and source.target.node_id == default_input.id), None)
     if card.key == "ae9":
@@ -1022,6 +1231,22 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
         dbpro_links = tuple((output, input_, left, right) for output, input_, left, right in channel_links
                             if input_ in running_clients and port_nodes.get(left) == output
                             and port_nodes.get(right) == input_)
+    speaker_output = speaker_stream = ()
+    test_channels = test_links(token, sink, nodes, channel_links, topology, ports, port_nodes)
+    if card.key in ("ae7", "ae9") and sink:
+        layout = (ae9_card.SURROUND_CHANNELS if (channels or sink.props.get("audio.channels")) == 6
+                  else ae9_card.STEREO_CHANNELS)
+        speaker_output = test_gains(sink, layout)
+        if token and test_channels == tuple(sorted(layout)):
+            source = next(n for n in nodes if n.props.get("openblaster.test.token") == token)
+            serial = source.props.get("object.serial")
+            levels = test_gains(source, layout)
+            if (levels and object_serial(serial) and test_counts.get(source.id) == len(layout)
+                    and source.props.get("stream.dont-remix") is True
+                    and negotiated_format(source) == (48000, len(layout), "S16LE")
+                    and ae9_playback_layout(source) == (layout, layout)):
+                pairs = tuple(sorted((left, right) for src, _, left, right in channel_links if src == source.id))
+                speaker_stream = source.id, serial, pairs, levels
     return Session(
         default, sink.title if sink else None, volume,
         primary_input[0].title if len(primary_input) == 1 else None,
@@ -1034,14 +1259,19 @@ def decode_session(objects, card=None, pci=None, *, sink_volume, observe_optical
         default_output, wireplumber_seen, sink.id if sink else None,
         optical.id if optical else None, optical_rate, optical_format, rates.graph_clock(clock), linked_streams,
         optical_path=path, optical_levels=soft,
+        wireplumber_version=next(iter(wireplumber_versions)) if len(wireplumber_versions) == 1 else None,
+        zxr_routing_identity=bool(zxr_device and sink and sink.props.get("device.id") == zxr_device[0]
+                                  and zxr_routing.matches_device(pci, devices[str(zxr_device[0])]["props"], sink.props)),
         ae9_capture_readers=(ae9_capture_readers(inputs, nodes, topology, channel_links, ports, port_nodes)
                              if card.key == "ae9" else ()),
         ae9_optical_monitor=ae9_optical_monitor,
         ae9_analog_route=ae9_analog_route,
         ae9_route_levels=ae9_levels,
+        ae7_surround=ae7_surround,
+        ae7_device=ae7_device,
         ae9_device=((parent[0], parent[2], parent[1], parent[3]) if card.key == "ae9" and parent else None),
         zxr_test_levels=test_levels, zxr_test_format=test_format, zxr_test_stream=test_stream,
-        ae9_test_links=test_links(token, sink, nodes, channel_links, topology, ports, port_nodes),
+        ae9_test_links=test_channels, speaker_test_output=speaker_output, speaker_test_stream=speaker_stream,
         ae9_mic_feedback=mic_feedback(inputs, nodes, topology, sinks, token) if card.key == "ae9" else False,
         ae9_analog_channels=(ae9_graph_channels(sink, nodes, channel_links, ports, port_nodes)
                              if card.key == "ae9" else None),

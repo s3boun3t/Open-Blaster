@@ -159,12 +159,12 @@ class AudioWriter:
         if scope:
             if (self.card_identity and len(self.card_identity) == 9 and self.card_identity[0] == "ae9"
                     and ae9_card.controls_supported(self.card_identity[5])
-                    and (scope != "acm_output" or ae9_card.single_port_driver(self.card_identity[5]))
+                    and (scope not in ("acm_output", "sink") or ae9_card.single_port_driver(self.card_identity[5]))
                     and self.card_identity[-2] in ("1102:0010", "1102:0012")
                     and self.card_identity[-1] == "1102:0071"
                     and scope in ("master", "stream", "output", "acm_output", *ae9_card.ACM_SWITCHES, *ae9_card.FORMAT_CHOICES, *ae9_card.CAPTURE_WRITES,
                                   *ae9_card.DSP_CONTROLS, *ae9_card.SETUP_CONTROLS,
-                                  "source", "capture_node", "capture_route", "capture_stream", "clock")):
+                                  "source", "sink", "capture_node", "capture_route", "capture_stream", "clock")):
                 return
             raise WriteRefused(tr("Audio connection renewed. Request canceled."))
         # The transport also runs on isolated, cardless PipeWire fixtures.
@@ -191,6 +191,8 @@ class AudioWriter:
                                  and args[2] in (Operation.AE9_ROUTE, Operation.AE9_PROFILE))
                 elif self.ae9_scope == "source":
                     permitted = send == self.lib.ob_pw_enqueue_optical and args[2] == Operation.AE9_SOURCE
+                elif self.ae9_scope == "sink":
+                    permitted = send == self.lib.ob_pw_enqueue_optical and args[2] == Operation.SET_DEFAULT
                 elif self.ae9_scope == "clock":
                     permitted = send == self.lib.ob_pw_enqueue_clock
                 elif self.ae9_scope in ("acm_output", *ae9_card.ACM_SWITCHES, *ae9_card.FORMAT_CHOICES, *ae9_card.CAPTURE_WRITES,
@@ -273,7 +275,8 @@ class AudioWriter:
     def watch_route(self, connection, operation):
         if ((operation in (Operation.AE9_ROUTE, Operation.AE9_PROFILE)) != (self.ae9_scope == "output")
                 or (operation == Operation.AE9_SOURCE) != (self.ae9_scope == "source")
-                or self.ae9_scope not in (None, "output", "source")):
+                or self.ae9_scope == "sink" and operation != Operation.SET_DEFAULT
+                or self.ae9_scope not in (None, "output", "source", "sink")):
             raise WriteRefused(tr("Control unavailable for this output."))
         revision = C.c_uint64()
         if self.lib.ob_pw_watch_route(connection, operation, C.byref(revision)) < 0:
@@ -396,7 +399,7 @@ class AudioWriter:
     def watch_mixer(self, connection, *, on_route, watch_links):
         expected = {"stream": (False, True), "capture_stream": (False, 2),
                     "capture_node": (False, False)}.get(self.ae9_scope, (True, False))
-        if self.ae9_scope and (self.ae9_scope in ("source", "output", "clock")
+        if self.ae9_scope and (self.ae9_scope in ("source", "sink", "output", "clock")
                                or (on_route, watch_links) != expected):
             raise WriteRefused(tr("PipeWire setting monitoring unavailable."))
         revision = C.c_uint64()

@@ -100,15 +100,21 @@ class SetupTest(TestCase):
 
     def test_testable_layout_and_route_changes(self):
         snap = setup_sample()
+        snap = replace(snap, card=replace(snap.card, settings=dict(
+            snap.card.settings, mirror=audio.Setting(False, (False, True), True))),
+            session=replace(snap.session, speaker_test_output=(.125, .125, 1., 1.)))
         self.assertEqual(audio.testable_channels(snap), ("FL","FR"))
         fixture = outputs.Ae9OutputsTest()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         full = outputs.with_route(snap,fixture.surround,"Enceintes")
         full = replace(full,session=replace(full.session,channels=6,
+                       speaker_test_output=(.125,) * 6 + (1.,) * 6,
                        ae9_route_levels=((.125,)*6,False,ae9.SURROUND_CHANNELS)))
         self.assertEqual(audio.testable_channels(full),ae9.SURROUND_CHANNELS)
         self.assertEqual(audio.testable_channels(changed(full,speakers="4.0")),("FL","FR","RL","RR"))
+        self.assertFalse(audio.testable_channels(changed(full, mirror=True)))
+        self.assertFalse(audio.testable_channels(replace(full, session=replace(full.session, speaker_test_output=()))))
         self.assertFalse(audio.testable_channels(replace(full,session=replace(full.session,
                          ae9_defaults=(("one","two"),(),())))))
         hp = outputs.with_route(snap,fixture.phones,"Casque")

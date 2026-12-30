@@ -207,6 +207,24 @@ def connector_states(self, model, snapshot=None):
         return self.ae9_connector_states()
     snapshot = snapshot or self.snapshot
     card, session = snapshot.card, snapshot.session
+
+    def presence(settings, key):
+        value = settings.get(key)
+        return value.value if value and type(value.value) is bool else None
+
+    if model == "ae7":
+        # Only the four jack sensors report physical connections on the AE-7.
+        plugs = {
+            "mic": presence(card.capture_settings, "mic_jack"),
+            "phones": presence(card.settings, "jack_headphones"),
+            "front": presence(card.settings, "jack_front"),
+            "rear": presence(card.settings, "jack_rear"),
+            "center": None,
+            "optical_out": None,
+            "acm": None,
+        }
+        return {key: (None, None, plugged, None) for key, plugged in plugs.items()}
+
     zxr5 = model == "zxr" and zxr_card.separate_pcms(card)
     if zxr5:
         output, analog_used = zxr5_playback(snapshot, self.switching)
@@ -224,10 +242,6 @@ def connector_states(self, model, snapshot=None):
 
     def signal(measurements):
         return any(math.isfinite(value) for value in measurements) if measurements else None
-
-    def presence(settings, key):
-        value = settings.get(key)
-        return value.value if value and type(value.value) is bool else None
 
     def source(key):
         return self.capture_key == key if snapshot.capture_source(key) else None
@@ -250,8 +264,6 @@ def connector_states(self, model, snapshot=None):
         if not session.playback_active:
             return False
         if stereo and not session.zxr_linked_streams:
-            return None
-        if model == "ae7" and session.channels != 2:
             return None
         return True
 
@@ -292,14 +304,13 @@ def connector_states(self, model, snapshot=None):
             optical = bool(mirror.value and output)
             if optical:
                 optical_used = None
-    jack = presence(card.settings, "jack_headphones")
     acm = zxr_acm_jack_presence(card) if model == "zxr" else None
     return {
         # Sélection, signal du flux, branchement, utilisation par un client.
         "mic": (source("mic"), signal(input_levels), presence(card.capture_settings, "mic_jack"),
                 capture_used("mic")),
-        "phones": (phones, signal(levels) if phones else None, jack if model == "ae7" else None,
-                   playback_used(phones) if model == "ae7" or zxr5 else False if phones is False else None),
+        "phones": (phones, signal(levels) if phones else None, None,
+                   playback_used(phones) if zxr5 else False if phones is False else None),
         "acm": (None, None, acm, None),
         "front": (front, signal(levels) if front else None, presence(card.settings, "jack_front"),
                   playback_used(front)),
@@ -585,6 +596,10 @@ def render_connections(self, card, *, gtk, panel, label, artwork, capped_width, 
             readings = []
             for key, name, *_ in ports:
                 selected, measured, plugged, used = now[key]
+                jack = display_text(JACK_PRESENCE_TEXT[plugged])
+                if model == "ae7":
+                    readings.append(f"{display_text(name)} · {jack}")
+                    continue
                 route = tr("Displayed source") if key in CONNECTOR_INPUTS else tr("Selected route")
                 unselected = tr("Not selected")
                 if (model == "ae9" and key in ("front_l", "front_r")
@@ -603,7 +618,6 @@ def render_connections(self, card, *, gtk, panel, label, artwork, capped_width, 
                         status = f"{status} · {usage}"
                     readings.append(f"{display_text(name)} · {selection} · {status} · {signal}")
                     continue
-                jack = display_text(JACK_PRESENCE_TEXT[plugged])
                 usage = (tr("Stream mapped to this port") if model == "ae9" and used else
                          tr("Used by a stream") if used else tr("Unknown usage") if used is None else tr("Unused"))
                 if (model == "ae9" and key == "optical_out" and used is None
@@ -708,6 +722,10 @@ def draw_connector_jacks(self, cr, width, height, crop, ports, states, *, acm=Fa
             cr.move_to(start + 13, cy + 4)
             cr.show_text(title)
 
+        if self.connector_model == "ae7":
+            marker = start + 5 if start >= 1 else cx + rim + 12
+            self.draw_connector_marker(cr, marker, cy, plugged, self.colors["accent"])
+            continue
         if self.connector_model == "zxr":
             # Reuse the usage slot beside the label, clear of the metal rim.
             marker = start + 5 if start >= 1 else cx + rim + 12

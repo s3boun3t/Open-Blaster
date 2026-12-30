@@ -172,6 +172,29 @@ class DspTest(TestCase):
             self.assertIsNone(error)
             self.assertEqual(result.card.settings["eq_pregain"].value, -1)
 
+    def test_sbx_master_uses_confirmed_mode_change(self):
+        app = outputs.Gtk.Application(application_id="org.openblaster.TestSbxClock",
+                                      flags=outputs.Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        win = outputs.Overview(app, True, (1920, 1080))
+        self.addCleanup(win.close)
+        win.show_page("sbx")
+        with patch.object(win, "queue_request") as queue, patch.object(outputs.Gtk, "AlertDialog") as dialog:
+            for master, mode in ((False, "SBX"), (True, "DSP")):
+                snap = sample(master=master)
+                win.render(snap)
+                win.render(replace(snap))
+                toggle = next(w for w, key in win.setting_widgets if key == "sbx_master")
+                self.assertTrue(toggle.is_sensitive())
+                toggle.emit("clicked")
+                queue.assert_not_called()
+                self.assertIn("96000", dialog.call_args.kwargs["detail"])
+                dialog.return_value.choose_finish.return_value = 1
+                dialog.return_value.choose.call_args.args[2](dialog.return_value, None)
+                self.assertEqual(queue.call_args.kwargs["processing"], mode)
+                self.assertEqual(queue.call_args.kwargs["approved_mode"], audio.clock_consent(snap, mode=mode))
+                queue.reset_mock()
+
     def test_gtk_live_curve_switches_and_shortcut(self):
         app = outputs.Gtk.Application(application_id="org.openblaster.TestAe9Dsp",
                                       flags=outputs.Gio.ApplicationFlags.NON_UNIQUE)

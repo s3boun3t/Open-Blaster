@@ -41,17 +41,49 @@ def client_id():
                 and str(row["info"]["props"].get("application.process.id")) == str(os.getpid()))
 
 
-def wait_destination(stream, name):
+def mixer_sink(name):
+    rows = json.loads(call("pw-dump").stdout)
+    sink, = [row for row in rows if row["type"].endswith(":Node")
+             and row["info"]["props"].get("node.name") == name
+             and row["info"]["props"].get("media.class") == "Audio/Sink"]
+    return sink["id"], sink["info"]["props"]["object.serial"]
+
+
+def wait_destination(stream, sink):
     for _ in range(60):
         rows = json.loads(call("pw-dump").stdout)
-        destination = next((row["id"] for row in rows
-                            if row.get("info", {}).get("props", {}).get("node.name") == name), None)
-        active = {info["input-node-id"] for row in rows if row["type"].endswith(":Link")
-                  for info in (row["info"],) if info["output-node-id"] == stream and info["state"] == "active"}
-        if destination is not None and active == {destination}:
-            return
+        nodes = {row["id"]: row["info"]["props"]["object.serial"]
+                 for row in rows if row["type"].endswith(":Node")}
+        for ident, serial in (stream, sink):
+            assert nodes.get(ident) == serial, (ident, serial, nodes.get(ident))
+        ports = {row["id"]: row["info"]["props"].get("audio.channel")
+                 for row in rows if row["type"].endswith(":Port")}
+        outgoing = [(info["input-node-id"], info["state"], ports.get(info["output-port-id"]),
+                     ports.get(info["input-port-id"])) for row in rows if row["type"].endswith(":Link")
+                    for info in (row["info"],) if info["output-node-id"] == stream[0]]
+        if len(outgoing) == 2 and set(outgoing) == {(sink[0], "active", ch, ch) for ch in ("FL", "FR")}:
+            return outgoing
         time.sleep(.025)
-    raise AssertionError(f"Destination non confirmée : {name}")
+    raise AssertionError(f"Destination non confirmée pour {stream} vers {sink}, liens observés {outgoing}")
+
+
+def move_pipewire(stream, old, new):
+    before = wait_destination(stream, old)
+    call("pw-metadata", "-n", "default", str(stream[0]), "target.object", str(new[1]), "Spa:Id")
+    after = wait_destination(stream, new)
+    print("PipeWire target.object", stream, old, before, "→", new, after, flush=True)
+
+
+def check_pulse_move(stack, old, new):
+    # A successful reply from pipewire-pulse alone does not establish a move.
+    stream = play_stream(stack, "test-pulse-move", "mixer_dummy")
+    before = wait_destination(stream, old)
+    inputs = json.loads(call("pactl", "-f", "json", "list", "sink-inputs").stdout)
+    index, = [row["index"] for row in inputs if str(row["properties"].get("object.serial")) == str(stream[1])]
+    call("pactl", "move-sink-input", str(index), "mixer_other")
+    print("PulseAudio pactl accepté", index, stream, old, before, "→", new, flush=True)
+    after = wait_destination(stream, new)
+    print("PulseAudio pactl déplacement confirmé", stream, after, flush=True)
 
 
 def play_stream(stack, name, sink):
@@ -460,26 +492,34 @@ def measure_optical_gain(writer, generation, device):
             assert props(dest)["softVolumes"] == [.25, .125]
 
 
-def check_optical(writer, generation, hub):
+def check_optical(writer, generation, hub, pinned):
     device = hub.create("device", "optical-acp")
     names = ("mixer_dummy", "mixer_other")
     rows = json.loads(call("pw-dump").stdout)
     nodes = {p["node.name"]: (row["id"], p["object.serial"]) for row in rows
              if (p := row.get("info", {}).get("props", {})).get("node.name") in names}
-    for old, new in (names, names[::-1]):
-        dest = nodes[new]
-        before = props(dest)
-        with writer.bound(generation, *dest, *device) as connection:
-            revision = writer.watch_route(connection, Operation.SET_DEFAULT)
-            writer.enqueue(connection, revision, Operation.SET_DEFAULT, old, new)
-            writer.finish(connection)
-        for _ in range(50):
-            if call("pactl", "get-default-sink").stdout.strip() == new:
-                break
-            time.sleep(.025)
-        else:
-            raise AssertionError(call("pw-metadata", "-n", "default").stdout)
-        assert before == props(dest)
+    with ExitStack() as stack:
+        ae9 = AudioWriter()
+        stack.callback(ae9.close)
+        serial = ae9.begin_observation(env)
+        ae9.check_card_identity(("ae9", "AE9", 2, "fixture", None, "0.15.1", None, "1102:0010", "1102:0071"))
+        for transport, epoch, scope in ((writer, generation, None), (ae9, serial, "sink")):
+            for old, new in (names, names[::-1]):
+                dest = nodes[new]
+                before = props(dest)
+                with transport.bound(epoch, *dest, *device, ae9_scope=scope) as connection:
+                    revision = transport.watch_route(connection, Operation.SET_DEFAULT)
+                    transport.enqueue(connection, revision, Operation.SET_DEFAULT, old, new)
+                    transport.finish(connection)
+                for _ in range(50):
+                    if call("pactl", "get-default-sink").stdout.strip() == new:
+                        break
+                    time.sleep(.025)
+                else:
+                    raise AssertionError(call("pw-metadata", "-n", "default").stdout)
+                assert before == props(dest)
+                wait_destination(pinned, nodes["mixer_other"])
+                print("Default", old, "→", new, "scope", scope, "pinned", pinned, "→ mixer_other")
     dest = nodes[names[1]]
     check_monitor(dest)
     measure_optical_gain(writer, generation, device)
@@ -536,23 +576,21 @@ def main():
             print("Modification PulseAudio concurrente préservée avant l’envoi.")
 
             call("pactl", "load-module", "module-null-sink", "sink_name=mixer_other")
+            sink_identity = mixer_sink("mixer_dummy")
+            other = mixer_sink("mixer_other")
+            assert sink_identity != other
             with writer.bound(generation, *a) as connection:
                 revision = writer.watch_mixer(connection, on_route=False, watch_links=True)
-                call("pactl", "move-sink-input", str(a[1]), "mixer_other")
-                wait_destination(a[0], "mixer_other")
+                move_pipewire(a, sink_identity, other)
                 refuse(lambda: writer.enqueue_mixer(connection, revision, 0, 0, gains=None, muted=False))
             assert_level(a, (.125, .0625), True)
             print("Changement de destination du même flux : écriture refusée.")
 
-            check_optical(writer, generation, hub)
+            check_optical(writer, generation, hub, a)
             check_ae9_capture_monitor(writer, generation, hub)
             check_surround_monitor()
             # Bind a synthetic Device and the real null sink. The stand-in
             # ioctl must not run when an incoming stream leaves that sink.
-            rows = json.loads(call("pw-dump").stdout)
-            sink = next(row for row in rows
-                        if row.get("info", {}).get("props", {}).get("node.name") == "mixer_dummy")
-            sink_identity = sink["id"], sink["info"]["props"]["object.serial"]
             playback_device = hub.create("device", "mixer-playback-device")
             emissions = []
             with writer.bound(generation, *sink_identity, *playback_device) as connection:
@@ -568,8 +606,7 @@ def main():
             with writer.bound(generation, *sink_identity, *playback_device) as connection:
                 revision = writer.watch_mixer(connection, on_route=True, watch_links=True)
                 writer.write_alsa_bound(connection, revision, generation, False, emissions.append, "nominal")
-                call("pactl", "move-sink-input", str(b[1]), "mixer_other")
-                wait_destination(b[0], "mixer_other")
+                move_pipewire(b, sink_identity, other)
                 refuse(lambda: writer.write_alsa_bound(
                     connection, revision, generation, False, emissions.append, "périmé"))
             assert emissions == ["nominal"]
@@ -601,6 +638,14 @@ def main():
                 refuse(lambda: drain.enqueue_mixer(connection, revision, 0, 0, gains=None, muted=False))
             assert_level(a, (.125, .0625), True)
             print("Fermeture entre observation et écriture : aucun envoi.")
+
+            # Keep the compatibility verdict fatal, but finish the independent native checks.
+            pulse_failure = None
+            try:
+                check_pulse_move(stack, sink_identity, other)
+            except (AssertionError, subprocess.SubprocessError, RuntimeError) as error:
+                print("PulseAudio pactl déplacement non confirmé", error, flush=True)
+                pulse_failure = error
 
             # The synthetic Device has no ACP mixer or corresponding sink. Isolate
             # the native Route POD from session policy reselecting its fake route.
@@ -636,6 +681,9 @@ def main():
     finally:
         drain.close()
         writer.close()
+    print("PipeWire · contrôles natifs du mélangeur réussis.", flush=True)
+    if pulse_failure is not None:
+        raise AssertionError("PulseAudio · déplacement par pactl non confirmé.") from pulse_failure
 
 
 if __name__ == "__main__":

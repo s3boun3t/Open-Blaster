@@ -35,6 +35,7 @@ from audio_writer import CURRENT, Operation, WriteRefused
 from audio_observer import OBSERVATION
 # Keep the audio.* entry points while passing the existing read substitutions at call time.
 from audio_core import card_readback as _card_readback, graph as _graph
+from audio_core import zxr_routing
 from audio_core.card_readback import (
     mixer_control, mixer_lists_name, read_control, pci_address, pci_identifier, stereo_control, pcm_directory,
     pcm_format_at, pcm_status_at, ae7_dsp_rates, ae9_pcm_running, ae9_iec958_pcm_audio, module_attribute,
@@ -70,7 +71,7 @@ from cards.zxr import (
 
 from audio_core import targets as _targets
 from audio_core.targets import (
-    PROCESSING_MODES,
+    PROCESSING_MODES, native_optical_blocker, optical_playback_pcm,
     optical_target, optical_level, optical_destination, optical_return_ports, optical_rca_target, optical_active,
     application_stream, application_level, capture_level, capture_balance, capture_session_controls, capture_mixer_level,
     direct_pcm1, rca_direct, playback_gains, playback_level, ae9_session_level, playback_balance,
@@ -101,6 +102,8 @@ from audio_core.rate_control import (
     playback_rate_plan,
     zxr_rate_scope,
     zxr_auto_direct_release,
+    zxr_direct_auto_ready,
+    zxr_offer_direct_auto,
     startup_rate_plan,
     pending_dsp_rate_plan,
     check_clock,
@@ -114,6 +117,7 @@ from audio_core.rate_control import (
     zxr_rate_context,
     zxr_speaker_layout_preparation,
     rate_consent,
+    clock_consent,
     processing_rate_plan,
     ae9_format_basis,
     ae9_format_context,
@@ -661,8 +665,8 @@ def observe():
         no_route = (card and card.key in ("ae7", "zxr") and session and session.analog_node is None
                     and not session.inputs and session.playback_route is None)
         if not card or not card.mixer_readable or not session or no_route:
-            if (no_route and card.mixer_readable and session.zxr_device
-                    and session.zxr_device[:2] == MINT_PROFILE_DEVICE.get()):
+            device = (session.ae7_device or session.zxr_device) if no_route else None
+            if (no_route and card.mixer_readable and device and device[:2] == MINT_PROFILE_DEVICE.get()):
                 # Only a confirmed profile command may wait through a node gap.
                 writer.clear_card_readbacks()
             else:
@@ -712,6 +716,8 @@ def observe():
                 if snapshot.card.pcm[0] in playable_now(snapshot.card, session.channels, mode):
                     snapshot = replace(snapshot, card=replace(snapshot.card, processing=mode))
             remember_mixer_balances(writer, snapshot)
+            if snapshot.card and snapshot.card.key == "zxr":
+                snapshot = replace(snapshot, zxr_routing=zxr_routing.read_policy(snapshot))
             return snapshot
         else:
             writer.mixer_balances.clear()
@@ -758,7 +764,8 @@ def observe_audio():
     upstream_output = (state.requested_output if state.key == "ae9" and ae9_card.single_port_driver(state.driver)
                        and state.module == ae9.DRIVER and state.ae9_model_confirmed and state.ae9_port_writable
                        and ae9_card.active_value(state.settings, "card_answering") is True
-                       and ae9_card.matches_hardware(state.pci, state.pci_id, state.subsystem_id) else None)
+                       and ae9_card.matches_hardware(state.pci, state.pci_id, state.subsystem_id)
+                       else ae7.native_output(state))
     session = observe_session(card, pci, upstream_output=upstream_output)
     if ae9.reload_notice_active() or cards != boards.find_cards() or pci != pci_address(card):
         if observer:
@@ -805,15 +812,15 @@ def ae9_setup_unchanged(reader, before):
 
 
 def apply_rate_plan(target, snapshot, expected, plan, *, mode, auto_before_limit=None,
-                    approved_plan=None):
+                    approved_plan=None, keep_unowned=False):
     return _rate_control.apply_rate_plan(target, snapshot, expected, plan, mode=mode,
                                          auto_before_limit=auto_before_limit, approved_plan=approved_plan,
-                                         observe=observe, wait_rate=wait_rate)
+                                         keep_unowned=keep_unowned, observe=observe, wait_rate=wait_rate)
 
 
-def wait_rate(target, expected, plan, *, mode, active, report, allow_release=False):
+def wait_rate(target, expected, plan, *, mode, active, report, allow_release=False, reopening=None):
     return _rate_control.wait_rate(target, expected, plan, mode=mode, active=active, report=report,
-                                   allow_release=allow_release, observe=observe)
+                                   allow_release=allow_release, reopening=reopening, observe=observe)
 
 
 def change_zxr_rate(snapshot, target, preference, approved, restoring, report, *, replace_forcing=False):
@@ -833,6 +840,27 @@ def change_playback_rate(target, preference, *, approved_clock=None, approved_pl
                                               wait_rate=wait_rate)
 
 
+def change_zxr_routing(target, *, routing, enabled):
+    snapshot = observe()
+    writer = CURRENT.get()
+    if (not writer or writer.closing.is_set() or (enabled and not target) or target != snapshot.playback_target()
+            or not routing or routing != snapshot.zxr_routing):
+        return snapshot, tr("Setting canceled: the audio target changed.")
+    try:
+        zxr_routing.apply(snapshot, routing, enabled)
+    except OSError:
+        return observe(), tr("Could not update the WirePlumber files. Check your user configuration.")
+    after = observe()
+    if not after.zxr_routing or after.zxr_routing.conflict or after.zxr_routing.enabled != enabled:
+        return after, tr("WirePlumber configuration unconfirmed.")
+    return after, None
+
+
+@refuse_on_card_loss
+def change_quantum(target, quantum, approved_plan):
+    return _rate_control.change_quantum(target, quantum, approved_plan, observe=observe)
+
+
 def processed_mode_block(snapshot):
     return _processing.processed_mode_block(snapshot, choices_for=choices_for)
 
@@ -842,9 +870,17 @@ def processing_choices(snapshot):
 
 
 @refuse_on_card_loss
-def change_processing(target, mode, *, report=None, preference=None, mint_expected=None):
+def change_processing(target, mode, *, report=None, preference=None, mint_expected=None, approved_mode=None,
+                      expected_clock=None):
+    if approved_mode:
+        if preference is not None or expected_clock is not None:
+            return observe(), RATE_PREVIEW_CHANGED
+        return _processing.change_confirmed_mode(
+            target, mode, approved_mode, report=report, mint_expected=mint_expected, observe=observe,
+            processing_choices=processing_choices, ae9_processing_basis=ae9_processing_basis,
+            change_mode=change_processing, return_to_processed_mode=return_to_processed_mode, wait_rate=wait_rate)
     return _processing.change_processing(target, mode, report=report, preference=preference,
-                                         mint_expected=mint_expected, observe=observe,
+                                         mint_expected=mint_expected, expected_clock=expected_clock, observe=observe,
                                          processing_choices=processing_choices,
                                          ae9_processing_basis=ae9_processing_basis,
                                          change_ae9_scalar=change_ae9_scalar, choices_for=choices_for,
@@ -873,13 +909,14 @@ def change_zxr_processing(target, mode, report, *, before=None):
                                              zxr_same_playback_route=zxr_same_playback_route)
 
 
-def _change_processing(target, mode, report, preference):
+def _change_processing(target, mode, report, preference, *, expected_clock=None):
     return _processing._change_processing(target, mode, report, preference, observe=observe,
+                                          expected_clock=expected_clock,
                                           processing_choices=processing_choices, change_setting=change_setting,
                                           apply_rate_plan=apply_rate_plan, wait_rate=wait_rate)
 
 
-def choices_for(snapshot, key):
+def choices_for(snapshot, key, *, preparing=False):
     target = snapshot.playback_target()
     if not target or not route_binding(target):
         return ()
@@ -888,7 +925,7 @@ def choices_for(snapshot, key):
         return ae9_card.choices_for(snapshot, key, target, format_ready=ae9_format_ready)
     if card.key == "zxr":
         return zxr_card.choices_for(snapshot, key, target, direct_pcm1=direct_pcm1,
-                                    processing_choices=processing_choices)
+                                    processing_choices=processing_choices, preparing=preparing)
     return ae7.choices_for(snapshot, key, target, choices_for=choices_for,
                            headphone_profiles=headphone_profiles)
 
@@ -1042,7 +1079,7 @@ def change_ae9_scalar(before, target, key, value, expected):
 
 @refuse_on_card_loss
 def change_setting(target, *, setting, value, report=None, require_dsp=False, require_open_pcm=False,
-                   admit=None, expected_level=None, mint_expected=None):
+                   admit=None, expected_level=None, mint_expected=None, release_direct_rate=False, approved_mode=None):
     before = observe()
     if target and target.model == "ae9":
         if (not ae9_setting_request(before, target, setting, value)
@@ -1065,7 +1102,18 @@ def change_setting(target, *, setting, value, report=None, require_dsp=False, re
     card = before.card
     if not target or target.generation is None or card is None or before.playback_target() != target:
         return before, tr("Request canceled: the output changed or is no longer confirmed.")
+    if approved_mode and (target.model != "zxr" or setting != "output" or value != RCA_DIRECT
+                          or mint_expected is None or approved_mode != clock_consent(before, mode="Direct")):
+        return before, RATE_PREVIEW_CHANGED
+    if release_direct_rate and (target.model != "zxr" or setting != "output" or value != RCA_DIRECT
+                                or not zxr_offer_direct_auto(before)):
+        return before, RATE_PREVIEW_CHANGED
     if target.model == "zxr":
+        if setting == "direct_auto":
+            if value is not True or mint_expected is None or not zxr_direct_auto_ready(before):
+                return before, RATE_PREVIEW_CHANGED
+            return _rate_control.release_zxr_direct_limit(before, before, observe=observe,
+                                                          apply_rate_plan=apply_rate_plan, explicit=True)
         if setting == "processed_mode" and (reason := processed_mode_block(before)):
             return before, reason
         if not any(type(value) is type(choice) and value == choice for choice in choices_for(before, setting)):
@@ -1074,17 +1122,46 @@ def change_setting(target, *, setting, value, report=None, require_dsp=False, re
                 setting == "output" and (value in DIRECT_PORTS or direct_pcm1(before))):
             return before, tr("Mint profile change needs confirmation.")
         if setting == "processed_mode":
-            return return_to_processed_mode(before, target, value)
+            after, error = return_to_processed_mode(before, target, value)
+            if not error:
+                return _rate_control.restore_zxr_direct_limit(before, after, observe=observe,
+                                                              apply_rate_plan=apply_rate_plan, wait_rate=wait_rate)
+            return after, error
         if setting == "output":
             if target.route.profile_name and (value in DIRECT_PORTS or direct_pcm1(before) or zxr_processed_output(card)):
-                release = value == RCA_DIRECT and zxr_auto_direct_release(before)
+                release = value == RCA_DIRECT and (approved_mode or release_direct_rate or zxr_auto_direct_release(before))
+                early = False
+                if release and mint_expected is not None:
+                    approved = approved_mode or clock_consent(before, mode="Direct")
+                    ready, error = _rate_control.prepare_direct_profile(
+                        before, approved, observe=observe, wait_rate=wait_rate, report=report)
+                    if error:
+                        return ready, error
+                    early = ready is not before
+                    if early:
+                        before = ready
+                        release = False
                 after, error = switch_mint_output(before, target, value)
                 if release and not error:
-                    after, error = _rate_control.release_zxr_direct_limit(before, after, observe=observe,
-                                                                          apply_rate_plan=apply_rate_plan)
+                    after, error = _rate_control.release_zxr_direct_limit(
+                        before, after, observe=observe, apply_rate_plan=apply_rate_plan,
+                        explicit=bool(approved_mode or release_direct_rate))
                 if (not error and before.session.playback_active
                         and (value in DIRECT_PORTS) != (target.route.output in DIRECT_PORTS)):
-                    return _processing.wait_profile_playback(before, after, released=release, observe=observe)
+                    after, error = _processing.wait_profile_playback(before, after, released=release, observe=observe)
+                if early:
+                    if error and not isinstance(error, _processing.ProcessingReadback):
+                        return after, tr("Switch interrupted; changes may have been partially applied: {error} {clock}").format(
+                            error=error, clock=observed_clock_text(after))
+                    try:
+                        if not _rate_control.zxr_direct_clock_ready(after):
+                            raise WriteRefused(RATE_PREVIEW_CHANGED)
+                        after = _rate_control.transfer_profile_clock(before, after)
+                    except WriteRefused as error:
+                        return after, f"{error} {observed_clock_text(after)}"
+                if not error and value == "Enceintes" and direct_pcm1(before):
+                    return _rate_control.restore_zxr_direct_limit(before, after, observe=observe,
+                                                                  apply_rate_plan=apply_rate_plan, wait_rate=wait_rate)
                 return after, error
             key = "direct_output"
             return write_zxr_control(before, target, ZXR_PLAYBACK_CONTROLS[key][0], ZXR_PORTS[value],
@@ -1117,13 +1194,32 @@ def change_setting(target, *, setting, value, report=None, require_dsp=False, re
     if setting == "output":
         if card.output == value:
             return before, None
+        if route.name == ae9_card.UPSTREAM_OUTPUT_PORT:
+            if mint_expected is None or not set_alsa_setting(target, setting, value, before):
+                return observe(), tr("ALSA write refused.")
+            after = observe()
+            fresh = after.playback_target()
+            if fresh:
+                # The driver owns the level of each output. Switching to
+                # headphones also removes the alternative surround profile.
+                expected = replace(route, output=value, alternate_profile=fresh.route.alternate_profile,
+                                   alternate_profile_name=fresh.route.alternate_profile_name)
+                if (fresh.route == expected and fresh.generation == target.generation
+                        and (fresh.model, fresh.pci, fresh.alsa) == (target.model, target.pci, target.alsa)
+                        and after.session.configured_sinks == before.session.configured_sinks
+                        and ae7.native_output(after.card) == value):
+                    return after, None
+            return after, tr("The readable value differs from the requested value.")
         requested = next(choice for choice in route.routes if choice.output == value)
         error = write_route(target, Operation.ROUTE, requested.index,
                             lambda fresh: value in choices_for(fresh, setting))
         applied = error is None
     elif setting == "stream_layout":
+        if mint_expected is None:
+            return before, tr("Mint profile change needs confirmation.")
         error = write_route(target, Operation.PROFILE, route.alternate_profile,
-                            lambda fresh: value in choices_for(fresh, setting))
+                            lambda fresh: value in choices_for(fresh, setting)
+                            and mint_context(fresh) == mint_expected)
         applied = error is None
     else:
         if setting not in ("eq_flat", "eq_preset") and card.settings[setting].value == value:
@@ -1137,6 +1233,9 @@ def change_setting(target, *, setting, value, report=None, require_dsp=False, re
         return observe(), error or message
 
     # The driver may report the requested port before ACP has finished the switch.
+    if setting == "stream_layout":
+        with mint_profile_observation((route.device_id, route.device_serial)):
+            return _routes.wait_ae7_profile(before, target, value, observe=observe, report=report)
     deadline = time.monotonic() + 4
     while True:
         after = observe()
@@ -1152,12 +1251,6 @@ def change_setting(target, *, setting, value, report=None, require_dsp=False, re
                              and fresh.route.active_index == requested.index
                              and fresh.route.device_serial == target.route.device_serial
                              and fresh.route.profile == target.route.profile and card.output == value)
-        elif setting == "stream_layout":
-            confirmed = bool(fresh and fresh.route.profile_confirmed
-                             and fresh.route.device_serial == target.route.device_serial
-                             and fresh.route.profile == route.alternate_profile
-                             and after.session is not None and after.session.channels == value
-                             and (not card.pcm or card.pcm[1] == value))
         elif setting == "eq_flat":
             confirmed = bool(fresh and fresh.route == target.route and all(
                 (band := card.settings.get(key)) is not None and band.value == 0 for key in EQ_BAND_KEYS

@@ -49,6 +49,7 @@ class ClockOwnership:
     target: object
     observation: tuple[int, RatePlan]
     auto_before_limit: RatePlan | None = None
+    session_quantum: bool = False
 
 
 def confirmed_owner(owner, target, observation, clock):

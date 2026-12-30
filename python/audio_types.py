@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import math
 
 import rate_preferences as rates
+from audio_core.zxr_routing import RoutingPolicy
 
 
 def volume_percent(gains):
@@ -114,6 +115,8 @@ class PlaybackRoute:
     profile_name: str = ""
     alternate_outputs: tuple[str, ...] = ()
     alternate_profile_name: str | None = None
+    ae7_channels: tuple[str, ...] = ()
+    sink_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -249,6 +252,26 @@ class OpticalPath:
     pcm_format: str | None
     generation: int | None = None
     passthrough: str | None = None
+    # Native Creative profiles permit a default change only, never a fader write.
+    native_model: str | None = None
+
+
+@dataclass(frozen=True)
+class LinkBreak:
+    """A confirmed link interruption between serials. It does not measure the sound."""
+    stream: int
+    before: int
+    after: int
+    lost_ns: int
+    restored_ns: int
+    removed: bool  # False when the same links were only paused
+
+
+@dataclass(frozen=True)
+class LinkReading:
+    breaks: tuple[LinkBreak, ...]
+    complete: bool  # False when events were lost or older breaks dropped
+    sinks: frozenset[tuple[int, int]]  # (id, serial) in the confirmed view
 
 
 @dataclass(frozen=True)
@@ -304,6 +327,14 @@ class Session:
     zxr_test_stream: tuple = ()
     # A transition can track a suspended player without changing the displayed session.
     zxr_playback_nodes: frozenset[int] | None = field(default=None, compare=False)
+    # Past transitions never qualify a target. None means that nothing follows this session.
+    link_history: LinkReading | None = field(default=None, compare=False)
+    wireplumber_version: str | None = None
+    zxr_routing_identity: bool = False
+    ae7_surround: tuple[float, ...] | None = None
+    ae7_device: tuple[int, int, int | None] | None = None
+    speaker_test_output: tuple[float, ...] = ()
+    speaker_test_stream: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -319,6 +350,7 @@ class SnapshotData:
     clock_owner: rates.ClockOwnership | None = None
     rate_policy: rates.Policy | None = None
     core_generation: int | None = None
+    zxr_routing: RoutingPolicy | None = None
 
 
 @dataclass(frozen=True)

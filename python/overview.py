@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import signal
 import sys
+import time
 from threading import Event
 
 from launcher import APP_VERSION
@@ -78,6 +79,7 @@ from ui import mixer as ui_mixer, level_controls as ui_levels
 from ui import equalizer as ui_equalizer, peq_editor as ui_peq_editor
 from ui import sbx as ui_sbx, scout as ui_scout
 from ui import diagnostic as ui_diagnostic
+from audio_core.graph import RouteHistory
 from ui import settings as ui_settings
 from ui import help_page as ui_help
 from ui.layout import Layout, NAV_COMPACT_BELOW, NAV_COMPACT_WIDTH
@@ -90,6 +92,7 @@ PATH_OUTPUTS = {"analog": "analogique", "optical": "optique"}
 CAPTURE_LABELS = {"mic": "Microphone", "what_u_hear": "What U Hear",
                   "line": "Entrée ligne RCA", "optical": "Entrée optique"}
 FADER_INTERVAL_MS = 60
+LINK_NOTICE_NS = 10 * 10**9
 # Cinnamon can deliver successive allocations a little more than 33 ms apart
 # during a continuous drag. Resume on the first frame after this quiet period.
 RESIZE_QUIET_US = 40_000
@@ -252,6 +255,30 @@ def decimal_text(value):
 
 def rate_text(rate):
     return tr("{} kHz").format(decimal_text(rate / 1000))
+
+
+def playback_clock_text(snapshot):
+    clock = snapshot.session.graph_clock if snapshot.session else None
+    if not clock:
+        return tr("PipeWire clock unconfirmed.")
+    if clock.forced_rate:
+        return tr("Forced rate · {rate}").format(rate=rate_text(clock.forced_rate))
+    return tr("Auto · No forced rate")
+
+
+def playback_pcm_name(card):
+    if card and card.pcm_confirmed and card.pcm and card.pcm_endpoint:
+        return f"PCM {card.pcm_endpoint[3:-1]}"
+    return "PCM"
+
+
+def playback_pcm_rate(snapshot):
+    card = snapshot.card
+    if not card or not card.pcm_confirmed:
+        return tr("PCM unconfirmed")
+    if card.pcm:
+        return rate_text(card.pcm[0])
+    return tr("PCM idle") if card.pcm_released else tr("No PCM format observed")
 
 
 def pcm_text(pcm):
@@ -428,6 +455,8 @@ class Overview(Gtk.ApplicationWindow):
     def initialize(self, demonstrated, size):
         self.set_default_size(*size)
         self.snapshot = None
+        self.route_history = RouteHistory()
+        self.link_reading = self.link_notice = None
         self.logged_audio_state = None
         self.logged_capture_state = None
         self.page = "overview"
@@ -444,6 +473,7 @@ class Overview(Gtk.ApplicationWindow):
         self.appearance = Appearance(self, self.preferences.get("theme", "system"))
         self.rate_startup_pending = not demonstrated
         self.rate_core = self.rate_draft = None
+        self.zxr_auto_return = None
         self.rate_preview = None
         self.rate_control_target = None
         self.system_animations = Gtk.Settings.get_default().get_property("gtk-enable-animations")
@@ -696,6 +726,7 @@ class Overview(Gtk.ApplicationWindow):
         if completed is None:
             return GLib.SOURCE_REMOVE
         snapshot, processing, finished_write, active_level, finished_test = completed
+        observed = snapshot
         if self.rate_authorization:
             if (self.rate_authorization == snapshot.playback_target()
                     and (self.write_message in (None, audio.RATE_AWAITING_PCM)
@@ -735,9 +766,17 @@ class Overview(Gtk.ApplicationWindow):
             # A reader may have exited since the preceding identical sample.
             if self.capture_waiting and not self.meter.retiring and snapshot is not self.snapshot:
                 self.sync_capture_meter(snapshot)
+            # The ZxR node inventory deliberately does not participate in Snapshot equality.
+            current = self.route_history.current
+            if current and snapshot.session and snapshot.session.zxr_playback_nodes != current.inventory:
+                self.route_history.observe(snapshot)
+                if self.page == "diagnostic":
+                    for update in self.live_updates:
+                        update(snapshot)
             snapshot = self.snapshot
         else:
             self.render(snapshot)
+        self.follow_links(observed)
         if test_result:
             self.set_test_notice(test_result, target=test_target)
             self.sync_channel_plan()
@@ -818,18 +857,17 @@ class Overview(Gtk.ApplicationWindow):
     def request_processing(self, mode):
         available = self.available_processing(self.snapshot)
         if mode in available:
-            if self.ready_target and self.ready_target.model == "ae9":
-                self.confirm_mint_output("processing", mode)
-                return
             if audio.direct_pcm1(self.snapshot):
                 self.confirm_mint_output("processed_mode", mode)
                 return
             if mode == "Direct" and (self.optical_default() or audio.zxr_speaker_direct(self.snapshot.card)):
                 self.request_output(None, audio.RCA_DIRECT)
                 return
+            if audio.rate_card_key(self.snapshot.card) or self.ready_target.model == "ae9":
+                self.confirm_mint_output("processing", mode)
+                return
             self.discard_volume()
-            preference = self.rate_preference(self.snapshot) if self.ready_target == self.rate_control_target else None
-            self.queue_request(self.ready_target, processing=mode, preference=preference)
+            self.queue_request(self.ready_target, processing=mode, preference=None)
         else:
             LOG.debug("Demande %s ignorée · cible confirmée=%s · écriture=%s · modes disponibles=%s.",
                       mode, self.ready_target is not None, self.writing, available)
@@ -865,6 +903,12 @@ class Overview(Gtk.ApplicationWindow):
         target = None if busy else self.ready_target
         active_output, output_choices, direct, live_target = ui_footer.sync_footer(
             self, snapshot, busy, target, selected_output=selected_output, processing_view=ProcessingView)
+        if (target and direct and ui_footer.output_choice(snapshot, "Enceintes") == "Enceintes"
+                and audio.clock_consent(snapshot, mode="DSP")):
+            master = card.settings.get("sbx_master")
+            mode = "SBX" if master and master.value else "DSP"
+            self.output_buttons["Enceintes"].set_sensitive(
+                bool(master and master.value is not None and mode in audio.processing_choices(snapshot)))
         for widget, key in self.setting_widgets:
             if isinstance(key, tuple):
                 name, value = key
@@ -880,6 +924,20 @@ class Overview(Gtk.ApplicationWindow):
                     self.output_hint(widget, value, output_choices)
                 else:
                     widget.set_sensitive(bool(target and value in audio.choices_for(snapshot, name)))
+            elif key == "sbx_master":
+                enabled = self.sbx_state(snapshot)[4]
+                mode = "DSP" if enabled else "SBX"
+                available = bool(target and (not enabled) in audio.choices_for(snapshot, key)
+                                 and mode in self.available_processing(snapshot))
+                widget.set_sensitive(available)
+                hint = widget.help_tooltip
+                if self.optical_default():
+                    hint = tr("S/PDIF is the default output. Select Analog in Playback to change SBX.")
+                elif target and not available:
+                    hint = tr("Control unavailable for this output.")
+                if widget.get_tooltip_text() != hint:
+                    widget.set_tooltip_text(hint)
+                    widget.update_property([Gtk.AccessibleProperty.DESCRIPTION], [hint])
             else:
                 confirmed = live_target if isinstance(widget, (Gtk.Scale, Gtk.Entry)) else target
                 widget.set_sensitive(bool(confirmed and audio.choices_for(snapshot, key)))
@@ -937,6 +995,9 @@ class Overview(Gtk.ApplicationWindow):
                 rate_hint = tr("Compatible {rate} setting in Playback.").format(rate=rate_text(plan.rate))
             elif not self.write_message and audio.dsp_waiting_rate(card):
                 rate_hint = tr("DSP is waiting for a compatible PCM.")
+            elif (not self.write_message and not self.test_banner and audio.rate_card_key(card)
+                  and not audio.clock_consent(snapshot, mode="DSP")):
+                rate_hint = tr("Clock unconfirmed. Check the PCM, profile and allowed rates.")
         status = " · ".join(filter(None, (status, rate_hint)))
         success = isinstance(self.write_message, audio.PlaybackContinued)
         (self.session_status.add_css_class if success else
@@ -1404,6 +1465,8 @@ class Overview(Gtk.ApplicationWindow):
                 zxr_linked_streams=() if self.page not in ("overview", "mixer") else tuple(
                     serial for serial in session.zxr_linked_streams if serial not in system_serials),
                 stereo_gains=self.gain_shape(session.stereo_gains),
+                ae7_surround=self.gain_shape(session.ae7_surround),
+                speaker_test_output=self.gain_shape(session.speaker_test_output), speaker_test_stream=(),
                 inputs={key: replace(source, gains=self.gain_shape(source.gains),
                                      state="", node_format=(None, None, None),
                                      muted=False if source.muted is not None else None)
@@ -1487,7 +1550,8 @@ class Overview(Gtk.ApplicationWindow):
                            mic_channels=(0,) * len(card.mic_channels), mic_enabled=None, settings=settings,
                            capture_settings=capture, pcm_format=None,
                            pcm=(0, card.pcm[1]) if card.pcm else None)
-        return replace(snapshot, card=card, session=session, clock_observation=None, clock_owner=None)
+        return replace(snapshot, card=card, session=session, clock_observation=None, clock_owner=None,
+                       zxr_routing=None)
 
     @staticmethod
     def gain_shape(gains):
@@ -1685,12 +1749,12 @@ class Overview(Gtk.ApplicationWindow):
         zxr = self.same_device(previous, snapshot, "zxr")
         if zxr and self.page == "settings":
             return True
-        if zxr and self.page == "diagnostic":
+        if self.page == "diagnostic" and snapshot.card and self.same_device(previous, snapshot, snapshot.card.key):
             # The remaining route and driver readings are live labels.
             def diagnostic_layout(snap):
                 card = snap.card
                 return (card.kernel_release, card.mixer_readable, snap.session.wireplumber_seen,
-                        card.optical_pcm is not None, "card_answering" in card.settings)
+                        card.optical_pcm is not None, card.settings.keys(), card.capture_settings.keys())
 
             return diagnostic_layout(previous) == diagnostic_layout(snapshot)
         if zxr and self.page == "recording":
@@ -1824,9 +1888,15 @@ class Overview(Gtk.ApplicationWindow):
     def render(self, snapshot, force=False, *, intermediate=False):
         if not force:
             previous = self.deferred_snapshot or self.snapshot
-            if (self.dialogs and previous and previous.card and previous.card.key == "zxr"
-                    and audio.optical_context(previous) != audio.optical_context(snapshot)):
-                self.output_revision += 1
+            if self.dialogs and previous and previous.card:
+                # A return to the initial selection cannot renew a stale consent.
+                model = previous.card.key
+                native = model in ("ae7", "ae9") and self.default_output_selector(previous)
+                if ((model == "zxr" or native)
+                        and audio.optical_context(previous) != audio.optical_context(snapshot)
+                        or native and model == "ae9"
+                        and audio.ae9_switch_basis(previous) != audio.ae9_switch_basis(snapshot)):
+                    self.output_revision += 1
             if self.commands.cancel_stale_output(self, snapshot):
                 self.sync_controls()
         if not snapshot.card and self.snapshot and self.snapshot.card:
@@ -1891,6 +1961,8 @@ class Overview(Gtk.ApplicationWindow):
             self.write_message = self.processing_feedback = None
         previous = self.snapshot
         self.snapshot = snapshot
+        if not intermediate and (not force or previous is not snapshot):
+            self.route_history.observe(snapshot)
         self.render_card_identity(snapshot)
         ui_diagnostic.update_observation_date(self, snapshot)
         if self.rate_control_target and self.rate_control_target != snapshot.playback_target():
@@ -1943,6 +2015,10 @@ class Overview(Gtk.ApplicationWindow):
                 update(snapshot)
             self.meter_changed()
             self.playback_meter_changed()
+            # A PCM can open or close without a meter callback.
+            if (self.optical_display and not self.optical_meter.requested and snapshot.session
+                    and snapshot.session.optical_path and snapshot.session.optical_path.native_model):
+                self.optical_meter_changed()
             return
         self.frame_layout_geometry = None
         adjustment = self.scroll.get_vadjustment()
@@ -2066,7 +2142,7 @@ class Overview(Gtk.ApplicationWindow):
                 if levels_visible:
                     target = snapshot.ae9_playback_monitor()
                     monitor = snapshot.ae9_playback_monitor(optical=True)
-        if (self.page in ("overview", "playback", "mixer") and not self.switching and path
+        if (self.page in ("overview", "playback", "mixer") and not self.switching and path and not path.native_model
                 and path == self.ready_optical and path.optical):
             if path.pcm and audio.optical_active(session):
                 monitor = audio.PlaybackMonitor(path.pci, path.optical[1], "optical_out", path.profile, path.generation)
@@ -2128,7 +2204,7 @@ class Overview(Gtk.ApplicationWindow):
             path = snapshot.session.optical_path if snapshot and snapshot.session else None
             message = (tr("Optical output disabled") if disabled else meter.message if meter.requested else
                        f"{path.passthrough} · {tr('Measurement unavailable')}" if path and path.passthrough else
-                       tr("Measurement unavailable") if snapshot and snapshot.ae9_playback_pcm(optical=True) else
+                       tr("Measurement unavailable") if snapshot and audio.optical_playback_pcm(snapshot) else
                        tr("No confirmed optical PCM stream"))
             if self.optical_caption and self.optical_caption.get_label() != message:
                 self.frame_layout_geometry = None
@@ -2172,9 +2248,9 @@ class Overview(Gtk.ApplicationWindow):
     @staticmethod
     def playback_channel_names(snapshot, optical=False, *, vertical=False):
         stereo = (_p("left channel", "L"), _p("right channel", "R"))
-        if optical or not snapshot.card or snapshot.card.key != "ae9" or not snapshot.session:
+        if optical or not snapshot.card or snapshot.card.key not in ("ae7", "ae9") or not snapshot.session:
             return stereo
-        monitor = snapshot.ae9_playback_pcm()
+        monitor = snapshot.ae9_playback_pcm() if snapshot.card.key == "ae9" else snapshot.session.monitor
         layout = (monitor.channels if monitor else
                   ae9_card.SURROUND_CHANNELS if snapshot.session.channels == 6 else ae9_card.STEREO_CHANNELS)
         if layout == ae9_card.SURROUND_CHANNELS:
@@ -2288,7 +2364,16 @@ class Overview(Gtk.ApplicationWindow):
             if port in audio.optical_return_ports(self.snapshot):
                 self.confirm_default(_button, port)
         elif audio.direct_pcm1(self.snapshot):
-            self.confirm_mint_output("output", ui_footer.output_choice(self.snapshot, port))
+            choice = ui_footer.output_choice(self.snapshot, port)
+            if choice == "Enceintes":
+                master = card.settings.get("sbx_master")
+                if master and master.value is not None:
+                    self.request_processing("SBX" if master.value else "DSP")
+                else:
+                    self.write_message = tr("Control unavailable for this output.")
+                    self.sync_controls()
+                return
+            self.confirm_mint_output("output", choice)
         elif port != (card.requested_output if card and card.key == "zxr" else selected_output(self.snapshot)):
             self.request_setting("output", port)
 
@@ -2303,6 +2388,8 @@ class Overview(Gtk.ApplicationWindow):
         if port:
             name += f" · {display_text(port)}"
         detail = "" if path.optical else (tr("The combined profile preserves inputs but may interrupt playback and capture. "))
+        if destination == "analogique":
+            detail += tr("The sample rate is preserved. If needed, check the clock in Playback after returning.") + "\n\n"
 
         def closed(dialog, result):
             try:
@@ -2337,22 +2424,33 @@ class Overview(Gtk.ApplicationWindow):
         read_context = audio.ae9_switch_basis if ae9 else audio.optical_context if optical else audio.mint_context
         if ae9 and key == "processing":
             read_context = lambda snap: audio.ae9_processing_basis(snap, value)
+        mode = (value if key in ("processing", "processed_mode") else
+                "Direct" if key == "output" and value == audio.RCA_DIRECT and not optical
+                and not audio.direct_pcm1(self.snapshot) else None)
+        approved = audio.clock_consent(self.snapshot, mode=mode) if mode else None
+        if mode and not approved and audio.rate_card_key(self.snapshot.card):
+            self.write_message = tr("Clock unconfirmed. Check the PCM, profile and allowed rates.")
+            self.sync_controls()
+            return
         revision = self.output_revision
         context = read_context(self.snapshot)
         port_change = key == "output" and value in audio.DIRECT_PORTS and audio.direct_pcm1(self.snapshot)
-        if ae9 and key == "processing":
+        if key == "processing":
             destination = value
         elif value in audio.DIRECT_PORTS:
             destination = f"{display_text(value)} · PCM 1"
         else:
             destination = f"{display_text(value)} · PCM 0"
-        if ae9 and key == "stream_layout":
+        if key == "stream_layout":
             destination = (tr("Stereo (2.0)") if value == 2 else "5.1") + " · PCM 0"
         route = target.analog_route if optical else target.route
         stops_optical = (value == audio.RCA_DIRECT and "+output:optical_out" in route.profile_name
                          and "+output:optical_out" not in (route.alternate_profile_name or ""))
         if key == "processed_mode":
             destination = tr("Speakers · PCM 0, then {mode}").format(mode=value)
+
+        offer_auto = (not optical and not ae9 and key == "output" and value == audio.RCA_DIRECT
+                      and audio.zxr_offer_direct_auto(self.snapshot))
 
         def closed(dialog, result):
             try:
@@ -2363,43 +2461,74 @@ class Overview(Gtk.ApplicationWindow):
                 return
             if (revision != self.output_revision or self.command_busy()
                     or (self.ready_optical if optical else self.ready_target) != target
-                    or read_context(self.deferred_snapshot or self.snapshot) != context):
+                    or read_context(self.deferred_snapshot or self.snapshot) != context
+                    or approved and approved != audio.clock_consent(self.deferred_snapshot or self.snapshot, mode=mode)):
                 self.write_message = tr("Switch canceled: the output or session has changed.")
                 self.sync_controls()
                 return
             self.discard_volume()
-            if ae9 and key == "processing":
+            if approved and key in ("processing", "processed_mode") and (not ae9 or mode != "Direct" or clock_detail):
+                self.queue_request(target, processing=mode, mint_expected=context, approved_mode=approved)
+            elif key == "processing":
                 self.queue_request(target, processing=destination, mint_expected=context)
             else:
-                self.queue_request(target, setting=key, value=value, mint_expected=context)
+                options = {"release_direct_rate": True} if offer_auto else {}
+                if approved and mode == "Direct" and not offer_auto and self.snapshot.session.graph_clock.forced_rate:
+                    options["approved_mode"] = approved
+                self.queue_request(target, setting=key, value=value, mint_expected=context, **options)
 
+        if key == "output" and not optical and target.route.name == ae9_card.UPSTREAM_OUTPUT_PORT:
+            self.choose_dialog(Gtk.AlertDialog(
+                message=f"{display_text(value)} ?",
+                detail=tr("Volume may differ. Pinned streams keep their destination."),
+                buttons=[tr("Cancel"), _p("confirm selection", "Select")], cancel_button=0, default_button=0), closed)
+            return
         if port_change:
             self.choose_dialog(Gtk.AlertDialog(
                 message=f"{destination} ?",
                 detail=tr("Both Direct outputs share the same software volume. Check the level before switching."),
                 buttons=[tr("Cancel"), _p("confirm selection", "Select")], cancel_button=0, default_button=0), closed)
             return
-        title = (f"{display_text('Traitement')} · {destination} ?" if ae9 and key == "processing" else
+        title = (f"{display_text('Traitement')} · {destination} ?" if key == "processing" else
                  tr("Switch the Mint profile to {destination}?").format(destination=destination))
         clock_detail = ""
-        if not optical and key == "output" and value == audio.RCA_DIRECT and audio.zxr_auto_direct_release(self.snapshot):
+        if optical:
+            clock_detail = "\n\n" + tr("The sample rate is preserved. If needed, check the clock in Playback after returning.")
+        elif approved and mode != "Direct":
+            clock = self.snapshot.session.graph_clock
+            clock_detail = "\n\n" + tr(
+                "For the entire PipeWire graph, including other streams and devices, "
+                "force the rate from {old} to {new} Hz. Keep the forced quantum at {quantum} frames "
+                "(0 = automatic). Saved settings are unchanged.").format(
+                    old=clock.forced_rate, new=approved.plan.rate, quantum=clock.forced_quantum)
+            if clock.forced_rate and approved.replace_forcing and clock.forced_rate != approved.plan.rate:
+                clock_detail += "\n" + tr("Setting origin unconfirmed") + "\n" + tr("Replace the current forced rate for this session only.")
+        elif not optical and key == "output" and value == audio.RCA_DIRECT and audio.zxr_auto_direct_release(self.snapshot):
             message = tr("In Direct, Open Blaster will release its {rate} limit for the entire PipeWire graph "
                          "and keep the quantum. The rate may change only after playback stops.")
             clock_detail = "\n\n" + message.format(rate=rate_text(self.snapshot.session.graph_clock.forced_rate))
+        elif offer_auto or approved and mode == "Direct" and self.snapshot.session.graph_clock.forced_rate:
+            clock_detail = "\n\n" + self.direct_auto_detail(self.snapshot)
+        confirm = (tr("Direct + Auto") if offer_auto or approved and mode == "Direct" and clock_detail else
+                   destination if key == "processing" else tr("Switch profile"))
         self.choose_dialog(Gtk.AlertDialog(message=title,
                         detail=(tr("This RCA Direct profile removes the S/PDIF output. ") if stops_optical else "")
                         + tr("Playback and capture may be interrupted. The new output may have a different volume. Open Blaster will leave pinned streams in place.")
                         + clock_detail,
-                        buttons=[tr("Cancel"), destination if ae9 and key == "processing" else tr("Switch profile")], cancel_button=0, default_button=0
+                        buttons=[tr("Cancel"), confirm], cancel_button=0, default_button=0
                         ), closed)
 
     def request_setting(self, key, value):
         target = self.ready_target
         if target and value in audio.choices_for(self.snapshot, key):
+            if key == "sbx_master":
+                self.request_processing("SBX" if value else "DSP")
+                return
             if target.model == "ae9" and key == "line_virtual" and value:
                 self.confirm_ae9_action(target, tr("Lower the headphone volume first. The headphone mix will play through the RCA speakers at headphone volume and mute the headphone jack."), setting=key, value=value)
                 return
-            if target.model == "ae9" and key == "stream_layout":
+            if target.model in ("ae7", "ae9") and (
+                    key == "stream_layout" or key == "output" and target.route.name == ae9_card.UPSTREAM_OUTPUT_PORT):
                 self.confirm_mint_output(key, value)
                 return
             if type(value) is not int:
@@ -2963,7 +3092,7 @@ class Overview(Gtk.ApplicationWindow):
 
         def update(snap):
             nonlocal output_kind
-            if self.zxr_output_selector(snap):
+            if self.default_output_selector(snap):
                 # A pinned stream can keep playing on the non-default sink.
                 self.path_view = "optical" if self.overview_routes(snap)[0] else "analog"
             optical = self.path_view == "optical"
@@ -2997,16 +3126,22 @@ class Overview(Gtk.ApplicationWindow):
                 if encoding:
                     node += f" · {encoding}"
 
+            clock = session.graph_clock if session else None
+            mode = (tr("Forced") if clock.forced_rate else tr("Auto")) if clock else ""
+            diagram.set_stage_title(1, f"PipeWire · {mode}" if mode else "PipeWire", wrap=bool(mode))
             graph_stage.format_values(rate if sink else None, rate_text, encoding if sink else None)
             pcm_rate = pcm_encoding = None
             observed = None if optical else zxr_pcm0_view(snap)
-            diagram.set_stage_title(2, observed.pcm if observed and card.pcm else "ALSA")
+            pcm_title = observed.pcm if observed and card.pcm and card.pcm_confirmed else "ALSA"
+            if not optical and card and card.key == "zxr" and card.pcm_endpoint == "pcm1p" and card.pcm_confirmed:
+                pcm_title = playback_pcm_name(card)
+            diagram.set_stage_title(2, pcm_title)
             pcm = observed.pcm if observed else tr("PCM format not observed")
             if optical and session and session.optical_path and session.optical_path.pcm and session.optical_running:
                 pcm_rate = session.optical_rate
                 pcm_encoding = session.optical_path.pcm_format
-            elif optical and snap.ae9_playback_pcm(optical=True):
-                pcm_rate, pcm_encoding = snap.session.optical_rate, snap.card.optical_pcm[1]
+            elif optical and (reading := audio.optical_playback_pcm(snap)):
+                (pcm_rate, _), pcm_encoding = reading
             if optical and pcm_rate:
                 pcm = tr("PCM 4 · {rate}\nStereo · {format}").format(
                     rate=rate_text(pcm_rate), format=pcm_encoding or tr("Unknown format"))
@@ -3014,11 +3149,10 @@ class Overview(Gtk.ApplicationWindow):
                 pcm_rate = session.optical_rate
                 pcm_encoding = session.optical_path.passthrough
                 pcm = f"PCM 5 · {rate_text(pcm_rate)}\n{pcm_encoding}"
-            if card and card.pcm and not optical:
+            if card and card.pcm and card.pcm_confirmed and not optical:
                 pcm_rate, channels = card.pcm
                 pcm_encoding = card.pcm_format
-                endpoint = card.pcm_endpoint
-                name = "ALSA" if observed else f"PCM {endpoint[3:-1]}" if endpoint else "PCM"
+                name = "ALSA" if observed else playback_pcm_name(card)
                 channels_text = tr("Stereo") if channels == 2 else _n("{count} channel", "{count} channels", channels).format(count=channels)
                 pcm = f"{name} · {rate_text(pcm_rate)}\n{channels_text} · {card.pcm_format or tr("Unknown format")}"
 
@@ -3060,7 +3194,8 @@ class Overview(Gtk.ApplicationWindow):
             diagram.set_stage_title(3, output if optical else treatment,
                                     wrap=not optical and treatment == tr("Unknown mode"))
             diagram.set_stage_reading(0, detail)
-            diagram.set_stage_reading(1, f"{sink}\n{node}" if sink else node)
+            graph_detail = f"{sink}\n{node}" if sink else node
+            diagram.set_stage_reading(1, f"{graph_detail}\n{playback_clock_text(snap)}")
             diagram.set_stage_reading(2, pcm)
             diagram.set_stage_reading(3, destination_details)
             direct = treatment == "Direct"
@@ -3081,13 +3216,16 @@ class Overview(Gtk.ApplicationWindow):
                     set_svg(output_icon, kind)
                 output_kind = kind
             differences = sorted(rate for rate in path_rates if rate and pcm_rate and rate != pcm_rate)
-            text = ""
+            text = detail = ""
             if differences:
                 incoming = " / ".join(map(rate_text, differences))
-                text = tr("Sample rate mismatch · stream {stream_rate} → PCM {pcm_rate}").format(stream_rate=incoming, pcm_rate=rate_text(pcm_rate))
-            if comparison.get_label() != text:
+                detail = tr("Sample rate mismatch · stream {stream_rate} → PCM {pcm_rate}").format(stream_rate=incoming, pcm_rate=rate_text(pcm_rate))
+                text = (f"{decimal_text(differences[0] / 1000)} → {rate_text(pcm_rate)}"
+                        if len(differences) == 1 else detail)
+            if comparison.get_label() != text or comparison.get_tooltip_text() != (detail or None):
                 comparison.set_label(text)
-                comparison.set_tooltip_text(text or None)
+                comparison.set_tooltip_text(detail or None)
+                comparison.update_property([Gtk.AccessibleProperty.DESCRIPTION], [detail])
             self.update_signal_activity(snap)
 
         self.path_update = update
@@ -3196,6 +3334,30 @@ class Overview(Gtk.ApplicationWindow):
             return False, tr("Muted")
         return True, tr("Streaming · unmetered")
 
+    def recent_link_break(self, snapshot, optical):
+        """The last link lost and restored on the displayed path, for a short time."""
+        session = snapshot.session if snapshot else None
+        if not session or not self.link_reading:
+            return None
+        sink = session.optical_node if optical else session.analog_node
+        streams = {app.serial for app in session.applications
+                   if app.serial is not None and not app.system_sound and sink in app.sink_nodes}
+        oldest = time.monotonic_ns() - LINK_NOTICE_NS
+        return next((row for row in reversed(self.link_reading.breaks) if row.removed
+                     and row.restored_ns > oldest and row.stream in streams
+                     and (sink, row.after) in self.link_reading.sinks), None)
+
+    def follow_links(self, snapshot):
+        """Show confirmed transitions that leave no trace in the current reading."""
+        previous = self.link_reading
+        self.link_reading = snapshot.session.link_history if snapshot.session else None
+        if self.page == "playback":
+            if self.recent_link_break(self.snapshot, self.path_view == "optical") != self.link_notice:
+                self.update_signal_activity(self.snapshot)
+        elif self.page == "diagnostic" and self.link_reading != previous:
+            for update in self.live_updates:
+                update(self.snapshot)
+
     def update_signal_activity(self, snapshot):
         if self.path_diagram is None or self.page != "playback":
             return
@@ -3210,18 +3372,29 @@ class Overview(Gtk.ApplicationWindow):
             if target and meter.target == target and meter.levels:
                 active = any(math.isfinite(value) for value in meter.levels)
                 status = tr("Signal measured") if active else tr("Silence measured")
+        detail = tr("Signal measured in PipeWire, before the converter.") if status == tr("Signal measured") else status
+        notice, previous = self.recent_link_break(snapshot, optical) if active else None, self.link_notice
+        self.link_notice = notice
+        if notice:
+            status = tr("Link restored")
+            detail = "\n".join((tr("The PipeWire link was lost, then restored after {duration} ms. Check the sound "
+                                   "separately.").format(duration=max(1, (notice.restored_ns - notice.lost_ns) // 10**6)),
+                                detail))
+            if notice != previous:
+                self.path_diagram.restart()
         self.path_diagram.set_active(active)
-        if self.path_status.get_label() != status:
+        if self.path_status.get_label() != status or self.path_status.get_tooltip_text() != detail:
             self.path_status.set_label(status)
-            self.path_status.set_tooltip_text(
-                tr("Signal measured in PipeWire, before the converter.") if status == tr("Signal measured") else status)
+            self.path_status.set_tooltip_text(detail)
 
     @staticmethod
-    def zxr_output_selector(snapshot):
-        return bool(snapshot and not snapshot.simulated and snapshot.card and snapshot.card.key == "zxr")
+    def default_output_selector(snapshot):
+        return bool(snapshot and not snapshot.simulated and snapshot.card and (
+            snapshot.card.key == "zxr" or snapshot.card.key in ("ae7", "ae9")
+            and ae9_card.single_port_driver(snapshot.card.driver)))
 
     def sync_path_buttons(self, snapshot, busy):
-        routing = self.zxr_output_selector(snapshot)
+        routing = self.default_output_selector(snapshot)
         default = snapshot.session.default_output if snapshot.session else None
         destination = audio.optical_destination(snapshot) if routing and self.ready_optical and not busy else None
         for key, button in self.path_buttons.items():
@@ -3231,6 +3404,21 @@ class Overview(Gtk.ApplicationWindow):
             if routing:
                 hint = tr("Default output") if selected else (
                     tr("Select S/PDIF") if key == "optical" else tr("Return to analog"))
+                if snapshot.card.key != "zxr" and not selected and not audio.optical_destination(snapshot):
+                    if not snapshot.session or not snapshot.session.wireplumber_seen:
+                        hint = tr("WirePlumber not detected")
+                    elif (snapshot.session.optical_path and snapshot.session.optical_path.native_model
+                          and default is None and snapshot.session.default_sink):
+                        hint = tr("The default output is on another device.")
+                    elif key == "analog":
+                        hint = tr("Analog route unconfirmed")
+                    elif ae9_card.active_value(snapshot.card.settings, "optical") is False:
+                        hint = tr("Optical output disabled")
+                    elif not snapshot.session.optical_path:
+                        hint = tr("No confirmed optical output")
+                    else:
+                        hint = (audio.native_optical_blocker(snapshot.card, snapshot.session)
+                                or tr("Output unconfirmed"))
             else:
                 hint = tr("Show the {path} signal path and keep the current output.").format(path=button.get_label())
             if button.get_tooltip_text() != hint:
@@ -3242,7 +3430,7 @@ class Overview(Gtk.ApplicationWindow):
                 ])
 
     def select_signal_path(self, button, key):
-        if self.zxr_output_selector(self.snapshot):
+        if self.default_output_selector(self.snapshot):
             if audio.optical_destination(self.snapshot) == PATH_OUTPUTS[key]:
                 self.confirm_default(button)
             return
@@ -3356,8 +3544,9 @@ class Overview(Gtk.ApplicationWindow):
 
     level_slider = ui_levels.level_slider
 
-    def bind_level_slider(self, scale, submit, show_value, *, read=None):
-        return ui_levels.bind_level_slider(self, scale, submit, show_value, read=read, fader_interval_ms=FADER_INTERVAL_MS)
+    def bind_level_slider(self, scale, submit, show_value, *, read=None, stream_target=None):
+        return ui_levels.bind_level_slider(self, scale, submit, show_value, read=read,
+                                           fader_interval_ms=FADER_INTERVAL_MS, stream_target=stream_target)
 
     def sync_ae9_capture_meter(self, snapshot, *, redraw):
         meter = self.meter
@@ -3864,21 +4053,42 @@ class Overview(Gtk.ApplicationWindow):
 
     def restore_zxr_rate(self, snapshot):
         core = snapshot.core_generation
-        if audio.uses_pcm1(snapshot) or (snapshot.session and snapshot.session.default_output == "optique"):
-            # Returning to PCM 0 later is not a new session startup.
-            self.rate_core = core
+        policy = snapshot.rate_policy
+        auto = bool(policy and policy.scope and policy.preference.rate == 0
+                    and policy.preference.restore_at_start and not policy.conflict and not policy.pending_removal)
+        session = snapshot.session
+        if not self.preferences_writable or core is None or self.snapshot is not snapshot:
             return
-        if (not self.preferences_writable or core is None or core == self.rate_core
-                or self.snapshot is not snapshot or not self.ready_target
+        if audio.uses_pcm1(snapshot) or (session and session.default_output == "optique"):
+            self.rate_core = core
+            # Only an authorized Auto ceiling may follow a return to PCM 0.
+            self.zxr_auto_return = ((core, policy) if auto and session and session.analog_pcm == "1"
+                                    and session.default_output != "optique" and snapshot.clock_observation
+                                    and snapshot.clock_observation[1] == rates.RatePlan(0, 0) else None)
+            return
+        if (not self.ready_target or not session or not session.graph_clock
                 or snapshot.playback_target() != self.ready_target or not snapshot.clock_observation
-                or not snapshot.rate_policy):
+                or not policy):
+            return
+        if not auto or self.zxr_auto_return != (core, policy):
+            self.zxr_auto_return = None
+        if (auto and snapshot.card.requested_output == "Enceintes"
+                and snapshot.clock_observation[1] == rates.RatePlan(0, 0)
+                and audio.zxr_card.speaker_layout(snapshot.card) == "2.0"):
+            self.zxr_auto_return = (core, policy)
+        returning = (self.zxr_auto_return is not None
+                     and audio.requested_processing(snapshot.card) in ("DSP", "SBX")
+                     and audio.zxr_card.automatic_layout_limit(snapshot.card, session.graph_clock))
+        if core == self.rate_core and not returning:
             return
         # A card invalidation can change the target generation without a new Core.
         # Consume this opportunity even when someone else controls the clock.
         self.rate_core = core
-        if self.command_busy() or self.rate_draft or self.rate_preview:
+        if returning:
+            self.zxr_auto_return = None
+        if self.request or self.writing or self.rate_draft or self.rate_preview:
             return
-        pref = snapshot.rate_policy.preference
+        pref = policy.preference
         if audio.startup_rate_plan(snapshot, pref):
             self.queue_request(self.ready_target, rate=pref, approved_plan=audio.rate_consent(snapshot, pref),
                                restoring=True)
@@ -3886,34 +4096,15 @@ class Overview(Gtk.ApplicationWindow):
     def zxr_rate_summary(self, snapshot):
         policy, session = snapshot.rate_policy, snapshot.session
         clock = session.graph_clock if session else None
-        quantum = (tr("forced {quantum}").format(quantum=clock.forced_quantum)
-                   if clock else tr("not observed"))
-        nominal = (tr("PipeWire nominal quantum · {quantum}").format(quantum=clock.quantum)
-                   if clock and clock.quantum else None)
-        pcm = (tr("PCM read back · {rate}").format(rate=rate_text(snapshot.card.pcm[0]))
-               if snapshot.card.pcm else None)
+        lines = [self.quantum_readback(snapshot)]
         if audio.uses_pcm1(snapshot):
-            lines = [tr("Direct · PCM 1. Switch to DSP in Playback to change the quantum.")]
-            if clock:
-                if clock.forced_rate:
-                    lines.append(tr("Forced rate · {rate}").format(rate=rate_text(clock.forced_rate)))
-                else:
-                    lines.append(tr("Automatic rate · PipeWire may keep the current rate until playback stops."))
-                if pcm:
-                    lines.append(pcm)
-                lines.append(nominal or tr("PipeWire nominal quantum unavailable"))
-                lines.append(tr("Forced quantum · {quantum}").format(quantum=clock.forced_quantum)
-                             if clock.forced_quantum else tr("No forced quantum"))
-            else:
-                lines.append(tr("PipeWire quantum unavailable"))
-            if clock and (clock.forced_rate or clock.forced_quantum) and not snapshot.clock_owner:
-                if not clock.forced_rate:
-                    lines.append(tr("External or inherited quantum preserved."))
-                else:
-                    lines.append(tr("External or inherited override preserved."))
+            lines.append(tr("Direct · PCM 1"))
+            if not audio.clock_consent(snapshot, quantum=0):
+                lines.append(tr("Route or clock unconfirmed"))
             return "\n".join(lines)
         if not policy:
-            return tr("Persistent configuration unavailable.")
+            lines.append(tr("Persistent configuration unavailable."))
+            return "\n".join(lines)
         saved = policy.preference
         mode = audio.requested_processing(snapshot.card)
         supported = audio.playable_now(snapshot.card, 2, mode)
@@ -3927,27 +4118,26 @@ class Overview(Gtk.ApplicationWindow):
         requested = self.rate_preference(snapshot)
         proposal = audio.rate_consent(snapshot, requested)
         plan = proposal.plan if requested.rate is not None or self.rate_draft else None
+        needs_approval = bool(plan and policy.scope and not self.rate_draft
+                              and policy.scope != audio.zxr_rate_scope(snapshot, plan))
+        if needs_approval:
+            state = tr("Authorization needs renewal")
         if policy.pending_removal:
             state = tr("Authorization revoked · file removal still pending")
-        lines = [state, tr("{mode} · limit {rate} · quantum {quantum}").format(mode=mode or tr('Unknown mode'), rate=limit, quantum=quantum)]
-        if nominal:
-            lines.append(nominal)
+        lines.extend((state, tr("{mode} · limit {rate}").format(mode=mode or tr("Unknown mode"), rate=limit)))
         if requested.rate is not None:
             lines.append(tr("Requested · {rate} · quantum {quantum}").format(
                 rate=rate_text(requested.rate) if requested.rate else tr("Automatic"),
                 quantum=requested.quantum or tr("Automatic")))
         active_quantum = clock.forced_quantum or clock.quantum or 0
-        warning = self.zxr_quantum_warning(snapshot, plan or rates.RatePlan(0, requested.quantum or active_quantum))
+        warning = self.quantum_warning(snapshot, plan or rates.RatePlan(0, requested.quantum or active_quantum))
         if warning:
             lines.append(warning)
-        if pcm:
-            lines.append(pcm)
         if mode in ("DSP", "SBX") and (reason := audio.zxr_processing_clock_block(snapshot)):
             lines.append(reason)
         if policy.conflict:
             lines.append(tr("Conflicting configuration · file retained"))
         elif (clock.forced_rate or clock.forced_quantum) and not snapshot.clock_owner:
-            lines.append(tr("External or inherited override · {rate} Hz · quantum {quantum}").format(rate=clock.forced_rate, quantum=clock.forced_quantum))
             if (policy.scope and snapshot.playback_target() and snapshot.clock_observation
                     and policy.scope == audio.zxr_rate_scope(snapshot, snapshot.clock_observation[1])):
                 lines.append(tr("Values match the saved authorization · source unverified."))
@@ -3967,7 +4157,7 @@ class Overview(Gtk.ApplicationWindow):
             text = f"{caption} · {rate} · quantum {plan.quantum or 'Auto'}"
             if plan.rate and plan.rate not in clock.allowed_rates:
                 text += tr(" when PipeWire next starts")
-            elif policy.scope and not self.rate_draft and policy.scope != audio.zxr_rate_scope(snapshot, plan):
+            elif needs_approval:
                 text += tr(" · needs confirmation")
             lines.append(text)
         elif self.rate_preference(snapshot).rate is not None:
@@ -4036,19 +4226,39 @@ class Overview(Gtk.ApplicationWindow):
                 self.show_rate_plan(self.snapshot, rates.RatePlan(0, 0), tr("Revoke persistent management"))
             else:
                 self.render(self.snapshot, force=True)
+                if field == "rate" and value == 0:
+                    self.select_zxr_auto()
             return
         if self.save_preference(field, value, card_key=card_key):
             if self.write_message == RATE_SAVE_ERROR:
                 self.write_message = None
             self.render(self.snapshot, force=True)
-            if field in ("rate", "quantum") and self.ready_target and self.ready_target == self.rate_control_target:
-                preference = self.rate_preference(self.snapshot)
-                if preference.rate is not None or field == "rate":
-                    self.queue_request(self.ready_target, rate=preference,
-                                       approved_clock=self.snapshot.session.graph_clock)
+            if field in ("rate", "quantum"):
+                self.rate_control_target = None
         else:
             self.write_message = RATE_SAVE_ERROR
             self.render(self.snapshot, force=True)
+
+    def select_zxr_auto(self):
+        snapshot = self.snapshot
+        if not self.ready_target or snapshot.playback_target() != self.ready_target:
+            return
+        preference = self.rate_preference(snapshot)
+        context = audio.rate_consent(snapshot, preference)
+        if not context.plan:
+            return
+        if (not context.replace_forcing and preference == snapshot.rate_policy.preference
+                and snapshot.rate_policy.scope == audio.zxr_rate_scope(snapshot, context.plan)):
+            if audio.startup_rate_plan(snapshot, preference) == context.plan:
+                self.rate_draft = None
+                self.rate_core = snapshot.core_generation
+                self.queue_request(self.ready_target, rate=preference, approved_plan=context, restoring=True)
+                return
+            if snapshot.clock_observation and snapshot.clock_observation[1] == context.plan:
+                self.rate_draft = None
+                self.render(snapshot, force=True)
+                return
+        self.preview_rate_plan(None)
 
     def rate_preference_select(self, parent, snapshot, title, field, choices, show):
         card_key = audio.rate_card_key(snapshot.card)
@@ -4070,7 +4280,7 @@ class Overview(Gtk.ApplicationWindow):
             clock = snapshot.session.graph_clock if snapshot.session else None
             choices = tuple(rate for rate in choices if clock and rate in clock.allowed_rates
                             and rates.quantum_allowed(clock, rates.quantum_for(rate)))
-        parent.append(label(tr("Sample rate mode"), "ob-value"))
+        parent.append(label(tr("Requested sample rate mode"), "ob-value"))
         modes = box(H, 4)
         modes.add_css_class("linked")
         modes.add_css_class("rate-mode")
@@ -4096,22 +4306,109 @@ class Overview(Gtk.ApplicationWindow):
         if preference.rate:
             parent.append(label(tr("Requested sample rate"), "ob-value"))
             self.rate_preference_select(parent, snapshot, tr("Requested sample rate"), "rate", choices, rate_text)
-        if snapshot.card.key == "zxr":
-            parent.append(label(tr("Requested quantum"), "ob-value"))
-            self.rate_preference_select(parent, snapshot, tr("Requested quantum"), "quantum", rates.QUANTA,
-                                        lambda value: str(value) if value else tr("Automatic"))
+
+    @staticmethod
+    def quantum_readback(snapshot):
+        clock = snapshot.session.graph_clock if snapshot.session else None
+        if not clock:
+            return tr("PipeWire quantum unavailable")
+        nominal = (tr("PipeWire nominal quantum · {quantum}").format(quantum=clock.quantum)
+                   if clock.quantum else tr("PipeWire nominal quantum unavailable"))
+        # Neither metadata value measures the current node's cycle.
+        forced = (tr("Forced quantum · {quantum} frames").format(quantum=clock.forced_quantum)
+                  if clock.forced_quantum else tr("No forced quantum"))
+        lines = [forced, nominal]
+        if clock.forced_rate or clock.forced_quantum:
+            owner = rates.confirmed_owner(snapshot.clock_owner, snapshot.playback_target(),
+                                          snapshot.clock_observation, clock)
+            if clock.forced_rate and clock.forced_quantum:
+                lines.append(tr("Sample rate and quantum set by Open Blaster") if owner
+                             else tr("Sample rate and quantum · origin unconfirmed"))
+            elif clock.forced_rate:
+                lines.append(tr("Sample rate set by Open Blaster") if owner else tr("Sample rate · origin unconfirmed"))
+            else:
+                lines.append(tr("Quantum set by Open Blaster") if owner else tr("Quantum · origin unconfirmed"))
+        return "\n".join(lines)
+
+    def render_quantum(self, parent, snapshot):
+        title = tr("Session quantum")
+        parent.append(label(title, "ob-value"))
+
+        def read(snap):
+            clock = snap.session.graph_clock if snap.session else None
+            if not clock:
+                return None, ()
+            return clock.forced_quantum, tuple(q for q in rates.QUANTA if rates.quantum_allowed(clock, q))
+
+        def show(value):
+            if value is None:
+                return tr("Unavailable")
+            return str(value) if value else tr("Automatic")
+
+        current, choices = read(snapshot)
+        select = self.audio_select(title, current, rates.QUANTA, choices, show, self.confirm_quantum, read=read)
+        select.set_name("audio-control-rate-quantum")
+        self.capture_widgets.append((select, lambda snap: bool(
+            self.ready_target and self.ready_target == snap.playback_target()
+            and audio.clock_consent(snap, quantum=0))))
+        parent.append(select)
+
+    def confirm_quantum(self, quantum):
+        snapshot = self.snapshot
+        consent = audio.clock_consent(snapshot, quantum=quantum)
+        if (self.command_busy() or not consent or self.ready_target != consent.target
+                or consent.plan == snapshot.clock_observation[1]):
+            return
+        clock = snapshot.session.graph_clock
+        detail = tr("Change only the quantum for the entire PipeWire graph, including other streams and devices. "
+                    "Playback and capture may be interrupted.\n\n"
+                    "Forced quantum · {old} → {new}\nForced rate unchanged · {rate} Hz\n"
+                    "0 lets PipeWire decide. Saved settings are unchanged.").format(
+                        old=clock.forced_quantum, new=quantum, rate=clock.forced_rate)
+        if clock.forced_quantum and consent.replace_forcing:
+            detail += "\n\n" + tr("Setting origin unconfirmed") + "\n" + tr("Replace the current quantum for this session only.")
+        if warning := self.quantum_warning(snapshot, consent.plan):
+            detail += "\n\n" + warning
+        revision = self.output_revision
+
+        def closed(dialog, result):
+            try:
+                if dialog.choose_finish(result) != 1:
+                    return
+            except GLib.Error:
+                return
+            if (self.command_busy() or revision != self.output_revision or self.ready_target != consent.target
+                    or consent != audio.clock_consent(self.deferred_snapshot or self.snapshot, quantum=quantum)):
+                self.write_message = audio.RATE_PREVIEW_CHANGED
+                self.sync_controls()
+                return
+            self.queue_request(consent.target, quantum=quantum, approved_plan=consent)
+
+        self.choose_dialog(Gtk.AlertDialog(message=tr("Change the session quantum?"), detail=detail,
+                           buttons=[tr("Cancel"), tr("Apply")], cancel_button=0, default_button=0), closed)
 
     def render_rate_preferences(self, parent, snapshot):
         card_key = audio.rate_card_key(snapshot.card)
         preference = self.rate_preference(snapshot)
         zxr = snapshot.card.key == "zxr"
         read_only = audio.uses_pcm1(snapshot)
-        if read_only:
-            parent.append(label(tr("Quantum"), "ob-value"))
-        else:
+        self.append_rate_readback(parent)
+        if not read_only:
             self.render_rate_choices(parent, snapshot, preference)
+        self.render_quantum(parent, snapshot)
+        if not zxr:
+            parent.append(self.live_label(self.quantum_readback, "ob-subtle"))
         parent.append(self.live_label(self.rate_summary, "ob-subtle"))
         actions = box(H, 4)
+        if read_only:
+            auto = Gtk.Button(child=label(tr("Restore Auto…")))
+            auto.set_name("audio-control-direct-auto")
+            auto.add_css_class("playback-button")
+            self.ui_callbacks.connect(auto, "clicked", self.confirm_direct_auto)
+            self.capture_widgets.append((auto, lambda snap: bool(self.ready_target and audio.zxr_direct_auto_ready(snap))))
+            self.live_updates.append(lambda snap: auto.set_visible(audio.zxr_direct_auto_ready(snap)))
+            auto.set_visible(audio.zxr_direct_auto_ready(snapshot))
+            actions.append(auto)
         if not read_only:
             preview = Gtk.Button(child=label(tr("Apply…") if zxr else tr("Session setting")), halign=Gtk.Align.START)
             preview.add_css_class("playback-button")
@@ -4130,10 +4427,66 @@ class Overview(Gtk.ApplicationWindow):
             parent.append(actions)
 
     @staticmethod
-    def zxr_quantum_warning(snapshot, plan):
+    def direct_auto_detail(snapshot):
+        return tr("Release the {rate} override for all PipeWire applications and devices. "
+                  "The quantum stays unchanged. The current rate may persist until playback stops.").format(
+                      rate=rate_text(snapshot.session.graph_clock.forced_rate))
+
+    def confirm_direct_auto(self, _button):
+        snapshot, target = self.snapshot, self.ready_target
+        if self.command_busy() or not target or not audio.zxr_direct_auto_ready(snapshot):
+            return
+        context = audio.mint_context(snapshot)
+        revision = self.output_revision
+
+        def closed(dialog, result):
+            try:
+                if dialog.choose_finish(result) != 1:
+                    return
+            except GLib.Error:
+                return
+            if (self.command_busy() or revision != self.output_revision or target != self.ready_target
+                    or audio.mint_context(self.deferred_snapshot or self.snapshot) != context):
+                self.write_message = tr("Switch canceled: the output or session has changed.")
+                self.sync_controls()
+                return
+            self.queue_request(target, setting="direct_auto", value=True, mint_expected=context)
+
+        self.choose_dialog(Gtk.AlertDialog(message=tr("Restore Auto in Direct?"),
+                           detail=self.direct_auto_detail(snapshot), buttons=[tr("Cancel"), tr("Restore Auto")],
+                           cancel_button=0, default_button=0), closed)
+
+    def append_rate_readback(self, parent):
+        readings = box(H, 12)
+        readings.set_homogeneous(True)
+        clock = self.live_stat("PipeWire", playback_clock_text)
+        clock.set_name("playback-clock-readback")
+        pcm = box(V, 4)
+        pcm.set_name("playback-pcm-readback")
+        pcm.append(self.live_label(
+            lambda snap: tr("{pcm} · Actual rate").format(pcm=playback_pcm_name(snap.card)), "ob-subtle"))
+        pcm.append(self.live_label(playback_pcm_rate, "ob-value"))
+        readings.append(clock)
+        readings.append(pcm)
+        parent.append(readings)
+        note = self.live_label(self.auto_rate_note, "ob-subtle")
+        note.set_visible(bool(note.get_label()))
+        note.connect("notify::label", lambda widget, _: widget.set_visible(bool(widget.get_label())))
+        parent.append(note)
+
+    @staticmethod
+    def auto_rate_note(snapshot):
+        clock = snapshot.session.graph_clock if snapshot.session else None
+        if (clock and not clock.forced_rate and snapshot.session.playback_active
+                and snapshot.card and snapshot.card.pcm_confirmed and snapshot.card.pcm):
+            return tr("PipeWire may keep the current rate until playback stops.")
+        return ""
+
+    @staticmethod
+    def quantum_warning(snapshot, plan):
         card, session = snapshot.card, snapshot.session
-        rate = plan.rate or audio.zxr_card.observed_rate(card, session)
-        if 0 < plan.quantum < rates.quantum_for(rate):
+        rate = max(plan.rate, audio.zxr_card.observed_rate(card, session))
+        if 0 < plan.quantum < max(256, rates.quantum_for(rate)):
             return tr("At {rate}, {quantum} frames is below the recommended value. "
                       "A low quantum may cause crackling or dropouts.").format(
                           rate=rate_text(rate), quantum=plan.quantum)
@@ -4179,7 +4532,7 @@ class Overview(Gtk.ApplicationWindow):
             return self.zxr_rate_summary(snapshot)
         preference = self.rate_preference(snapshot)
         if snapshot.clock_observation and snapshot.clock_observation[1] != rates.RatePlan(0, 0) and not snapshot.clock_owner:
-            return tr("External override or override inherited from a previous session. {clock}").format(clock=audio.observed_clock_text(snapshot))
+            return audio.observed_clock_text(snapshot)
         if audio.dsp_waiting_rate(snapshot.card) and not audio.pending_dsp_rate_plan(snapshot, preference):
             return tr("DSP waiting · no shared sample rate confirmed with the graph.")
         plan = self.rate_plan_for_preview(snapshot)
@@ -4256,7 +4609,7 @@ class Overview(Gtk.ApplicationWindow):
                 if not preparing:
                     title = tr("Replace the current override once?")
                 approve = tr("Replace once")
-                detail = tr("This instance does not own the external or inherited override. ")
+                detail = tr("Setting origin unconfirmed") + "\n" + tr("This instance does not own the current override. ")
             detail += (tr("The change affects the entire PipeWire graph and may interrupt other streams.\n"
                           "\n"
                           "Forced sample rate · {old_rate} → {rate} Hz\n"
@@ -4269,12 +4622,15 @@ class Overview(Gtk.ApplicationWindow):
                           quantum=plan.quantum))
             if preparing:
                 detail += "\n\n" + tr("Choose the layout separately after PCM 0 confirms a compatible rate or is released.")
+        elif zxr and snapshot.clock_owner and snapshot.clock_owner.session_quantum and preference.rate is not None:
+            detail = Overview.session_rate_detail(snapshot, preference, plan)
+            approve = tr("Apply")
         elif zxr:
             detail = self.zxr_rate_detail(snapshot, preference, plan)
             approve = tr("Revoke") if preference.rate is None else tr("Authorize and save")
         else:
             detail = Overview.session_rate_detail(snapshot, preference, plan)
-        if zxr and (warning := self.zxr_quantum_warning(snapshot, plan)):
+        if warning := Overview.quantum_warning(snapshot, plan):
             detail += "\n\n" + warning
         self.cancel_rate_preview()
         token = Gio.Cancellable()
@@ -4444,6 +4800,7 @@ def main():
 
     if args.releve:
         report = asdict(audio.demo() if args.demo else audio.observe())
+        report.pop("zxr_routing", None)
         if card := report["card"]:
             card.pop("ae9_running_pcms")
             card.pop("ae9_optical_pcm_audio")
@@ -4462,7 +4819,11 @@ def main():
             report["session"].pop("optical_path", None)
             report["session"].pop("optical_levels", None)
             report["session"].pop("zxr_device", None)
+            report["session"].pop("ae7_device", None)
             report["session"].pop("zxr_playback_nodes", None)
+            report["session"].pop("wireplumber_version", None)
+            report["session"].pop("zxr_routing_identity", None)
+            report["session"].pop("link_history", None)
             for key in ("zxr_test_levels", "zxr_test_format", "zxr_test_stream"):
                 report["session"].pop(key, None)
             report["session"].pop("configured_sinks", None)

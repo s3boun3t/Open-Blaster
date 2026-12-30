@@ -1113,6 +1113,22 @@ msgstr ""
 msgid "Switch profile"
 msgstr ""
 
+msgid "Direct + Auto"
+msgstr ""
+
+msgid "Restore Auto…"
+msgstr ""
+
+msgid "Restore Auto in Direct?"
+msgstr ""
+
+msgid "Restore Auto"
+msgstr ""
+
+#, python-brace-format
+msgid "Release the {rate} override for all PipeWire applications and devices. The quantum stays unchanged. The current rate may persist until playback stops."
+msgstr ""
+
 #: python/overview.py:2820
 #, python-brace-format
 msgid "Saved setting: {value}"
@@ -1451,6 +1467,10 @@ msgstr ""
 
 #: python/overview.py:3383
 msgid "No confirmed optical output"
+msgstr ""
+
+#: python/overview.py
+msgid "The default output is on another device."
 msgstr ""
 
 #: python/overview.py:3388
@@ -2781,13 +2801,46 @@ msgstr ""
 msgid "Could not save Open Blaster preferences."
 msgstr ""
 
-#: python/overview.py:5961
-msgid ""
-"Apply is unavailable: rate and quantum controls are unverified on PCM 1."
+msgid "PipeWire nominal quantum unavailable"
 msgstr ""
 
-#: python/overview.py:5963
-msgid " External or inherited override preserved."
+msgid "Forced quantum · {quantum} frames"
+msgstr ""
+
+msgid "No forced quantum"
+msgstr ""
+
+msgid "PipeWire quantum unavailable"
+msgstr ""
+
+msgid "Setting origin unconfirmed"
+msgstr ""
+
+#: python/overview.py
+msgid "Sample rate set by Open Blaster"
+msgstr ""
+
+#: python/overview.py
+msgid "Sample rate · origin unconfirmed"
+msgstr ""
+
+#: python/overview.py
+msgid "Quantum set by Open Blaster"
+msgstr ""
+
+#: python/overview.py
+msgid "Quantum · origin unconfirmed"
+msgstr ""
+
+#: python/overview.py
+msgid "Sample rate and quantum set by Open Blaster"
+msgstr ""
+
+#: python/overview.py
+msgid "Sample rate and quantum · origin unconfirmed"
+msgstr ""
+
+msgid "Draft · not applied or saved"
 msgstr ""
 
 #: python/overview.py:5966
@@ -2819,18 +2872,13 @@ msgstr ""
 msgid " · change needs confirmation"
 msgstr ""
 
-#: python/overview.py:5979
-#, python-brace-format
-msgid "forced {quantum}"
-msgstr ""
-
 #: python/overview.py:5980
 msgid "not observed"
 msgstr ""
 
 #: python/overview.py:5981
 #, python-brace-format
-msgid "{mode} · limit {rate} · quantum {quantum}"
+msgid "{mode} · limit {rate}"
 msgstr ""
 
 #: python/overview.py:5981
@@ -2839,11 +2887,6 @@ msgstr ""
 
 #: python/overview.py:5983
 msgid "Conflicting configuration · file retained"
-msgstr ""
-
-#: python/overview.py:5986
-#, python-brace-format
-msgid "External or inherited override · {rate} Hz · quantum {quantum}"
 msgstr ""
 
 #: python/overview.py:5989
@@ -2972,8 +3015,64 @@ msgstr ""
 msgid "Requested sample rate"
 msgstr ""
 
-#: python/overview.py:6129 python/overview.py:6130
-msgid "Requested quantum"
+#: python/overview.py
+msgid "Direct · PCM 1"
+msgstr ""
+
+#: python/overview.py
+msgid "Session quantum"
+msgstr ""
+
+#: python/overview.py
+msgid "Change the session quantum?"
+msgstr ""
+
+#: python/overview.py
+msgid "The sample rate is preserved. If needed, check the clock in Playback after returning."
+msgstr ""
+
+#: python/overview.py
+msgid "Apply"
+msgstr ""
+
+#: python/overview.py
+msgid "Replace the current quantum for this session only."
+msgstr ""
+
+#: python/overview.py
+#, python-brace-format
+msgid "Change only the quantum for the entire PipeWire graph, including other streams and devices. Playback and capture may be interrupted.\n\nForced quantum · {old} → {new}\nForced rate unchanged · {rate} Hz\n0 lets PipeWire decide. Saved settings are unchanged."
+msgstr ""
+
+#: python/overview.py
+#, python-brace-format
+msgid "For the entire PipeWire graph, including other streams and devices, force the rate from {old} to {new} Hz. Keep the forced quantum at {quantum} frames (0 = automatic). Saved settings are unchanged."
+msgstr ""
+
+#: python/overview.py
+msgid "Replace the current forced rate for this session only."
+msgstr ""
+
+#: python/overview.py
+msgid "Clock unconfirmed. Check the PCM, profile and allowed rates."
+msgstr ""
+
+#: python/overview.py
+msgid "S/PDIF is the default output. Select Analog in Playback to change SBX."
+msgstr ""
+
+#: python/audio_core/processing.py
+msgid "The requested processing mode is not confirmed by the PCM."
+msgstr ""
+
+#: python/audio_core/rate_control.py
+#, python-brace-format
+msgid "Direct selected. Automatic rate release unconfirmed. {error}"
+msgstr ""
+
+#: python/overview.py
+#, python-brace-format
+msgid "In Direct, Open Blaster will release its {rate} limit for the entire PipeWire graph and keep the quantum. The rate may change only after playback stops."
 msgstr ""
 
 #: python/overview.py:6134
@@ -2990,12 +3089,6 @@ msgstr ""
 
 #: python/overview.py:6142
 msgid "Clear selection"
-msgstr ""
-
-#: python/overview.py:6162
-#, python-brace-format
-msgid ""
-"External override or override inherited from a previous session. {clock}"
 msgstr ""
 
 #: python/overview.py:6164
@@ -3731,7 +3824,30 @@ msgstr ""
 msgid "Requested · {rate} · quantum {quantum}"
 msgstr ""
 
-msgid "PCM read back · {rate}"
+msgid "PipeWire may keep the current rate until playback stops."
+msgstr ""
+
+msgid "Auto · No forced rate"
+msgstr ""
+
+msgid "Auto"
+msgstr ""
+
+msgid "Forced"
+msgstr ""
+
+msgid "PCM idle"
+msgstr ""
+
+msgid "Requested sample rate mode"
+msgstr ""
+
+#, python-brace-format
+msgid "{pcm} · Actual rate"
+msgstr ""
+
+#, python-brace-format
+msgid "Forced rate · {rate}"
 msgstr ""
 
 msgid "PipeWire quantum read back · {quantum}"
@@ -4502,7 +4618,7 @@ msgid "Compatible rate read back. Choose the speaker layout now."
 msgstr ""
 
 #: python/overview.py:6430
-msgid "This instance does not own the external or inherited override. "
+msgid "This instance does not own the current override. "
 msgstr ""
 
 #: python/overview.py:6308
@@ -5170,4 +5286,173 @@ msgstr ""
 
 #: python/overview.py
 msgid "Link unverified"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Outputs by application"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Last comparison"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Save current outputs"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Changed"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Unconfirmed links"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Copy report"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "PipeWire links"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "A link identifies the destination. Check the sound separately."
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Compare outputs"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Reference saved"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Output unchanged"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Output changed"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "New stream"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Stream ended"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "No confirmed link"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Player present · link unconfirmed"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Before"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "No matching streams"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Current outputs"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Audio stream"
+msgstr ""
+
+#: python/overview.py python/ui/diagnostic.py
+msgid "Link restored"
+msgstr ""
+
+#: python/overview.py
+#, python-brace-format
+msgid "The PipeWire link was lost, then restored after {duration} ms. Check the sound separately."
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Link resumed"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Link history unavailable"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Link history incomplete"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Effective quantum"
+msgstr ""
+
+#: python/ui/diagnostic.py
+msgid "Not measured"
+msgstr ""
+
+#: python/ui/playback.py
+msgid "Avoid switching to another output"
+msgstr ""
+
+#: python/ui/playback.py
+msgid "Check your WirePlumber files before changing this option."
+msgstr ""
+
+#: python/ui/playback.py
+msgid "Requires a confirmed stereo ZxR and WirePlumber 0.5.13."
+msgstr ""
+
+#: python/ui/playback.py
+msgid "Applies at the next WirePlumber start."
+msgstr ""
+
+#: python/ui/playback.py
+msgid "Protect ZxR playback during a switch?"
+msgstr ""
+
+#: python/ui/playback.py
+msgid "WirePlumber can wait up to 600 ms for the ZxR instead of using another output. This can lengthen the interruption. A saved or explicit destination can bypass the wait. After the timeout, another output may still be used."
+msgstr ""
+
+#: python/ui/playback.py
+msgid "Remove the ZxR switching protection?"
+msgstr ""
+
+#: python/ui/playback.py
+msgid "Open Blaster will remove its two WirePlumber files from your user account."
+msgstr ""
+
+#: python/ui/playback.py
+msgid "This affects applications in your session. WirePlumber will not be restarted."
+msgstr ""
+
+#: python/audio.py
+msgid "Could not update the WirePlumber files. Check your user configuration."
+msgstr ""
+
+#: python/audio.py
+msgid "WirePlumber configuration unconfirmed."
+msgstr ""
+
+#: python/ui/playback.py
+msgid "Previous rule found. Uncheck to remove it."
+msgstr ""
+
+#: python/ui/playback.py
+msgid "Compatibility unconfirmed. Uncheck to remove the rule."
+msgstr ""
+
+#: python/audio_core/targets.py
+msgid "PCM 4 or IEC958 audio mode unconfirmed"
+msgstr ""
+
+#: python/audio_core/targets.py
+msgid "S/PDIF is silent during Direct playback at 44.1 or 88.2 kHz on the AE-7."
 msgstr ""

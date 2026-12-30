@@ -120,7 +120,8 @@ def output_choice(snapshot, port):
 def sync_footer(self, snapshot, busy, target, *, selected_output, processing_view):
     card, session = snapshot.card, snapshot.session
     volume = audio.optical_level(snapshot) if self.optical_default() else audio.playback_level(snapshot)
-    if card and card.key == "ae9" and (not session or session.default_output != "analogique"):
+    if card and (card.key == "ae9" and (not session or session.default_output != "analogique")
+                 or card.key == "ae7" and session and session.default_output == "optique"):
         volume = None
     observed = zxr_pcm0_view(snapshot)
     if observed:

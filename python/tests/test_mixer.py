@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Mélangeur AE-7: ciblage et relecture par flux et par entrée."""
 from dataclasses import replace
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
@@ -355,6 +355,112 @@ class MixerGtkTest(unittest.TestCase):
         self.assertEqual(widget("capture-mic-volume").get_value(), 60)
         self.assertIn(localized("Couper", "Mute"), widget("capture-mic-mute").get_tooltip_text())
         window.queue_request.assert_not_called()
+
+    def test_homonyms_keep_row_numbers_and_media_names_after_permutation(self):
+        app = Gtk.Application(application_id="org.openblaster.TestStreamNames",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1360, 930))
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+        self.enterContext(patch.object(window, "worker", Mock()))
+        initial = change_stream(mixer_snapshot(), 2, media_name="A")
+        first, second, third = initial.session.applications
+        fourth = replace(first, target=replace(first.target, node_id=43, serial=143), rate=44100)
+        window.render(initial, force=True)
+        window.show_page("mixer")
+
+        for entries, numbers in (((first, second, third, fourth), (1, 3)),
+                                 ((second, third, fourth, first), (2, 4))):
+            window.render(replace(initial, session=replace(initial.session, applications=entries)))
+            labels = [item.get_text() for item in descendants(window.panels[0])
+                      if isinstance(item, Gtk.Label)]
+            self.assertEqual([text for text in labels if text in ("Plex", "MPV")],
+                             [entry.title for entry in entries])
+            details = [text for text in labels if "kHz" in text]
+            self.assertEqual([details[i - 1] for i in numbers],
+                             [f"{localized('Flux', 'Stream')} {i} · A · Source · 48 kHz" for i in numbers])
+            self.assertIn("Source · 48 kHz", details)
+            self.assertIn(localized("A · Source · 44,1 kHz", "A · Source · 44.1 kHz"), details)
+
+    def test_pending_stream_keeps_its_preview_but_other_streams_follow_readback(self):
+        app = Gtk.Application(application_id="org.openblaster.TestStreamReadback",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (1360, 930))
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+        self.enterContext(patch.object(window, "worker", Mock()))
+        start = self.enterContext(patch.object(window, "start_worker"))
+        initial = mixer_snapshot()
+        window.render(initial, force=True)
+        window.show_page("mixer")
+        window.present()
+        scales = {item.get_name(): item for item in descendants(window.grid) if isinstance(item, Gtk.Scale)}
+        first = scales["audio-control-flux-volume-140"]
+        second = scales["audio-control-flux-volume-141"]
+        target = initial.session.applications[0].target
+        window.pending = Mock()
+        with patch.object(GLib, "timeout_add", wraps=GLib.timeout_add) as timer:
+            first.set_value(71)
+            GLib.source_remove(window.level_timers[first])
+            timer.call_args.args[1]()
+        self.assertEqual(window.request[0], target)
+        start.assert_not_called()
+        fresh = change_stream(initial, 1, volumes=(.343, .343))
+        observation = Future()
+        observation.set_result(fresh)
+        window.refreshed(observation)
+        self.assertEqual(first.get_value(), 71)
+        self.assertEqual(second.get_value(), 70)
+        self.assertFalse(window.level_timers)
+        start.assert_called_once_with(audio.change_application, target, application="volume", value=71,
+                                      expected_level=audio.level_readback(initial, target, "volume"))
+
+        # A newer preview waits behind the first write. Its result also carries an
+        # independent external change to the second stream.
+        with patch.object(GLib, "timeout_add", wraps=GLib.timeout_add) as timer:
+            first.set_value(80)
+            GLib.source_remove(window.level_timers[first])
+            timer.call_args.args[1]()
+        self.assertIn((target, "volume"), window.level_intents)
+        start.assert_called_once()
+        result = Future()
+        confirmed = change_stream(fresh, 0, volumes=(.71 ** 3, .71 ** 3 / 2))
+        confirmed = change_stream(confirmed, 1, volumes=(.216, .216))
+        result.set_result((confirmed, None))
+        window.refreshed(result)
+        self.assertEqual(first.get_value(), 80)
+        self.assertEqual(second.get_value(), 60)
+        self.assertFalse(window.level_timers)
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual(start.call_args.kwargs["value"], 80)
+        self.assertEqual(start.call_args.args[1], target)
+        self.assertEqual(start.call_args.kwargs["expected_level"], audio.level_readback(confirmed, target, "volume"))
+
+        # The second write is active, with no remaining queue entry.
+        self.assertFalse(window.level_intents)
+        changed = change_stream(confirmed, 1, volumes=(.125, .125))
+        window.render(changed)
+        self.assertEqual((first.get_value(), second.get_value()), (80, 50))
+        result = Future()
+        result.set_result((change_stream(changed, 0, volumes=(.512, .256)), None))
+        window.refreshed(result)
+        self.assertFalse(window.writing)
+        self.assertFalse(window.level_timers)
+        self.assertEqual(start.call_count, 2)
+
+        # A hardware write or a non-level request still blocks all readbacks.
+        window.pending = Mock()
+        window.queue_request(initial.playback_target(), percent=75)
+        window.render(confirmed)
+        self.assertEqual(second.get_value(), 50)
+        window.queue_request(initial.playback_target(), destination="headphones")
+        self.assertTrue(window.command_busy())
+        window.render(fresh)
+        self.assertEqual(second.get_value(), 50)
+        self.assertFalse(window.level_timers)
+        self.assertEqual(start.call_count, 2)
 
     def test_pending_fader_cannot_follow_a_replaced_stream_or_hidden_page(self):
         app = Gtk.Application(application_id="org.openblaster.TestPendingMixer", flags=Gio.ApplicationFlags.NON_UNIQUE)
