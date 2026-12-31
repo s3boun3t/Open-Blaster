@@ -210,7 +210,7 @@ def sync_footer(self, snapshot, busy, target, *, selected_output, processing_vie
             if reason := audio.zxr_processing_clock_block(snapshot):
                 description += "\n" + reason
         if name == "Direct" and (self.optical_default() or audio.zxr_speaker_direct(card)) and not direct:
-            description += (tr("\nSelect Mint’s RCA Direct stereo profile · PCM 1.")
+            description += (tr("\nSelect the RCA Direct stereo profile · PCM 1.")
                             if audio.RCA_DIRECT in output_choices else
                             tr("\nRCA Direct unavailable: PCM 1 profile or port unconfirmed."))
         if selected or selected_mode is None:

@@ -98,7 +98,7 @@ class AE7ObservationTest(unittest.TestCase):
 
     def observe_card(self, rate, *, direct=False, sbx=False, inactive=False,
                      expanded=True, channels=2, marker_items=("Microphone", "Line-In"),
-                     driver_version="0.13.1", complete=True, direct_present=True):
+                     driver_version="0.13.1", complete=True, direct_present=True, input_index=0):
         controls = {
             "Direct Mode Switch": audio.mixer.Control(
                 1, "Direct Mode Switch", type=audio.mixer.TYPE_BOOLEAN, count=1, writable=True),
@@ -117,7 +117,7 @@ class AE7ObservationTest(unittest.TestCase):
             if name == "Direct Mode Switch" and direct is None:
                 raise OSError("Unconfirmed Direct switch")
             return {"Direct Mode Switch": direct, "SBX Switch": sbx,
-                    "Multipurpose Input Select": 0}[name]
+                    "Multipurpose Input Select": input_index}[name]
 
         handle.get.side_effect = read
         with TemporaryDirectory() as root:
@@ -133,6 +133,13 @@ class AE7ObservationTest(unittest.TestCase):
                   patch.object(audio.boards, "proc_path",
                                side_effect=lambda *parts: str(Path(root, "proc", "asound", *parts)))):
                 return audio.observe_card(card, "0000:01:00.0")
+
+    def test_ae7_shared_input_mode_is_read_only(self):
+        for index, value in enumerate(("Microphone", "Line-In")):
+            card = self.observe_card(48000, input_index=index)
+            self.assertEqual(card.capture_settings["input_mode"], audio.Setting(value, (), False))
+        for options in ({"expanded": False}, {"marker_items": ("Microphone",)}, {"input_index": 2}):
+            self.assertNotIn("input_mode", self.observe_card(48000, **options).capture_settings)
 
     def test_expanded_dsp_rates_are_not_reported_as_direct(self):
         for rate in (44100, 48000, 88200, 96000):

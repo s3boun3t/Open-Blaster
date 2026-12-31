@@ -32,6 +32,57 @@ class PlaybackPageTest(unittest.TestCase):
                 for w in descendants(self.window.grid)
                 if isinstance(w, Gtk.Button) and w.get_name().startswith("audio-control-speakers-")}
 
+    def test_speakers_follow_confirmed_output_profile(self):
+        from test_session_defaults import native_sample
+        from test_rate_preferences import zxr
+
+        def sample(model, count):
+            if model == "zxr":
+                snap = zxr()
+                name = "stereo-fallback" if count == 2 else "analog-surround-51"
+                route = replace(snap.session.playback_route, profile_name=f"output:{name}+input:stereo-fallback")
+                snap = replace(snap, session=replace(snap.session, playback_route=route, channels=count))
+            else:
+                snap = native_sample(model, count)
+            speakers = audio.Setting("2.1", tuple(SPEAKER_LAYOUTS), True)
+            return replace(snap, card=replace(snap.card, settings=dict(snap.card.settings, speakers=speakers)))
+
+        w = self.window
+        for model in ("ae7", "ae9", "zxr"):
+            with self.subTest(model=model), patch.object(w, "queue_request") as queue, \
+                    patch.object(Gtk, "AlertDialog") as dialog:
+                stereo = sample(model, 2)
+                surround = sample(model, 6)
+                w.render(stereo)
+                w.render(replace(stereo))
+                w.show_page("playback")
+                names = [widget.get_name() for widget in descendants(w.grid)]
+                self.assertLess(names.index("audio-control-stream-layout-6"), names.index("audio-control-speakers"))
+                self.assertEqual(set(self.buttons()), {"2.0", "2.1"})
+                button = next(widget for widget in descendants(w.grid)
+                              if widget.get_name() == "audio-control-stream-layout-6")
+                if model == "zxr":
+                    self.assertFalse(button.is_sensitive())
+                    queue.assert_not_called()
+                else:
+                    self.assertTrue(button.is_sensitive())
+                    for answer in (0, 1):
+                        button.emit("clicked")
+                        self.assertNotIn("Mint", dialog.call_args.kwargs["message"])
+                        queue.assert_not_called()
+                        dialog.return_value.choose_finish.return_value = answer
+                        dialog.return_value.choose.call_args.args[-1](dialog.return_value, Mock())
+                        self.assertEqual(set(self.buttons()), {"2.0", "2.1"})
+                    queue.assert_called_once()
+                    self.assertEqual(queue.call_args.kwargs["value"], 6)
+                w.render(surround)
+                self.assertEqual(set(self.buttons()), {"4.0", "4.1", "5.1"})
+                self.assertFalse(any(b.has_css_class("capture-selected") for b in self.buttons().values()))
+                w.render(changed(surround, speakers="4.1"))
+                self.assertTrue(self.buttons()["4.1"].has_css_class("capture-selected"))
+                w.render(stereo)
+                self.assertEqual(set(self.buttons()), {"2.0", "2.1"})
+
     def test_native_selectors_confirm_before_dispatch(self):
         from test_session_defaults import native_sample
 
@@ -200,22 +251,22 @@ class PlaybackPageTest(unittest.TestCase):
 
     def test_effective_selection_and_different_command(self):
         w = self.window
-        snap = setup_sample()
+        snap = setup_sample("2.1")
         w.render(snap)
         w.render(replace(snap))
         w.show_page("playback")
         buttons = self.buttons()
         choices = audio.choices_for(w.snapshot, "speakers")
         self.assertTrue(choices)
-        self.assertEqual(set(buttons), set(snap.card.settings["speakers"].choices))
-        self.assertTrue(buttons["5.1"].has_css_class("capture-selected"))
+        self.assertEqual(set(buttons), {"2.0", "2.1"})
+        self.assertTrue(buttons["2.1"].has_css_class("capture-selected"))
         with patch.object(w, "queue_request") as queue:
-            wanted = next(value for value in choices if value != "5.1")
-            buttons["5.1"].emit("clicked")
+            wanted = "2.0"
+            buttons["2.1"].emit("clicked")
             queue.assert_not_called()
             buttons[wanted].emit("clicked")
             queue.assert_called_once_with(w.ready_target, setting="speakers", value=wanted)
-            self.assertTrue(buttons["5.1"].has_css_class("capture-selected"))
+            self.assertTrue(buttons["2.1"].has_css_class("capture-selected"))
             self.assertFalse(buttons[wanted].has_css_class("capture-selected"))
             queue.reset_mock()
             w.render(changed(snap, speakers=wanted))

@@ -304,10 +304,21 @@ class ZxrRoutingTest(unittest.TestCase):
         with self.assertRaises(OSError):
             self.routing.apply(self.sample, self.policy, True)
         upgraded = replace(self.sample, session=replace(self.sample.session, wireplumber_version="0.5.14"))
-        self.assertFalse(self.routing.read_policy(upgraded).available)
+        self.assertTrue(self.routing.read_policy(upgraded).available)
         self.routing.apply(upgraded, self.routing.read_policy(upgraded), False)
         self.assertEqual(self.policy, self.routing.read_policy(self.sample))
         self.assertFalse(any(path.exists() for path in saved.files))
+
+    def test_wireplumber_stable_patch_releases_only(self):
+        for version in ("0.5.13", "0.5.14", "0.5.21", "0.5.80", "0.5.100", "0.6.0", "0.6.1", "0.6.12"):
+            with self.subTest(version=version):
+                sample = replace(self.sample, session=replace(self.sample.session, wireplumber_version=version))
+                self.assertTrue(self.routing.read_policy(sample).available)
+        for version in (None, "", "0.5.12", "0.5.013", "0.5.19-rc1", "0.5.19\n", "0.6.00", "0.6.0-rc1",
+                        "0.7.0", "1.0.0"):
+            with self.subTest(version=version):
+                sample = replace(self.sample, session=replace(self.sample.session, wireplumber_version=version))
+                self.assertFalse(self.routing.read_policy(sample).available)
 
     def test_remove_previous_template_and_changed_pci_without_adopting_edits(self):
         self.routing.apply(self.sample, self.policy, True)
@@ -335,7 +346,7 @@ class ZxrRoutingTest(unittest.TestCase):
     def test_conflicts_and_unconfirmed_session(self):
         for sample in (replace(self.sample, simulated=True), replace(self.sample, session=None),
                        replace(self.sample, session=replace(self.sample.session, zxr_routing_identity=False)),
-                       replace(self.sample, session=replace(self.sample.session, wireplumber_version="0.5.14"))):
+                       replace(self.sample, session=replace(self.sample.session, wireplumber_version="0.7.0"))):
             self.assertFalse(self.routing.read_policy(sample).available)
             with self.assertRaises(OSError):
                 self.routing.apply(sample, self.policy, True)

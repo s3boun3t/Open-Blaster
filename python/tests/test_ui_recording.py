@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import audio
+from expected_text import localized
 from overview import Gdk, Gio, Gtk, Overview
 from test_ae9_capture import sample
 from test_widget_lifetime import descendants, settle
@@ -49,6 +50,58 @@ class RecordingPageTest(unittest.TestCase):
             w.show_page("recording")
             self.assertEqual(w.capture_key, "optical")
             queue.assert_not_called()
+
+    def test_only_exposed_sources_are_offered(self):
+        w = self.window
+        w.show_page("recording")
+        for model in ("ae7", "ae9", "zxr"):
+            with self.subTest(model=model):
+                snap = audio.demo(model)
+                w.render(snap)
+                expected = ("mic", "what_u_hear") if model == "ae7" else ("mic", "line", "optical", "what_u_hear")
+                self.assertEqual(tuple(w.capture_source_buttons), expected)
+                self.assertTrue(all(button.get_sensitive() for button in w.capture_source_buttons.values()))
+                if model != "ae7":
+                    # A PCM without an active PipeWire node remains observable.
+                    w.capture_source_buttons["optical"].emit("clicked")
+                    self.assertEqual(w.capture_key, "optical")
+                    formats = {key: value for key, value in snap.card.capture_formats.items()
+                               if key not in ("line", "optical")}
+                    w.render(replace(snap, card=replace(snap.card, capture_formats=formats)))
+                    self.assertEqual(tuple(w.capture_source_buttons), ("mic", "what_u_hear"))
+                    self.assertEqual(w.capture_key, "mic")
+                    w.render(snap)
+                    self.assertEqual(tuple(w.capture_source_buttons), expected)
+
+        # A stale default must not select a hidden input when the microphone disappears.
+        snap = audio.demo("ae7")
+        session = replace(snap.session, inputs={})
+        card = replace(snap.card, capture_formats={"what_u_hear": (None, None)})
+        w.render(replace(snap, card=card, session=session))
+        self.assertEqual(tuple(w.capture_source_buttons), ("what_u_hear",))
+        self.assertEqual(w.capture_key, "what_u_hear")
+        w.render(replace(snap, card=replace(card, capture_formats={}), session=session))
+        self.assertFalse(w.capture_source_buttons)
+
+    def test_ae7_shared_jack_shows_the_observed_mode(self):
+        w = self.window
+        snap = audio.demo("ae7")
+        w.render(snap)
+        w.show_page("recording")
+        for value, label in (("Microphone", "Microphone"), ("Line-In", localized("Entrée ligne", "Line input")),
+                             (None, localized("Mode non confirmé", "Mode unconfirmed"))):
+            settings = dict(snap.card.capture_settings)
+            if value is None:
+                del settings["input_mode"]
+            else:
+                settings["input_mode"] = audio.Setting(value, (), False)
+            w.render(replace(snap, card=replace(snap.card, capture_settings=settings)))
+            self.assertEqual(tuple(w.capture_source_buttons), ("mic", "what_u_hear"))
+            texts = [node.get_label() for node in descendants(w.capture_source_buttons["mic"])
+                     if isinstance(node, Gtk.Label)]
+            self.assertEqual(texts, [localized("Micro / ligne", "Mic / line"), "PCM 0 · " + label])
+            self.assertIn(label, [node.get_label() for node in descendants(w.panels[3])
+                                  if isinstance(node, Gtk.Label)])
 
     def test_panel_composition_and_identical_observation(self):
         w = self.window

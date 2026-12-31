@@ -7,11 +7,13 @@
 ### Unreleased
 
 - **Diagnostics.** View each application's confirmed output separately from the default output. Filter changes and unconfirmed links, and copy the report. An in-memory PipeWire event journal tracks graph changes between snapshots.
-- **ZxR.** Optional routing protection gives a matching stereo output up to 600 ms to appear before WirePlumber chooses a destination. It is off by default, requires confirmation and takes effect the next time WirePlumber starts. Explicit and saved destinations take precedence.
+- **ZxR.** Optional routing protection gives a matching stereo output up to 600 ms to appear before WirePlumber chooses a destination. It is off by default, requires confirmation and takes effect the next time WirePlumber starts. Explicit and saved destinations take precedence. The rule supports WirePlumber 0.5 from 0.5.13 and the 0.6 API. To update an earlier rule, turn the option off and back on.
 - **AE-7 and AE-9.** Speaker tests use the confirmed channel layout. Playback shows the optical format and rate when ALSA and PipeWire agree.
 - **AE-7.** The overview shows one plug status indicator beside each connector name. Connectors without detection show an unknown status.
 - **ZxR clock.** Auto can restore the approved 96 kHz limit when returning to 2.1 or 5.1. In RCA Direct, Auto can release the forced rate while keeping the quantum. The clock display identifies the source of each setting.
 - **Mixer.** Other independent streams with confirmed destinations keep updating while a volume command is pending. Moving a stream invalidates pending writes to its previous destination.
+- **Recording.** Only inputs available on the detected card are shown. On AE-7, the shared mic and line jack shows the input selected by the driver.
+- **Playback.** Speaker layouts follow the confirmed output profile. Shorter mixer labels help keep the layout stable on first display.
 
 ### 0.2.0-alpha.3
 
@@ -128,11 +130,13 @@ This version includes the changes from the unpublished alpha.2, as well as the s
 ### À paraître
 
 - **Diagnostic.** Consultez la sortie confirmée de chaque application séparément de la sortie par défaut. Filtrez les changements et les liaisons non confirmées, puis copiez le rapport. Un journal PipeWire en mémoire suit les changements du graphe entre deux relevés.
-- **ZxR.** La protection facultative du routage laisse jusqu’à 600 ms à la sortie stéréo attendue pour apparaître avant le choix de WirePlumber. Désactivée par défaut, elle demande une confirmation et prend effet au prochain démarrage de WirePlumber. Les destinations explicites et enregistrées restent prioritaires.
+- **ZxR.** La protection facultative du routage laisse jusqu’à 600 ms à la sortie stéréo attendue pour apparaître avant le choix de WirePlumber. Désactivée par défaut, elle demande une confirmation et prend effet au prochain démarrage de WirePlumber. Les destinations explicites et enregistrées restent prioritaires. La règle prend en charge WirePlumber 0.5 dès la version 0.5.13 et l’API 0.6. Pour mettre à jour une ancienne règle, décochez puis recochez l’option.
 - **AE-7 et AE-9.** Le test des enceintes tient compte de la disposition confirmée des canaux. La page Lecture affiche le format et la fréquence de la sortie optique lorsque les relevés ALSA et PipeWire concordent.
 - **AE-7.** La Vue d’ensemble indique l’état de la fiche à côté du nom de chaque prise. L’état reste inconnu pour les prises sans détection.
 - **Horloge ZxR.** Auto peut rétablir le plafond autorisé de 96 kHz au retour en 2.1 ou 5.1. En RCA Direct, Auto peut libérer la fréquence forcée tout en conservant le quantum. L’affichage de l’horloge indique l’origine de chaque consigne.
 - **Mélangeur.** Les autres flux indépendants dont la destination est confirmée continuent de s’actualiser pendant une commande de volume. Le déplacement d’un flux invalide les écritures en attente vers sa destination précédente.
+- **Enregistrement.** Seules les entrées disponibles sur la carte détectée sont proposées. Sur AE-7, la prise micro et ligne partagée indique l’entrée sélectionnée par le pilote.
+- **Lecture.** La disposition des enceintes suit le profil de sortie confirmé. Des libellés plus courts stabilisent la mise en page du mélangeur dès le premier affichage.
 
 ### 0.2.0-alpha.3
 

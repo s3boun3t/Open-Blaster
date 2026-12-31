@@ -721,13 +721,13 @@ msgstr "{mode} demandé"
 msgid "Return to Speakers on PCM 0, then select {mode}."
 msgstr "Revenir sur Enceintes PCM 0 puis sélectionner {mode}."
 
-#: python/overview.py:1274
+#: python/ui/footer.py
 msgid ""
 "\n"
-"Select Mint’s RCA Direct stereo profile · PCM 1."
+"Select the RCA Direct stereo profile · PCM 1."
 msgstr ""
 "\n"
-"Sélectionner le profil Mint RCA Direct stéréo · PCM 1."
+"Sélectionner le profil stéréo RCA Direct · PCM 1."
 
 #: python/overview.py:1276
 msgid ""
@@ -764,6 +764,9 @@ msgstr "Volume logiciel RCA Direct"
 #: python/overview.py:1305
 msgid "ALSA master scale"
 msgstr "Échelle du maître ALSA"
+
+msgid "ALSA output volume"
+msgstr "Volume de sortie ALSA"
 
 msgid "ALSA volume for the requested output"
 msgstr "Volume ALSA de la sortie demandée"
@@ -1117,8 +1120,8 @@ msgstr "Bascule annulée : la sortie ou la session a changé."
 
 #: python/overview.py:2755
 #, python-brace-format
-msgid "Switch the Mint profile to {destination}?"
-msgstr "Changer de profil Mint vers {destination} ?"
+msgid "Switch the output profile to {destination}?"
+msgstr "Changer de profil de sortie pour {destination} ?"
 
 #: python/overview.py:2756
 msgid ""
@@ -1309,10 +1312,6 @@ msgstr "Stéréo 2.0 · FL / FR"
 msgid "Software volume · DSP calibration suspended"
 msgstr "Volume logiciel · calibrage DSP suspendu"
 
-#: python/overview.py:3221
-msgid "Speaker configuration"
-msgstr "Disposition des enceintes"
-
 #: python/overview.py:3222
 msgid "Negotiated channels"
 msgstr "Canaux négociés"
@@ -1396,7 +1395,12 @@ msgctxt "masculine state"
 msgid "Disabled"
 msgstr "Désactivé"
 
-#: python/overview.py:3295
+#: python/ui/playback.py
+#, python-brace-format
+msgid "Reported configuration: {layout}"
+msgstr "Configuration relevée : {layout}"
+
+#: python/ui/playback.py
 msgid "Speaker setup"
 msgstr "Configuration des enceintes"
 
@@ -1945,10 +1949,6 @@ msgstr ""
 "voix pour changer le préréglage. La dernière valeur relue reste affichée à "
 "l’arrêt."
 
-#: python/overview.py:4364
-msgid "Microphone, ACM, or headset mic"
-msgstr "Microphone, ACM ou micro-casque"
-
 #: python/overview.py:4365 python/overview.py:4861
 msgid "Line input"
 msgstr "Entrée ligne"
@@ -1957,17 +1957,9 @@ msgstr "Entrée ligne"
 msgid "Line input selection is not integrated"
 msgstr "Sélection ligne non intégrée"
 
-#: python/overview.py:4366
-msgid "TOSLINK output only"
-msgstr "TOSLINK en sortie uniquement"
-
 #: python/overview.py:4367
 msgid "Internal card mix"
 msgstr "Mixage interne de la carte"
-
-#: python/overview.py:4372
-msgid "DBpro capture PCM not exposed"
-msgstr "PCM de capture DBpro non exposé"
 
 #: python/overview.py:4376
 msgid "ACM mic input · controls not integrated"
@@ -2115,10 +2107,6 @@ msgid ""
 "Gain, CrystalVoice, mic monitoring and 48 V are unverified in Open Blaster."
 msgstr ""
 "Gain, CrystalVoice, retour micro et 48 V à qualifier dans Open Blaster."
-
-#: python/overview.py:4531
-msgid "Mic/line jack · mic mode"
-msgstr "Jack micro/ligne · mode micro"
 
 #: python/overview.py:4532
 msgid "Jack plugged in"
@@ -3980,8 +3968,9 @@ msgstr "Sourdine S/PDIF non confirmée sur la cible initiale."
 msgid "This RCA Direct profile removes the S/PDIF output. "
 msgstr "Ce profil RCA Direct retire la sortie S/PDIF. "
 
-msgid "Select Mint’s RCA Direct stereo profile · PCM 1."
-msgstr "Sélectionner le profil stéréo RCA Direct de Mint · PCM 1."
+#: python/overview.py
+msgid "Select the RCA Direct stereo profile · PCM 1."
+msgstr "Sélectionner le profil stéréo RCA Direct · PCM 1."
 
 msgid "Forced sample rate incompatible with DSP ({rate} Hz). Confirm a compatible rate up to {limit} kHz."
 msgstr "Fréquence forcée incompatible avec le DSP ({rate} Hz). Validez une fréquence compatible jusqu’à {limit} kHz."
@@ -4089,11 +4078,11 @@ msgstr "Profil modifié pendant la bascule."
 msgid "The new profile or replacement node is unconfirmed."
 msgstr "Le nouveau profil ou le remplacement du nœud n’est pas confirmé."
 
-#: python/audio.py:3283
-msgid "Switch unconfirmed: check the profile, port and default output in Mint."
+#: python/audio_core/routes.py
+msgid "Switch unconfirmed: check the profile, port and default output in the system sound settings."
 msgstr ""
-"Bascule non confirmée : vérifier le profil, le port et la sortie par défaut "
-"dans Mint."
+"Bascule non confirmée : vérifiez le profil, le port et la sortie par défaut "
+"dans les réglages audio du système."
 
 #: python/audio.py:3290
 #, python-brace-format
@@ -4133,9 +4122,9 @@ msgstr "Bascule annulée : la session a changé depuis la confirmation."
 msgid "Setting unavailable for this output."
 msgstr "Réglage indisponible sur cette sortie."
 
-#: python/audio.py:3336
-msgid "Mint profile change needs confirmation."
-msgstr "Changement de profil Mint à confirmer."
+#: python/audio.py
+msgid "Output profile change needs confirmation."
+msgstr "Changement de profil de sortie à confirmer."
 
 #: python/audio.py:3351
 msgid "Flattening interrupted: a band changed."
@@ -4356,9 +4345,9 @@ msgstr "Arrêtez Scout avant la bascule."
 msgid "Scout state unconfirmed."
 msgstr "État Scout non confirmé."
 
-#: python/cards/zxr.py:320
-msgid "Mint profile or Speakers PCM 0 port unconfirmed."
-msgstr "Profil Mint ou port Enceintes PCM 0 non confirmé."
+#: python/cards/zxr.py
+msgid "Output profile or Speakers PCM 0 port unconfirmed."
+msgstr "Profil de sortie ou port Enceintes PCM 0 non confirmé."
 
 #: python/cards/ae7.py:165
 msgid "observed path: Direct"
@@ -5164,9 +5153,9 @@ msgstr "Diagnostic"
 msgid "Card information"
 msgstr "Informations de la carte"
 
-#: python/overview.py
-msgid "Mint profile"
-msgstr "Profil Mint"
+#: python/ui/diagnostic.py python/ui/playback.py
+msgid "Output profile"
+msgstr "Profil de sortie"
 
 #: python/overview.py
 msgid "Hardware (DSP)"
@@ -5373,8 +5362,8 @@ msgid "ALSA playback switch unconfirmed"
 msgstr "Sourdine matérielle ALSA non confirmée"
 
 #: python/ui/playback.py
-msgid "Profile changes are managed in Cinnamon."
-msgstr "Les changements de profil se font dans Cinnamon."
+msgid "Change the profile in the system sound settings."
+msgstr "Changez le profil dans les réglages audio du système."
 
 #: python/ui/connections.py
 msgid "ACM applied gain"
@@ -5668,8 +5657,8 @@ msgid "Check your WirePlumber files before changing this option."
 msgstr "Vérifiez vos fichiers WirePlumber avant de modifier cette option."
 
 #: python/ui/playback.py
-msgid "Requires a confirmed stereo ZxR and WirePlumber 0.5.13."
-msgstr "Requiert une ZxR stéréo confirmée et WirePlumber 0.5.13."
+msgid "Requires a confirmed stereo ZxR and WirePlumber 0.5 (from 0.5.13) or 0.6."
+msgstr "Requiert une ZxR stéréo confirmée et WirePlumber 0.5 (dès 0.5.13) ou 0.6."
 
 #: python/ui/playback.py
 msgid "Applies at the next WirePlumber start."

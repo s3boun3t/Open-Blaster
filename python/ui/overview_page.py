@@ -145,7 +145,7 @@ def render_overview_playback(self, snapshot, *, panel, display_text, selected_ou
 def render_overview_capture(self, snapshot, *, panel, display_text, capture_labels, column_flow, pcm_text):
     card = snapshot.card
     recording = panel("Enregistrement", template=True)
-    source, pcm, fmt, level, state = self.capture_display(snapshot)
+    source = self.capture_display(snapshot)[0]
     heading = box(H, 12, "overview-summary")
     mic = Gtk.Image.new_from_icon_name("audio-input-microphone-symbolic")
     mic.set_pixel_size(28)

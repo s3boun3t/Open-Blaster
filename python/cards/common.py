@@ -20,6 +20,12 @@ SBX = "SBX Switch"
 MASTER = "Master Playback Volume"
 MASTER_SWITCH = "Master Playback Switch"
 
+# Speaker Config values compatible with each analog transport.
+SPEAKER_CONFIGURATIONS = {
+    2: ("2.0", "2.1"),
+    6: ("4.0", "4.1", "5.1"),
+}
+
 CAPTURE_PCMS = {"mic": 0, "what_u_hear": 2}
 MIC_GAIN = ("Mic Gain Capture Volume", mixer.TYPE_INTEGER)
 VOICE_EFFECTS = {

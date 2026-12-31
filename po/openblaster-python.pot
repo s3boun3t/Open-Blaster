@@ -712,10 +712,10 @@ msgstr ""
 msgid "Return to Speakers on PCM 0, then select {mode}."
 msgstr ""
 
-#: python/overview.py:1274
+#: python/ui/footer.py
 msgid ""
 "\n"
-"Select Mint’s RCA Direct stereo profile · PCM 1."
+"Select the RCA Direct stereo profile · PCM 1."
 msgstr ""
 
 #: python/overview.py:1276
@@ -750,6 +750,9 @@ msgstr ""
 
 #: python/overview.py:1305
 msgid "ALSA master scale"
+msgstr ""
+
+msgid "ALSA output volume"
 msgstr ""
 
 msgid "ALSA volume for the requested output"
@@ -1100,7 +1103,7 @@ msgstr ""
 
 #: python/overview.py:2755
 #, python-brace-format
-msgid "Switch the Mint profile to {destination}?"
+msgid "Switch the output profile to {destination}?"
 msgstr ""
 
 #: python/overview.py:2756
@@ -1277,10 +1280,6 @@ msgstr ""
 msgid "Software volume · DSP calibration suspended"
 msgstr ""
 
-#: python/overview.py:3221
-msgid "Speaker configuration"
-msgstr ""
-
 #: python/overview.py:3222
 msgid "Negotiated channels"
 msgstr ""
@@ -1362,7 +1361,12 @@ msgctxt "masculine state"
 msgid "Disabled"
 msgstr ""
 
-#: python/overview.py:3295
+#: python/ui/playback.py
+#, python-brace-format
+msgid "Reported configuration: {layout}"
+msgstr ""
+
+#: python/ui/playback.py
 msgid "Speaker setup"
 msgstr ""
 
@@ -1904,10 +1908,6 @@ msgid ""
 "to change the preset. The last observed value stays visible when disabled."
 msgstr ""
 
-#: python/overview.py:4364
-msgid "Microphone, ACM, or headset mic"
-msgstr ""
-
 #: python/overview.py:4365 python/overview.py:4861
 msgid "Line input"
 msgstr ""
@@ -1916,16 +1916,8 @@ msgstr ""
 msgid "Line input selection is not integrated"
 msgstr ""
 
-#: python/overview.py:4366
-msgid "TOSLINK output only"
-msgstr ""
-
 #: python/overview.py:4367
 msgid "Internal card mix"
-msgstr ""
-
-#: python/overview.py:4372
-msgid "DBpro capture PCM not exposed"
 msgstr ""
 
 #: python/overview.py:4376
@@ -2066,10 +2058,6 @@ msgstr ""
 #: python/overview.py:4523
 msgid ""
 "Gain, CrystalVoice, mic monitoring and 48 V are unverified in Open Blaster."
-msgstr ""
-
-#: python/overview.py:4531
-msgid "Mic/line jack · mic mode"
 msgstr ""
 
 #: python/overview.py:4532
@@ -3800,7 +3788,8 @@ msgstr ""
 msgid "This RCA Direct profile removes the S/PDIF output. "
 msgstr ""
 
-msgid "Select Mint’s RCA Direct stereo profile · PCM 1."
+#: python/overview.py
+msgid "Select the RCA Direct stereo profile · PCM 1."
 msgstr ""
 
 msgid "Forced sample rate incompatible with DSP ({rate} Hz). Confirm a compatible rate up to {limit} kHz."
@@ -3935,8 +3924,8 @@ msgstr ""
 msgid "The new profile or replacement node is unconfirmed."
 msgstr ""
 
-#: python/audio.py:3283
-msgid "Switch unconfirmed: check the profile, port and default output in Mint."
+#: python/audio_core/routes.py
+msgid "Switch unconfirmed: check the profile, port and default output in the system sound settings."
 msgstr ""
 
 #: python/audio.py:3290
@@ -3977,8 +3966,8 @@ msgstr ""
 msgid "Setting unavailable for this output."
 msgstr ""
 
-#: python/audio.py:3336
-msgid "Mint profile change needs confirmation."
+#: python/audio.py
+msgid "Output profile change needs confirmation."
 msgstr ""
 
 #: python/audio.py:3351
@@ -4199,8 +4188,8 @@ msgstr ""
 msgid "Scout state unconfirmed."
 msgstr ""
 
-#: python/cards/zxr.py:320
-msgid "Mint profile or Speakers PCM 0 port unconfirmed."
+#: python/cards/zxr.py
+msgid "Output profile or Speakers PCM 0 port unconfirmed."
 msgstr ""
 
 #: python/cards/ae7.py:165
@@ -4902,8 +4891,8 @@ msgstr ""
 msgid "Card information"
 msgstr ""
 
-#: python/overview.py
-msgid "Mint profile"
+#: python/ui/diagnostic.py python/ui/playback.py
+msgid "Output profile"
 msgstr ""
 
 #: python/overview.py
@@ -5111,7 +5100,7 @@ msgid "ALSA playback switch unconfirmed"
 msgstr ""
 
 #: python/ui/playback.py
-msgid "Profile changes are managed in Cinnamon."
+msgid "Change the profile in the system sound settings."
 msgstr ""
 
 #: python/ui/connections.py
@@ -5406,7 +5395,7 @@ msgid "Check your WirePlumber files before changing this option."
 msgstr ""
 
 #: python/ui/playback.py
-msgid "Requires a confirmed stereo ZxR and WirePlumber 0.5.13."
+msgid "Requires a confirmed stereo ZxR and WirePlumber 0.5 (from 0.5.13) or 0.6."
 msgstr ""
 
 #: python/ui/playback.py

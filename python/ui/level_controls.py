@@ -17,7 +17,7 @@ V = Gtk.Orientation.VERTICAL
 
 def level_slider(self, parent, title, minimum, value, enabled, submit, vertical=False,
                  focus_id=None, centered_readout=False, read=None, mute=None, read_disabled=False, maximum=100,
-                 accessible_name=None, stream_target=None):
+                 accessible_name=None, stream_target=None, title_tooltip=None):
     suffix = " %" if maximum == 100 else f"/{maximum}"
     reading = label(tr("Unavailable") if value is None else f"{value}{suffix}", "ob-subtle")
     if value is not None or vertical:
@@ -35,6 +35,8 @@ def level_slider(self, parent, title, minimum, value, enabled, submit, vertical=
     else:
         row = box(H, 4 if vertical else 8)
         text = label(title, "ob-subtle" if vertical else "ob-value")
+        if title_tooltip:
+            text.set_tooltip_text(title_tooltip)
         if vertical:
             # Long translated captions must not determine the width of
             # every mixer strip. The instrument layout aligns the rows.
@@ -45,6 +47,8 @@ def level_slider(self, parent, title, minimum, value, enabled, submit, vertical=
         row.append(reading)
         parent.append(row)
     scale = Gtk.Scale.new_with_range(V if vertical else H, minimum, maximum, 1)
+    if title_tooltip:
+        scale.set_tooltip_text(title_tooltip)
     scale.add_css_class("ob-volume-fader")
     if focus_id:
         scale.set_name("audio-control-" + focus_id)

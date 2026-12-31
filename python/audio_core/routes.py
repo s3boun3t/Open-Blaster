@@ -348,7 +348,7 @@ def wait_ae7_profile(before, target, value, *, observe, report):
                     and after.playback_target()):
                 return after, None
         if time.monotonic() >= deadline or CURRENT.get().closing.is_set():
-            return after, tr("Switch unconfirmed: check the profile, port and default output in Mint.")
+            return after, tr("Switch unconfirmed: check the profile, port and default output in the system sound settings.")
         time.sleep(.2)
 
 
@@ -406,7 +406,7 @@ def wait_mint_output(before, target, route, value, index, *, profile_change,
         if time.monotonic() >= deadline or CURRENT.get().closing.is_set():
             if other_default:
                 return after, tr("The default output changed during the switch.")
-            return after, tr("Switch unconfirmed: check the profile, port and default output in Mint.")
+            return after, tr("Switch unconfirmed: check the profile, port and default output in the system sound settings.")
 
         # ACP can lead ALSA. Inspect even an unqualified port to catch a
         # reversal before the original target becomes writable again.
@@ -579,7 +579,7 @@ def wait_ae9_output(before, writer, connection, revision, target, index, output,
                         return after, tr("The session default changed during the switch.")
                     return after, None
         if time.monotonic() >= deadline:
-            return after, tr("Switch unconfirmed: check the profile, port and default output in Mint.")
+            return after, tr("Switch unconfirmed: check the profile, port and default output in the system sound settings.")
         revision = writer.wait_route_event(connection, revision)
 
 

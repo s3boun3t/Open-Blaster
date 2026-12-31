@@ -15,6 +15,14 @@ H = Gtk.Orientation.HORIZONTAL
 V = Gtk.Orientation.VERTICAL
 
 
+def ae7_input_mode(card):
+    setting = card.capture_settings.get("input_mode")
+    if setting and setting.value == "Line-In":
+        return tr("Line input")
+    if setting and setting.value == "Microphone":
+        return "Microphone"
+    return tr("Mode unconfirmed")
+
 
 def build_capture_signal_path(self, *, display_text, capture_labels, rate_text, pcm_text):
     path = box(V, 8, "identity-signal-path")
@@ -40,6 +48,9 @@ def build_capture_signal_path(self, *, display_text, capture_labels, rate_text, 
                   "optical": tr("Digital input"), "what_u_hear": tr("Internal mix")}[key]
         if zxr:
             origin = {"mic": tr("ACM microphone"), "line": "DBpro · RCA", "optical": "DBpro · TOSLINK"}.get(key, origin)
+        elif card and card.key == "ae7" and key == "mic":
+            title = tr("Mic / line")
+            origin = ae7_input_mode(card)
         diagram.set_stage_title(0, title)
         if origin_icon.get_icon_name() != icons[key]:
             origin_icon.set_from_icon_name(icons[key])
@@ -74,24 +85,28 @@ def build_capture_signal_path(self, *, display_text, capture_labels, rate_text, 
 
 
 def render_sources(self, snapshot, source, zxr, ae9, *, panel, stat, display_text, capture_labels):
-    card = snapshot.card
     sources = panel("Source d’enregistrement", template=True)
-    for key, title, note, icon_name in (
-        ("mic", "Microphone", tr("Microphone, ACM, or headset mic"), "audio-input-microphone-symbolic"),
-        ("line", tr("Line input"), tr("Line input selection is not integrated"), "audio-card-symbolic"),
-        ("optical", tr("Optical input"), tr("TOSLINK output only"), "media-optical-symbolic"),
-        ("what_u_hear", "What U Hear", tr("Internal card mix"), "audio-x-generic-symbolic"),
+    for key, title, icon_name in (
+        ("mic", "Microphone", "audio-input-microphone-symbolic"),
+        ("line", tr("Line input"), "audio-card-symbolic"),
+        ("optical", tr("Optical input"), "media-optical-symbolic"),
+        ("what_u_hear", "What U Hear", "audio-x-generic-symbolic"),
     ):
-        available = bool(snapshot.capture_source(key) or card and key in card.capture_formats)
-        if zxr and key in ("line", "optical"):
-            note = ("DBpro · RCA · PCM 6" if key == "line" else "DBpro · TOSLINK · PCM 3") if available else (
-                tr("DBpro capture PCM not exposed"))
-        elif zxr and key == "mic":
-            note = tr("ACM microphone")
-        elif ae9:
-            note = ({"mic": tr("ACM microphone · PCM 0"), "line": tr("ACM RCA input · PCM 3"),
-                     "optical": tr("S/PDIF input · PCM 1"), "what_u_hear": tr("Internal mix · capture PCM 2")}[key]
-                    if available else tr("Input unavailable"))
+        if not self.capture_available(snapshot, key):
+            continue
+        if ae9:
+            note = {"mic": tr("ACM microphone · PCM 0"), "line": tr("ACM RCA input · PCM 3"),
+                    "optical": tr("S/PDIF input · PCM 1"), "what_u_hear": tr("Internal mix · capture PCM 2")}[key]
+        elif zxr and key in ("line", "optical"):
+            note = "DBpro · RCA · PCM 6" if key == "line" else "DBpro · TOSLINK · PCM 3"
+        elif key == "mic":
+            if zxr:
+                note = tr("ACM microphone")
+            else:
+                title = tr("Mic / line")
+                note = "PCM 0 · " + ae7_input_mode(snapshot.card)
+        else:
+            note = tr("Internal card mix")
         face = box(H, 10)
         icon = Gtk.Image.new_from_icon_name(icon_name)
         icon.set_pixel_size(18)
@@ -101,14 +116,12 @@ def render_sources(self, snapshot, source, zxr, ae9, *, panel, stat, display_tex
         info = box(V, 3)
         info.set_hexpand(True)
         info.append(label(title, "ob-value"))
-        info.append(label(note if ae9 or available or key in ("line", "optical") else tr("Input unavailable"),
-                          "ob-subtle"))
+        info.append(label(note, "ob-subtle"))
         face.append(info)
-        if available:
-            indicator = box(H, 0, "capture-source-indicator")
-            indicator.set_valign(Gtk.Align.CENTER)
-            face.append(indicator)
-        button = Gtk.Button(child=face, sensitive=available)
+        indicator = box(H, 0, "capture-source-indicator")
+        indicator.set_valign(Gtk.Align.CENTER)
+        face.append(indicator)
+        button = Gtk.Button(child=face)
         button.add_css_class("capture-source")
         if key == self.capture_key:
             button.add_css_class("capture-selected")
@@ -119,6 +132,9 @@ def render_sources(self, snapshot, source, zxr, ae9, *, panel, stat, display_tex
         help_text.attach_help(button, "inputs", note)
         self.ui_callbacks.connect(button, "clicked", self.select_capture, key)
         self.capture_source_buttons[key] = button
+    if not self.capture_source_buttons:
+        sources.append(label(tr("Input unavailable"), "ob-subtle"))
+        return sources
     source_grid = self.detail_grid(tuple(self.capture_source_buttons.values()), ((600, 2),))
     source_grid.set_row_homogeneous(True)
     sources.append(source_grid)
@@ -299,7 +315,7 @@ def render_details(self, snapshot, level, microphone, shared_volume, mic_volume_
         fields = column_flow(2)
         port = box(V, 6, "capture-console")
         port.append(label(tr("Jack"), "ob-value"))
-        port.append(self.capture_read_only(tr("Mic/line jack · mic mode")))
+        port.append(self.capture_read_only(ae7_input_mode(card) if card else tr("Mode unconfirmed")))
         port.append(label((tr("Jack plugged in") if jack.value else tr("Jack unplugged"))
                           if jack else tr("Jack connection not observed"), "ob-subtle"))
         fields.append(port)

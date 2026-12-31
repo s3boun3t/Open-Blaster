@@ -13,7 +13,7 @@ from audio_types import PlaybackTarget, route_binding, route_identity, volume_pe
 from audio_math import stereo_balance
 from cards import ae7, ae9 as ae9_card, common, zxr as zxr_card
 from cards.ae7 import ae7_reported_path, processing_path_block
-from cards.ae9 import ae9_channel_names, ae9_levels_agree, can_ae9_channels
+from cards.ae9 import ae9_levels_agree, can_ae9_channels
 from cards.zxr import (DIRECT_PORTS, RCA_DIRECT, ZXR_PORTS, ZXR_OUTPUTS, uses_pcm1, zxr_gains,
                        zxr_processed_output, zxr_rate_driver, zxr_playing_streams)
 from .graph import graph_index, object_serial
@@ -874,7 +874,7 @@ def ae7_test_layout(snapshot, target):
     if direct is True:
         if len(layout) != 2 or card.processing != "Direct":
             return ()
-    elif (direct is not False or config not in (("2.0", "2.1") if len(layout) == 2 else ("4.0", "4.1", "5.1"))
+    elif (direct is not False or config not in common.SPEAKER_CONFIGURATIONS.get(len(layout), ())
           or processing_mode(card) not in ("DSP", "SBX")):
         return ()
     if card.pcm is None:

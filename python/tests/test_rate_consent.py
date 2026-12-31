@@ -198,14 +198,23 @@ class PersistentConsentTest(unittest.TestCase):
         view.render(replace(sample, zxr_routing=audio.zxr_routing.RoutingPolicy(conflict=True)))
         self.assertFalse(check.is_sensitive())
         current = replace(sample, zxr_routing=replace(saved, available=False),
-                          session=replace(sample.session, wireplumber_version="0.5.13"))
+                          session=replace(sample.session, wireplumber_version="0.6.0"))
         view.render(current)
         view.render(replace(current))
         check, = [w for w in descendants(view.grid) if w.get_name() == "audio-control-zxr-routing"]
         self.assertTrue(check.is_sensitive())
         self.assertEqual(check.get_next_sibling().get_label(), localized(
             "Prise en compte au prochain démarrage de WirePlumber.", "Applies at the next WirePlumber start."))
+        unsupported = replace(current, session=replace(current.session, wireplumber_version="0.7.0"))
+        view.render(unsupported)
+        view.render(replace(unsupported))
+        check, = [w for w in descendants(view.grid) if w.get_name() == "audio-control-zxr-routing"]
+        self.assertTrue(check.is_sensitive())
+        self.assertEqual(check.get_next_sibling().get_label(), localized(
+            "Compatibilité non confirmée. Décochez pour retirer la règle.",
+            "Compatibility unconfirmed. Uncheck to remove the rule."))
         view.render(replace(current, zxr_routing=replace(saved, outdated=True)))
+        check, = [w for w in descendants(view.grid) if w.get_name() == "audio-control-zxr-routing"]
         self.assertEqual(check.get_next_sibling().get_label(), localized(
             "Ancienne règle détectée. Décochez pour la retirer.", "Previous rule found. Uncheck to remove it."))
 
@@ -264,7 +273,7 @@ class PersistentConsentTest(unittest.TestCase):
         options = {w.get_name().removeprefix("audio-control-speakers-"): w.is_sensitive()
                    for w in test_rate_transitions.descendants(menu)
                    if isinstance(w, Gtk.Button) and w.get_name().startswith("audio-control-speakers-")}
-        self.assertEqual(options, {"2.0": True, "2.1": True, "5.1": False})
+        self.assertEqual(options, {"2.0": True, "2.1": True})
         self.assertTrue(any(localized("profil à six canaux confirmé", "confirmed six-channel profile") in w.get_label()
                             for w in test_rate_transitions.descendants(view.grid) if isinstance(w, Gtk.Label)))
 

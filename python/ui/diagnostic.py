@@ -14,7 +14,6 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gtk
 
-import audio
 from audio_core.graph import compare_routes
 from cards import ae9 as ae9_card
 from i18n import gettext_text as tr, pgettext_text as _p
@@ -359,7 +358,7 @@ def render_diagnostic(self, snapshot, *, panel, selected_output, playback_format
         route.append(self.live_stat("Master Playback Switch · ALSA", lambda snap:
             tr("Switch on") if snap.card.master_enabled is True else tr("Switch off")
             if snap.card.master_enabled is False else tr("Not observed")))
-        route.append(self.live_stat(tr("Mint profile"), lambda snap:
+        route.append(self.live_stat(tr("Output profile"), lambda snap:
             snap.session.zxr_profile_name or tr("Not observed") if snap.session else tr("Not observed")))
         route.append(self.live_stat("DMA", lambda snap: snap.card.zxr_dma_state or tr("Not observed")))
         route.append(self.live_stat("dma_quiesce", lambda snap:
@@ -388,7 +387,7 @@ def render_diagnostic(self, snapshot, *, panel, selected_output, playback_format
                                   ("master_volume", tr("ALSA master level")),
                                   ("master_switch", tr("ALSA playback switch"))))
         self.ae9_readbacks(route, (("monitor_used", tr("Legacy monitor control (constant zero)")),), capture=True)
-        route.append(self.live_stat(tr("Mint profile"), lambda snap:
+        route.append(self.live_stat(tr("Output profile"), lambda snap:
             snap.session.ae9_analog_route.profile_name if snap.session and snap.session.ae9_analog_route
             else tr("Not observed")))
     route.append(Gtk.Separator(orientation=H))

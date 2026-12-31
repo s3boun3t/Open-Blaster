@@ -7068,7 +7068,7 @@ class ZxrObservationTest(unittest.TestCase):
                    if isinstance(w, Gtk.Button) and w.get_name().startswith("audio-control-speakers-")}
         self.assertTrue(options["2.0"].is_sensitive())
         self.assertTrue(options["2.1"].is_sensitive())
-        self.assertFalse(options["5.1"].is_sensitive())
+        self.assertNotIn("5.1", options)
         self.assertIsNotNone(audio.change_setting(low.playback_target(), setting="speakers", value="5.1")[1])
         self.handle.set.assert_not_called()
 

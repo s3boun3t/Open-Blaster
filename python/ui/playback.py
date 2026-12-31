@@ -6,7 +6,7 @@ from gi.repository import Gdk, GLib, Gtk
 
 import audio
 import help_text
-from cards import ae9 as ae9_card
+from cards import ae9 as ae9_card, common
 from i18n import gettext_text as tr, pgettext_text as _p
 from ui.channel_plan import SPEAKER_NAMES, SPEAKER_LAYOUTS, SpeakerRoom
 from ui.text import treatment_summary
@@ -16,15 +16,31 @@ H = Gtk.Orientation.HORIZONTAL
 V = Gtk.Orientation.VERTICAL
 
 
+def output_profile_channels(snapshot):
+    session = snapshot.session
+    if not session:
+        return None
+    if snapshot.card.key == "ae9":
+        return len(audio.ae9_channel_names(snapshot))
+    route = session.playback_route
+    if not route or not route.profile_confirmed:
+        return None
+    if snapshot.card.key == "ae7":
+        return audio.ae7.speaker_channels(route) or session.channels
+    if snapshot.card.key == "zxr" and route.profile_name:
+        return (6 if "output:analog-surround-51" in route.profile_name else
+                2 if "output:stereo-fallback" in route.profile_name else None)
+    return session.channels
+
 
 def playback_analog_layout(self, snapshot, normalized, *, selected_output):
-    card, session = snapshot.card, snapshot.session
+    session = snapshot.session
     route = session.ae9_analog_route
     output = selected_output(snapshot)
     keys = ("headphone_profile", "speakers",
             "speaker_redirect", "speaker_crossover", "speaker_sub_boost",
             *(f"speaker_{kind}_{i}" for i in range(6) for kind in ("level", "distance")))
-    return (output, bool(route), route.profile_name if route else None, session.channels if route else None,
+    return (output, bool(route), route.profile_name if route else None, output_profile_channels(snapshot),
             route.alternate_profile_name if route and route.alternate_profile is not None else None,
             bool(route and route.alternate_profile is not None),
             self.speaker_configuration(snapshot) if output == "Enceintes" else None,
@@ -122,7 +138,7 @@ def render_analog(self, snapshot, *, panel, selected_output, stat, display_text,
                                     {code: SPEAKER_NAMES[code] for code in ("FL", "FR")})
         elif card.requested_output == "Enceintes":
             self.append_profile_choices(settings, snapshot)
-            self.append_speaker_choices(settings, snapshot, tr("Speaker configuration"))
+            self.append_speaker_choices(settings, snapshot, tr("Speaker setup"))
             if session and session.channels == 6:
                 settings.append(stat(tr("Negotiated channels"), audio_configuration(snapshot)))
             calibration = None
@@ -184,7 +200,8 @@ def render_analog(self, snapshot, *, panel, selected_output, stat, display_text,
     settings = box(V, 10)
     settings.set_valign(Gtk.Align.START)
     settings.set_margin_top(4)
-    if card.key == "ae9" and session and session.ae9_analog_route:
+    if ((card.key == "ae9" and session and session.ae9_analog_route)
+            or (card.key == "ae7" and not headphones and audio.choices_for(snapshot, "stream_layout"))):
         self.append_profile_choices(settings, snapshot)
     if headphones:
         settings.append(Gtk.Separator())
@@ -232,8 +249,6 @@ def render_analog(self, snapshot, *, panel, selected_output, stat, display_text,
         names = {code: SPEAKER_NAMES[code] for code in SPEAKER_LAYOUTS.get(configuration, ("FL", "FR"))}
         if card.key == "ae9":
             calibration = self.ae9_calibration(snapshot, settings, configuration)
-        if card.key != "ae9" and audio.choices_for(snapshot, "stream_layout"):
-            self.append_profile_choices(settings, snapshot)
     self.append_analog_plan(analog, settings, snapshot, output, configuration, names,
                             calibration=calibration)
     return analog
@@ -255,10 +270,10 @@ def append_speaker_choices(self, parent, snapshot, title, note=None, *, playback
         parent.append(label(tr("Unavailable in this configuration"), "ob-subtle"))
         return
 
-    # A reported configuration is also shown when the inventory is read-only.
-    # Only the existing target policy can authorize a different configuration.
+    # Keep temporary write restrictions separate from the confirmed transport.
+    compatible = common.SPEAKER_CONFIGURATIONS.get(output_profile_channels(snapshot), ())
     values = tuple(value for value in dict.fromkeys((*setting.choices, setting.value))
-                   if value in SPEAKER_LAYOUTS)
+                   if value in compatible)
     group = Gtk.FlowBox(min_children_per_line=1, max_children_per_line=max(1, len(values)),
                         homogeneous=True, column_spacing=8, row_spacing=8,
                         selection_mode=Gtk.SelectionMode.NONE, halign=Gtk.Align.START)
@@ -318,30 +333,23 @@ def append_speaker_choices(self, parent, snapshot, title, note=None, *, playback
             button.update_state([Gtk.AccessibleState.PRESSED], [
                 int(Gtk.AccessibleTristate.TRUE if active else Gtk.AccessibleTristate.FALSE)])
             check.set_visible(active)
-        unavailable.set_label(tr("Value unavailable") if value is None else str(value))
+        unavailable.set_label(tr("Value unavailable") if value is None else
+                              tr("Reported configuration: {layout}").format(layout=value))
         unavailable.set_visible(value not in buttons)
 
     update(snapshot)
     self.live_updates.append(update)
-    parent.append(group)
+    if values:
+        parent.append(group)
+        self.setting_widgets.append((group, "speakers"))
     parent.append(unavailable)
-    self.setting_widgets.append((group, "speakers"))
     if note:
         parent.append(label(note, "ob-subtle"))
 
 
 def append_profile_choices(self, parent, snapshot, *, playback_icon):
-    session = snapshot.session
-    if snapshot.card.key == "ae9":
-        active = len(audio.ae9_channel_names(snapshot))
-    else:
-        route = session.playback_route if session else None
-        if snapshot.card.key == "zxr" and route and route.profile_confirmed:
-            active = (6 if "output:analog-surround-51" in route.profile_name else
-                      2 if "output:stereo-fallback" in route.profile_name else None)
-        else:
-            active = session.channels if route and route.profile_confirmed else None
-    parent.append(label(tr("Mint profile"), "ob-value"))
+    active = output_profile_channels(snapshot)
+    parent.append(label(tr("Output profile"), "ob-value"))
     row = box(H, 8)
     row.set_halign(Gtk.Align.START)
     for count, title in ((2, tr("Stereo (2.0)")), (6, "5.1")):
@@ -371,7 +379,7 @@ def append_profile_choices(self, parent, snapshot, *, playback_icon):
         row.append(button)
     parent.append(row)
     if snapshot.card.key == "zxr":
-        parent.append(label(tr("Profile changes are managed in Cinnamon."), "ob-subtle"))
+        parent.append(label(tr("Change the profile in the system sound settings."), "ob-subtle"))
 
 
 def speaker_configuration(snapshot):
@@ -454,10 +462,10 @@ def append_zxr_routing(self, parent, snapshot):
         elif policy and policy.outdated:
             text = tr("Previous rule found. Uncheck to remove it.")
         elif policy and policy.enabled and (
-                not snap.session or snap.session.wireplumber_version != audio.zxr_routing.WIREPLUMBER_VERSION):
+                not snap.session or not audio.zxr_routing.supports_wireplumber(snap.session.wireplumber_version)):
             text = tr("Compatibility unconfirmed. Uncheck to remove the rule.")
         elif not policy or not (policy.available or policy.enabled):
-            text = tr("Requires a confirmed stereo ZxR and WirePlumber 0.5.13.")
+            text = tr("Requires a confirmed stereo ZxR and WirePlumber 0.5 (from 0.5.13) or 0.6.")
         else:
             text = tr("Applies at the next WirePlumber start.")
         if hint.get_label() != text:

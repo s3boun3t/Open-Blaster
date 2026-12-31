@@ -270,6 +270,14 @@ def observe_card(card, pci, *, read_control, read_settings, master_control, pcm_
                 settings = read_settings(handle)
                 ae9_optical_pcm_audio = ae9_iec958_pcm_audio(handle)
                 capture_settings = read_settings(handle, CAPTURE_CONTROLS)
+                # The AE-7 uses one capture PCM for both positions of the jack.
+                # Observe the driver selection without adding an ALSA write target.
+                selector = mixer_control(handle, AE7_INPUT_SELECT)
+                if (selector and selector.type == mixer.TYPE_ENUMERATED and selector.count == 1
+                        and tuple(selector.items) == ("Microphone", "Line-In")):
+                    mode = read_control(handle, AE7_INPUT_SELECT)
+                    if mode in selector.items:
+                        capture_settings["input_mode"] = Setting(mode, (), False)
                 dsp_rates = ae7_dsp_rates(card, handle)
                 direct_supported = mixer_lists_name(handle, DIRECT)
                 master_raw, master_writable = master_control(handle, MASTER, mixer.TYPE_INTEGER)

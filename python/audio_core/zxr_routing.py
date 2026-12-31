@@ -18,7 +18,6 @@ FRAGMENT = (
     "{ type = virtual, provides = openblaster.zxr-routing, wants = [ hooks.openblaster.zxr-routing ] } ]\n"
     "wireplumber.profiles = { main = { openblaster.zxr-routing = required } }\n"
 )
-WIREPLUMBER_VERSION = "0.5.13"
 PROFILES = {"output:direct-stereo+input:stereo-fallback", "output:stereo-fallback+input:stereo-fallback"}
 PCI = r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]"
 # Only these exact previous templates, normalized to @PCI@, may be removed.
@@ -27,7 +26,17 @@ PCI = r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]"
 PREVIOUS_TEMPLATES = frozenset({
     "ac23235dca72152b0b43a8dd1de1d85cd2a99211d436eafc4c94b1c37c91d9e0",
     "38daaaf03f15a6ac7884796ff2b7cb3cff5b5bd43d993cc6626f7f11729a8a7e",
+    "5cb9b0db2e3e0748103614cfc541cdd90eab78cfbce260b96b65686b139de0c0",
+    "2b356858dd421aee15ba8a65feb7e62a5cad41e476b8b0d2599ea5bcc925e1b5",
 })
+
+
+def supports_wireplumber(version):
+    """Match the Lua guard for the 0.5 and 0.6 policy APIs."""
+    if not isinstance(version, str):
+        return False
+    match = re.fullmatch(r"0\.([56])\.(0|[1-9][0-9]{0,8})", version)
+    return bool(match and (match[1] == "6" or int(match[2]) >= 13))
 
 
 def matches_device(pci, device, node):
@@ -128,7 +137,7 @@ def read_policy(snapshot):
     target = snapshot.playback_target()
     available = bool(target and target.model == "zxr" and target.alsa == "ZxR"
                      and session.zxr_routing_identity and session.wireplumber_seen
-                     and session.wireplumber_version == WIREPLUMBER_VERSION
+                     and supports_wireplumber(session.wireplumber_version)
                      and session.channels == 2 and session.analog_pcm in ("0", "1")
                      and {target.route.profile_name, target.route.alternate_profile_name} == PROFILES)
     return RoutingPolicy(bool(script_rev), available, False, (script, fragment), (script_rev, fragment_rev),

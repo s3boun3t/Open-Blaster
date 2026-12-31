@@ -338,16 +338,20 @@ def render_mixer_playback(self, snapshot, *, panel, stat, selected_output, meter
         target and target == self.ready_target and target.mute and audio.route_binding(target))))
     self.live_updates.append(lambda snap: self.set_mute_icon(
         mute, level[1] if (level := audio.playback_level(snap)) else None, "sortie"))
-    title = (tr("Software volume") if audio.uses_pcm1(snapshot)
-             else tr("ALSA volume for the requested output") if (
-                 card and card.key == "ae9" and not audio.ae9_session_level(snapshot))
-             else tr("ALSA master") if card and card.key == "zxr" else "Volume")
+    title_tooltip = None
+    if audio.uses_pcm1(snapshot):
+        title = tr("Software volume")
+    elif card and card.key == "ae9" and not audio.ae9_session_level(snapshot):
+        title = tr("ALSA output volume")
+        title_tooltip = tr("ALSA volume for the requested output")
+    else:
+        title = tr("ALSA master") if card and card.key == "zxr" else "Volume"
     scale = self.level_slider(slider, title,
                       0, volume[0] if volume else None,
                       lambda snap: bool(target and target.volume and audio.route_binding(target)
                                         and (target.model != "zxr" or target == self.ready_target)),
                       master, vertical=True, focus_id="sortie-volume", mute=mute, read_disabled=True,
-                      accessible_name=f"{tr('Analog')} · {title}",
+                      title_tooltip=title_tooltip, accessible_name=f"{tr('Analog')} · {title_tooltip or title}",
                       read=lambda snap: level[0] if (level := audio.playback_level(snap)) else None)
     self.master_mixer_scale = scale
     instrument.append(slider)

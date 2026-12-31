@@ -79,9 +79,11 @@ def _demo_stereo_card(model, *, snapshot_factory):
         "eq_pregain": observed(-20 if zxr else 0),
         **{band: observed(0) for band in EQ_BAND_KEYS},
     }
+    capture_settings = {"mic_jack": observed(True), "mic_gain": observed(1), "voice": observed(False)}
     if zxr:
         playback.update(jack_headphones=observed(True), acm_gain=observed(False))
     else:
+        capture_settings["input_mode"] = Setting("Microphone", (), False)
         playback.update(direct=observed(False), jack_front=observed(True),
                         jack_headphones=observed(False), optical=observed(True), mirror=observed(False))
     card = CardState(
@@ -92,7 +94,7 @@ def _demo_stereo_card(model, *, snapshot_factory):
         requested_output="Enceintes", dsp_rates=(rate,),
         pci_id=f"1102:{board.pci_devices[0]:04x}", subsystem_id=f"1102:{board.subsys[0]:04x}",
         module=boards.DRIVER, mic_channels=(80, 78) if zxr else (), mic_enabled=True,
-        capture_settings={"mic_jack": observed(True), "mic_gain": observed(1), "voice": observed(False)},
+        capture_settings=capture_settings,
         capture_formats={key: pcm if key == "mic" else (None, None)
                          for key in (ZXR_CAPTURE_PCMS if zxr else CAPTURE_PCMS)},
     )

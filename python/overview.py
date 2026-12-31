@@ -1976,19 +1976,18 @@ class Overview(Gtk.ApplicationWindow):
             self.capture_key = "mic"
             self.selected_mix_card = None
             self.capture_paused = False
-        if self.follow_capture:
+        if self.follow_capture or not self.capture_available(snapshot, self.capture_key):
+            self.follow_capture = True
             preferences = self.preferences.get("capture_inputs", {})
             saved = preferences.get(identity) if identity and isinstance(preferences, dict) else None
-            if isinstance(saved, str) and saved in CAPTURE_LABELS and self.capture_available(snapshot, saved):
+            default = snapshot.session.default_capture if snapshot.session else None
+            available = [key for key in CAPTURE_LABELS if self.capture_available(snapshot, key)]
+            if saved in available:
                 self.capture_key = saved
-            elif snapshot.session and snapshot.session.default_capture in CAPTURE_LABELS:
-                self.capture_key = snapshot.session.default_capture
+            elif default in available:
+                self.capture_key = default
             else:
-                self.capture_key = "mic"
-        elif not self.capture_available(snapshot, self.capture_key):
-            self.follow_capture = True
-            self.capture_key = (snapshot.session.default_capture if snapshot.session
-                                and snapshot.session.default_capture in CAPTURE_LABELS else "mic")
+                self.capture_key = available[0] if available else "mic"
         if previous and (previous_capture != self.capture_key
                          or previous.capture_target(self.capture_key) != snapshot.capture_target(self.capture_key)):
             self.cancel_capture()
@@ -2346,7 +2345,7 @@ class Overview(Gtk.ApplicationWindow):
 
     def output_hint(self, button, port, choices):
         if self.optical_default():
-            hint = (tr("Select Mint’s RCA Direct stereo profile · PCM 1.") if port == audio.RCA_DIRECT and port in choices else
+            hint = (tr("Select the RCA Direct stereo profile · PCM 1.") if port == audio.RCA_DIRECT and port in choices else
                     tr("Return to analog, then select {port}.").format(port=display_text(port)) if port in choices else
                     tr("Return unavailable: PCM 0 target or port unconfirmed. See Playback."))
             button.set_tooltip_text(hint)
@@ -2490,7 +2489,7 @@ class Overview(Gtk.ApplicationWindow):
                 buttons=[tr("Cancel"), _p("confirm selection", "Select")], cancel_button=0, default_button=0), closed)
             return
         title = (f"{display_text('Traitement')} · {destination} ?" if key == "processing" else
-                 tr("Switch the Mint profile to {destination}?").format(destination=destination))
+                 tr("Switch the output profile to {destination}?").format(destination=destination))
         clock_detail = ""
         if optical:
             clock_detail = "\n\n" + tr("The sample rate is preserved. If needed, check the clock in Playback after returning.")

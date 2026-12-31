@@ -418,7 +418,7 @@ def processed_mode_block(card, session, outputs, *, preparing=False):
     if scout and scout.value is not False:
         return tr("Turn Scout off before switching.") if scout.value else tr("Scout state unconfirmed.")
     if outputs is not None and "Enceintes" not in outputs:
-        return tr("Mint profile or Speakers PCM 0 port unconfirmed.")
+        return tr("Output profile or Speakers PCM 0 port unconfirmed.")
     return None
 
 
@@ -567,7 +567,7 @@ def zxr_effect_choices(snapshot, key):
             # A live layout write reconfigures the speaker pins and DSP, even to 2.0.
             if zxr_speaker_layout_clock_blocked(snapshot):
                 return ()
-            valid = ("2.0", "2.1") if session.channels == 2 else ("4.0", "4.1", "5.1") if session.channels == 6 else ()
+            valid = common.SPEAKER_CONFIGURATIONS.get(session.channels, ())
             if speaker_layout_rate(card, session) > max(rates.ZXR_DSP):
                 valid = tuple(value for value in valid if value == "2.0")
             return tuple(value for value in item.choices if value in valid)

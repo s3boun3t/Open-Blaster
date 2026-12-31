@@ -35,7 +35,6 @@ def _display_translations(catalog):
         audio.RATE_PREVIEW_CHANGED: tr("The suggestion changed. Review the new preview before authorizing it."),
         audio.RATE_AWAITING_PCM: tr("Clock set · hardware rate to be confirmed on the next playback."),
         RATE_SAVE_ERROR: tr("Could not save the sample rate preference."),
-        "Carte · arrière": tr("Card · rear"),
         "Carte principale": tr("Main card"),
         "Micro / ligne": tr("Mic / line"),
         "Micro": tr("Mic"),

@@ -1,28 +1,23 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Observe Creative audio and control the confirmed AE-7 analog output."""
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial, wraps
-import hashlib
 import json
 import logging
-import math
 import os
 from pathlib import Path
-import re
 import shutil
-import struct
 import subprocess
 import time
-from threading import Event, Thread
+from threading import Thread
 
 from i18n import gettext_text as tr
 import kit_boards as boards
 import pipewire_native
 from sbae9kit import ae9, mixer
 from cards import ae9 as ae9_card
-import sbx_profiles
 import rate_preferences as rates
 from audio_types import (
     CaptureBinding, CaptureSource, CaptureTarget, CardState, Node, OpticalLevels, OpticalPath, OutputRoute,
@@ -1120,7 +1115,7 @@ def change_setting(target, *, setting, value, report=None, require_dsp=False, re
             return before, tr("Setting unavailable for this output.")
         if mint_expected is None and (setting == "processed_mode" or
                 setting == "output" and (value in DIRECT_PORTS or direct_pcm1(before))):
-            return before, tr("Mint profile change needs confirmation.")
+            return before, tr("Output profile change needs confirmation.")
         if setting == "processed_mode":
             after, error = return_to_processed_mode(before, target, value)
             if not error:
@@ -1216,7 +1211,7 @@ def change_setting(target, *, setting, value, report=None, require_dsp=False, re
         applied = error is None
     elif setting == "stream_layout":
         if mint_expected is None:
-            return before, tr("Mint profile change needs confirmation.")
+            return before, tr("Output profile change needs confirmation.")
         error = write_route(target, Operation.PROFILE, route.alternate_profile,
                             lambda fresh: value in choices_for(fresh, setting)
                             and mint_context(fresh) == mint_expected)

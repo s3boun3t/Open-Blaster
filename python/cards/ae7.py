@@ -351,7 +351,7 @@ def choices_for(snapshot, key, target, *, choices_for, headphone_profiles):
     if key == "speakers":
         if card.output != "Enceintes" or not dsp:
             return ()
-        compatible = {2: ("2.0", "2.1"), 6: ("4.0", "4.1", "5.1")}.get(session.channels, ())
+        compatible = common.SPEAKER_CONFIGURATIONS.get(session.channels, ())
         return tuple(choice for choice in choices if choice in compatible)
     if key == "direct":
         return tuple(choice for choice in choices if choice is False or session.channels == 2)
