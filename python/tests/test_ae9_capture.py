@@ -10,7 +10,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 import audio
 from recording_meter import meter_arguments, block_peaks, load_surround_reducer
-from test_ae9_master import ae9_sample
+from test_ae9_master import ae9_sample, historical_ae9
 
 
 def sample():
@@ -28,7 +28,7 @@ def sample():
         formats[key] = ((48000, len(names)), "S32_LE")
     controls = {key: audio.Setting(values[0], values, True, False)
                 for key, values in audio.ae9_card.CAPTURE_WRITES.items()}
-    return replace(snap, card=replace(snap.card, driver="0.14.1-zxr", capture_settings=controls,
+    return replace(snap, card=replace(snap.card, capture_settings=controls,
                       capture_formats=formats, ae9_running_pcms=frozenset(f"pcm{i}c" for i in range(4))),
                    session=replace(snap.session, inputs=inputs, ae9_device=(20,120,1,"analog"),
                       default_capture="line", ae9_defaults=(("sink",),("line",),("line",)),
@@ -79,7 +79,7 @@ class CaptureTest(TestCase):
         self.addCleanup(window.close)
         for meter in (window.meter, window.playback_meter, window.optical_meter):
             self.enterContext(patch.object(meter, "start"))
-        snap = sample()
+        snap = historical_ae9(self, sample())
         controls = dict(snap.card.capture_settings,
                         mic_volume=replace(snap.card.capture_settings["mic_volume"], value=98))
         mic = replace(snap.capture_source("mic"), gains=(.96 ** 3,) * 2)

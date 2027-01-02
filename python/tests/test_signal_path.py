@@ -103,10 +103,8 @@ class SignalPathTest(unittest.TestCase):
         self.assertTrue(app.register())
         window = Overview(app, True, (1080, 780))
         self.addCleanup(window.close)
-        base = state()
-        session = replace(base.session, analog_node=21, optical_sink="Digital", optical_node=25,
-                          playback_active=False, optical_running=True)
-        window.render(replace(base, session=session))
+        from test_session_defaults import native_sample
+        window.render(replace(native_sample(rate=48000), simulated=True))
         window.show_page("playback")
         window.present()
         window.path_buttons["optical"].emit("clicked")
@@ -133,7 +131,7 @@ class SignalPathTest(unittest.TestCase):
         window = Overview(app, True, (1920, 1080))
         self.addCleanup(window.close)
         base = state()
-        card = replace(base.card, key="zxr", processing=None)
+        card = replace(base.card, key="zxr", driver="0.14.1-zxr", processing=None)
         window.show_page("playback")
         diagram = window.path_diagram
         for selected, master, expected in (("Direct Stereo", False, localized("Direct demandé", "Direct requested")),
@@ -158,7 +156,8 @@ class SignalPathTest(unittest.TestCase):
         window = Overview(app, True, (1920, 1080))
         self.addCleanup(window.close)
         self.enterContext(patch.object(window.meter, "start"))
-        base = state()
+        from test_rate_preferences import zxr
+        base = zxr()
         mic_target = audio.CaptureTarget("ZxR", base.card.pci, "mic", 31, 1000, base.generation,
                                         audio.CaptureBinding(86, 18, 3, 5, 6, "analog-input"), "zxr")
         mix_target = replace(mic_target, source="what_u_hear", node_id=32, serial=1001)
@@ -170,7 +169,7 @@ class SignalPathTest(unittest.TestCase):
             "optical": (None, None), "what_u_hear": ((48000, 2), "S32_LE"),
         })
         snapshot = replace(base, card=card, session=replace(
-            base.session, inputs={"mic": mic, "what_u_hear": mix}, capture_client_nodes=(32,)))
+            base.session, zxr_device=(86, 18, 3), inputs={"mic": mic, "what_u_hear": mix}, capture_client_nodes=(32,)))
         window.render(snapshot)
         window.show_page("recording")
         diagram = window.path_diagram

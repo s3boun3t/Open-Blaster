@@ -5386,9 +5386,18 @@ msgid "Nominal quantum"
 msgstr "Quantum nominal"
 
 #: python/overview.py
+msgid "Creative driver or version unconfirmed"
+msgstr "Pilote Creative ou version non confirmés"
+
+#: python/overview.py
 #, python-brace-format
-msgid "ZxR driver required · {version} or newer"
-msgstr "Pilote ZxR requis · {version} ou plus récent"
+msgid "Stable Creative driver {minimum} or newer required (0.x series)"
+msgstr "Pilote Creative stable {minimum} ou ultérieur requis (série 0.x)"
+
+#: python/overview.py
+#, python-brace-format
+msgid "ZxR driver {minimum} or a newer compatible version · temporary exception {exception}"
+msgstr "Pilote ZxR {minimum} ou version compatible ultérieure · exception temporaire {exception}"
 
 #: python/overview.py
 msgid "ZxR controls unavailable · driver or DMA state unconfirmed"
@@ -5703,7 +5712,3 @@ msgstr "Compatibilité non confirmée. Décochez pour retirer la règle."
 #: python/audio_core/targets.py
 msgid "PCM 4 or IEC958 audio mode unconfirmed"
 msgstr "PCM 4 ou mode audio IEC958 non confirmé"
-
-#: python/audio_core/targets.py
-msgid "S/PDIF is silent during Direct playback at 44.1 or 88.2 kHz on the AE-7."
-msgstr "Sur AE-7, la sortie S/PDIF reste silencieuse en lecture Direct à 44,1 ou 88,2 kHz."

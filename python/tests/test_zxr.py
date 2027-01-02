@@ -81,6 +81,16 @@ class ZxrObservationTest(unittest.TestCase):
         with cards.open("a") as out:
             out.write(f"{index} [{card_id}]: SB-ZxR - {name}\n    {name} card with fixture\n")
 
+    def bound_module(self, version):
+        driver = self.root / "drivers" / boards.DRIVER
+        module = self.root / "module" / boards.DRIVER
+        driver.mkdir(parents=True, exist_ok=True)
+        module.mkdir(parents=True, exist_ok=True)
+        if not (driver / "module").is_symlink():
+            (driver / "module").symlink_to(module)
+        (module / "version").write_text(version)
+        return module
+
     def ae7_route(self):
         from test_session_defaults import analog, defaults, device, entry, settings
 
@@ -94,6 +104,7 @@ class ZxrObservationTest(unittest.TestCase):
         self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
         self.pcm(0, "p", alsa="AE7")
         self.ae7_hardware("AE-7", "0081", "0010")
+        self.bound_module("0.15.2")
 
     def ae7_hardware(self, name, subsystem, device="0012"):
         (self.root / "proc/asound/cards").write_text(
@@ -138,13 +149,14 @@ class ZxrObservationTest(unittest.TestCase):
         initial = writer.run(audio.observe)
         self.assertIsNotNone(initial.playback_target())
         preference = audio.rates.Preference(48000, restore_at_start=True)
-        self.assertIsNone(audio.startup_rate_plan(initial, preference))
-        module = self.root / "drivers" / boards.DRIVER / "module"
-        module.parent.mkdir(parents=True)
-        bound = self.root / "module" / boards.DRIVER
-        bound.mkdir(parents=True)
-        module.symlink_to(bound)
-        (bound / "version").write_text("0.14.0-zxr")
+        self.assertIsNotNone(audio.startup_rate_plan(initial, preference))
+        bound = self.bound_module("0.15.1-zxr1")
+        denied = writer.run(audio.observe)
+        self.assertIsNone(denied.playback_target())
+        self.assertIsNone(audio.startup_rate_plan(denied, preference))
+        self.assertIsNotNone(writer.run(audio.change_sbx_profile, initial.playback_target(), {"name": "Banc"})[1])
+        self.handle.set.assert_not_called()
+        self.bound_module("0.15.2")
         changed = writer.run(audio.observe)
         self.assertNotEqual(writer.generation, initial.generation)
         self.assertIsNone(changed.generation)
@@ -870,7 +882,7 @@ class ZxrObservationTest(unittest.TestCase):
         (module / "parameters").mkdir(parents=True)
         driver.mkdir(parents=True)
         (driver / "module").symlink_to(module)
-        (module / "version").write_text("0.15.0\n")
+        (module / "version").write_text("0.15.2\n")
         (module / "parameters/pcm_rates").write_text("2\n")
         (module / "parameters/surround").write_text("1\n")
         profile = "output:analog-stereo+input:analog-stereo"
@@ -889,7 +901,7 @@ class ZxrObservationTest(unittest.TestCase):
         self.graph[-2]["metadata"][0]["value"]["name"] = "fixture-21"
         self.values[audio.MASTER] = 218
         snapshot = self.observed()
-        self.assertEqual(snapshot.card.driver, "0.15.0")
+        self.assertEqual(snapshot.card.driver, "0.15.2")
         self.assertIn(44100, snapshot.card.ae9_rates)
         self.assertEqual(snapshot.session.ae9_analog_route.output, "Enceintes")
         self.assertEqual(snapshot.session.ae9_route_levels, ((.125, .125), False, ("FL", "FR")))
@@ -903,13 +915,19 @@ class ZxrObservationTest(unittest.TestCase):
         self.values["Card Answering"] = False
         self.assertIsNone(self.observed().session.ae9_analog_route)
         self.values["Card Answering"] = True
-        for version in ("0.15.1", "0.15.1-zxr1", "0.15.99"):
+        for version in ("0.15.2", "0.15.99"):
             with self.subTest(version=version):
                 (module / "version").write_text(version)
                 snapshot = self.observed()
                 self.assertIn(44100, snapshot.card.ae9_rates)
                 self.assertEqual(snapshot.session.ae9_analog_route.output, "Casque")
                 self.assertTrue(snapshot.playback_target().volume)
+        for version in ("0.15.0", "0.15.1", "0.15.1-zxr1", "0.15.3-rc1"):
+            (module / "version").write_text(version)
+            denied = self.observed()
+            self.assertFalse(denied.card.ae9_rates)
+            self.assertIsNone(denied.playback_target())
+            self.assertIsNone(denied.capture_target("mic"))
         (module / "version").write_text("0.15.1-unknown")
         snapshot = self.observed()
         self.assertFalse(snapshot.card.ae9_rates)
@@ -929,7 +947,7 @@ class ZxrObservationTest(unittest.TestCase):
                             "name": "creative-ae9-speakers"}]
         self.graph[1]["info"]["props"]["card.profile.device"] = 0
         observed = self.observed()
-        card = replace(observed.card, module=audio.ae9.DRIVER, driver="0.14.1-zxr", ae9_running_pcms=frozenset())
+        card = replace(observed.card, module=audio.ae9.DRIVER, driver="0.15.2", ae9_running_pcms=frozenset())
         known = replace(observed, card=card)
         self.assertIsNone(card.module_build_id)
         self.assertIsNone(known.ae9_playback_monitor())
@@ -1440,7 +1458,7 @@ class ZxrObservationTest(unittest.TestCase):
 
     def test_zxr_linked_module_identity_without_a_version_attribute(self):
         from struct import pack
-        self.configured()
+        self.configured(qualified=False)
         driver = self.root / "drivers" / boards.DRIVER
         driver.mkdir(parents=True)
         module = self.root / "module" / boards.DRIVER
@@ -1453,17 +1471,21 @@ class ZxrObservationTest(unittest.TestCase):
         self.assertEqual(snap.card.module, boards.DRIVER)
         self.assertEqual(snap.card.module_srcversion, "TESTSRCVERSION")
         self.assertEqual(snap.card.module_build_id, "011020")
-        self.assertIsNotNone(snap.playback_target())
+        self.assertIsNone(snap.playback_target())
+        self.assertIsNone(snap.capture_target("mic"))
+
+    def historical_pcm0(self):
+        # Pre-split Direct and jack tests exercise only the historical policy.
+        from test_rate_preferences import historical_zxr
+        historical_zxr(self)
+        # These fixtures predate the opt-in clock workflow.
+        self.enterContext(patch.object(audio, "rate_card_key", return_value=None))
+        self.configured(qualified=False)
+        module = self.bound_module("0.14.1-zxr")
+        (module / "srcversion").write_text("TESTSRCVERSION")
 
     def configured_acm_jack(self):
-        self.configured()
-        driver = self.root / "drivers" / boards.DRIVER
-        module = self.root / "module" / boards.DRIVER
-        driver.mkdir(parents=True)
-        module.mkdir(parents=True)
-        (driver / "module").symlink_to(module)
-        (module / "version").write_text("0.14.1-zxr\n")
-        (module / "srcversion").write_text("TESTSRCVERSION\n")
+        self.historical_pcm0()
         name = "Headphone Jack"
         self.control(name, mixer.TYPE_BOOLEAN, True)
         control = self.handle.controls[name]
@@ -1697,7 +1719,7 @@ class ZxrObservationTest(unittest.TestCase):
         self.assertIn("Plusieurs", snapshot.status)
         self.mixer.assert_not_called()
 
-    def configured(self):
+    def configured(self, *, qualified=True):
         self.control("Output Select", mixer.TYPE_ENUMERATED, 1, items=("Headphones", "Speakers", "Direct Stereo"))
         self.control(audio.MASTER, mixer.TYPE_INTEGER, (70, 65), count=2)
         self.control(audio.MASTER_SWITCH, mixer.TYPE_BOOLEAN, True)
@@ -1722,6 +1744,11 @@ class ZxrObservationTest(unittest.TestCase):
                       "props": {"metadata.name": "default"}, "metadata": [
                           {"subject": 0, "key": "default.audio.sink", "value": {"name": "fixture-21"}},
                       ]}]
+        if qualified:
+            self.zxr5_identity()
+            params = device["info"]["params"]
+            params["EnumProfile"] = [{"index": 4, "name": "output:stereo-fallback+input:stereo-fallback"}]
+            params["EnumRoute"] = [dict(params["Route"][0], profiles=[4], devices=[0])]
         writer = Mock()
         writer.bound.side_effect = lambda *args: nullcontext()
         writer.closing.is_set.return_value = False
@@ -1793,7 +1820,7 @@ class ZxrObservationTest(unittest.TestCase):
 
     def test_contradictory_sibling_disarms_existing_zxr_targets(self):
         self.configured()
-        _, analog, mic, _ = self.graph
+        _, analog, mic, *_ = self.graph
         for node, name in ((analog, "hw:ZxR,0"), (mic, "hw:2,0")):
             node["info"]["props"]["api.alsa.path"] = name
         before = self.observed()
@@ -1928,7 +1955,7 @@ class ZxrObservationTest(unittest.TestCase):
         target = self.observed().playback_target()
         self.graph[1]["info"]["props"]["object.serial"] += 1
         self.assertIsNotNone(audio.change_playback(target, percent=70)[1])
-        self.graph[-1]["metadata"][0]["value"]["name"] = "HDMI"
+        self.graph[3]["metadata"][0]["value"]["name"] = "HDMI"
         self.assertIsNone(self.observed().playback_target())
         self.handle.set.assert_not_called()
 
@@ -2065,7 +2092,7 @@ class ZxrObservationTest(unittest.TestCase):
 
     @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
     def test_mint_footer_direct_uses_confirmed_output_not_pcm0(self):
-        self.configured()
+        self.historical_pcm0()
         self.mint_route(False)
         app = Gtk.Application(application_id="org.openblaster.TestFooterMint", flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.assertTrue(app.register())
@@ -2205,7 +2232,7 @@ class ZxrObservationTest(unittest.TestCase):
     @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
     def test_mint_footer_return_confirmation(self):
         from test_session_defaults import settings
-        self.configured()
+        self.historical_pcm0()
         self.graph.append(deepcopy(settings))
         self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
         self.mint_route(True)
@@ -2321,20 +2348,15 @@ class ZxrObservationTest(unittest.TestCase):
             self.assertIsNone(audio.playback_route(sink, device, "zxr"))
 
     def zxr5_identity(self):
-        driver = self.root / "drivers" / boards.DRIVER
-        driver.mkdir(parents=True, exist_ok=True)
-        module = self.root / "module" / boards.DRIVER
-        module.mkdir(parents=True)
-        (driver / "module").symlink_to(module)
-        (module / "version").write_text("0.15.0-zxr5")
+        module = self.bound_module("0.15.1-zxr1")
         (module / "srcversion").write_text("TESTSRCVERSION")
         dma = self.root / "sys/class/sound/card2/device/dma_state"
         dma.write_text("active")
         dma.with_name("dma_quiesce").touch()
         self.control("Card Answering", mixer.TYPE_BOOLEAN, True)
         self.handle.controls["Card Answering"].writable = False
-        if not any(row["id"] == 80 for row in self.graph):
-            self.graph.append({"id": 80, "type": "PipeWire:Interface:Client",
+        if not any(row["id"] == 180 for row in self.graph):
+            self.graph.append({"id": 180, "type": "PipeWire:Interface:Client",
                                "info": {"props": {"application.process.binary": "wireplumber"}}})
         return dma, module
 
@@ -2561,7 +2583,7 @@ class ZxrObservationTest(unittest.TestCase):
         dma.write_text("faulted")
         self.values["Card Answering"] = False
         window.snapshot = self.observed()
-        self.assertIs(Overview.connector_states(window, "zxr")["acm"][2], True)
+        self.assertIsNone(Overview.connector_states(window, "zxr")["acm"][2])
         self.handle.set.assert_not_called()
 
     def test_zxr5_stereo_speaker_usage_respects_layout_and_bass_redirect(self):
@@ -2662,7 +2684,13 @@ class ZxrObservationTest(unittest.TestCase):
         self.optical_fixture(default=True)
         dma, module = self.zxr5_identity()
         self.control("Optical Out Playback Switch", mixer.TYPE_BOOLEAN, True)
-        for version in ("0.15.0-zxr6", "0.15.1-zxr1", "0.15.10-zxr2", "0.16.0"):
+        for version in ("0.15.0-zxr6", "0.15.1", "0.15.1-zxr2", "0.15.2", "0.16.0", "0.15.2-zxr1-rc1", ""):
+            with self.subTest(version=version):
+                (module / "version").write_text(version)
+                snap = self.observed()
+                self.assertIsNone(audio.optical_target(snap))
+                self.assertFalse(audio.zxr_card.zxr_rate_driver(snap.card))
+        for version in ("0.15.1-zxr1", "0.15.2-zxr1", "0.15.10-zxr2"):
             with self.subTest(version=version):
                 (module / "version").write_text(version)
                 snap = self.observed()
@@ -5050,7 +5078,7 @@ class ZxrObservationTest(unittest.TestCase):
         self.mint_route(True)
         self.active_plex_192()
         self.pcm(0, "p")
-        self.pcm(1, "p", "format: S32_LE\nchannels: 2\nrate: 48000\n", state="RUNNING")
+        self.pcm(1, "p", "format: S32_LE\nchannels: 2\nrate: 48000\n", state="RUNNING\ntrigger_time: 12.30")
         s = self.observed()
         window = SimpleNamespace(snapshot=s, switching=False, capture_key="mic",
                                  playback_meter=Mock(target=s.session.monitor, levels=(-20., -22.)),
@@ -5148,8 +5176,8 @@ class ZxrObservationTest(unittest.TestCase):
             sample = self.observed()
             for force_rate, quantum in ((0, 128), (192000, 256), (0, 512), (0, 1024)):
                 with self.subTest(layout=layout, forced=force_rate, quantum=quantum):
-                    high = replace(sample, card=replace(sample.card, pcm=(192000, 2), pcm_endpoint="pcm1p"),
-                                   session=replace(sample.session, node_rate=192000, graph_clock=replace(
+                    high = replace(sample, card=replace(sample.card, pcm=(192000, 2), pcm_endpoint="pcm1p", pcm_format="S32_LE"),
+                                   session=replace(sample.session, node_rate=192000, node_format="S32LE", graph_clock=replace(
                                        clock, forced_rate=force_rate, forced_quantum=quantum)))
                     self.assertEqual("SBX" in audio.processing_choices(high), allowed)
         audio.CURRENT.get().enqueue.assert_not_called()
@@ -5168,7 +5196,7 @@ class ZxrObservationTest(unittest.TestCase):
         self.handle.set.assert_not_called()
 
     def test_mint_direct_acm_stays_on_pcm_zero(self):
-        self.configured()
+        self.historical_pcm0()
         self.mint_route(False)
         self.values.update({"Output Select": 2, "Direct Output": 0})
         s = self.observed()
@@ -5187,9 +5215,9 @@ class ZxrObservationTest(unittest.TestCase):
             params[field].append(params[field][0 if field == "Route" else -1])
             self.assertIsNone(self.observed().playback_target(), field)
         self.mint_route(True)
-        self.graph[-1]["metadata"][0]["value"]["name"] = "HDMI"
+        self.graph[3]["metadata"][0]["value"]["name"] = "HDMI"
         self.assertIsNone(self.observed().playback_target())
-        self.graph[-1]["metadata"][0]["value"]["name"] = "fixture-21"
+        self.graph[3]["metadata"][0]["value"]["name"] = "fixture-21"
         self.values["Speaker Config"] = 0
         self.assertTrue(audio.change_setting(s.playback_target(), setting="output", value="Enceintes",
                                              mint_expected=audio.mint_context(s))[1])
@@ -5416,7 +5444,7 @@ class ZxrObservationTest(unittest.TestCase):
         self.assertIsNone(writer.clock_owner)
 
     def test_six_processing_directions_at_rest_keep_alsa_port_and_clock(self):
-        self.configured()
+        self.historical_pcm0()
         self.control("Direct Output", mixer.TYPE_ENUMERATED, 1, items=("Headphones", "Speakers"))
         self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
         self.values["Output Select"] = 0
@@ -5430,7 +5458,7 @@ class ZxrObservationTest(unittest.TestCase):
         writer.write_clock.assert_not_called()
 
     def test_refused_direct_headphone_write_keeps_re_read_rca_and_reports_partial_result(self):
-        self.configured()
+        self.historical_pcm0()
         self.control("Direct Output", mixer.TYPE_ENUMERATED, 1, items=("Headphones", "Speakers"))
         self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
         self.values["Output Select"] = 0
@@ -5442,8 +5470,13 @@ class ZxrObservationTest(unittest.TestCase):
         self.assertEqual(after.card.requested_output, "Enceintes")
         self.assertEqual(writer.write_alsa_bound.call_count, 2)
 
-    def optical_fixture(self, exposed=True, default=False):
-        self.configured()
+    def optical_fixture(self, exposed=True, default=False, *, historical=False):
+        if historical:
+            self.historical_pcm0()
+            self.graph.append({"id": 180, "type": "PipeWire:Interface:Client",
+                               "info": {"props": {"application.process.binary": "wireplumber"}}})
+        else:
+            self.configured()
         self.mint_route(False)
         params = self.graph[0]["info"]["params"]
         combined = {"name": "output:stereo-fallback+output:optical_out+input:stereo-fallback", "index": 6}
@@ -5459,8 +5492,8 @@ class ZxrObservationTest(unittest.TestCase):
         node["info"]["state"] = "running"
         if exposed:
             params["Profile"] = [combined]
-            self.graph.append(node)
-        self.graph.append({"id": 80, "type": "Client", "info": {"props": {"application.process.binary": "wireplumber"}}})
+            self.graph.insert(4, node)
+        self.control("Optical Out Playback Switch", mixer.TYPE_BOOLEAN, True)
         self.default = self.graph[3]["metadata"][0]["value"]
         if default:
             self.default["name"] = "fixture-25"
@@ -5486,9 +5519,7 @@ class ZxrObservationTest(unittest.TestCase):
                 with self.subTest(default=name):
                     self.default["name"] = name
                     observed = self.observed()
-                    card = replace(observed.card, driver="0.14.1-zxr", module=audio.ae9.DRIVER,
-                                   module_srcversion="TESTSRCVERSION")
-                    snap = replace(observed, card=card, core_generation=3,
+                    snap = replace(observed, core_generation=3,
                                    clock_observation=(4, audio.rates.RatePlan(0, 0)))
                     if name == "fixture-25":
                         self.assertEqual(snap.session.default_output, "optique")
@@ -5554,7 +5585,7 @@ class ZxrObservationTest(unittest.TestCase):
 
     @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
     def test_combined_profile_offers_rca_direct_with_either_default(self):
-        self.optical_fixture(default=True)
+        self.optical_fixture(default=True, historical=True)
         app = Gtk.Application(application_id="org.openblaster.TestOpticalDirect", flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.assertTrue(app.register())
         window = Overview(app, True, (1360, 900))
@@ -6505,7 +6536,7 @@ class ZxrObservationTest(unittest.TestCase):
         self.assert_direct_to_sbx_after_pcm_restart(192000, quantum=128)
 
     def assert_direct_to_sbx_after_pcm_restart(self, rate, *, quantum=1024):
-        self.configured()
+        self.historical_pcm0()
         self.control("Direct Output", mixer.TYPE_ENUMERATED, 1, items=("Headphones", "Speakers"))
         self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
         self.values["Output Select"] = 2
@@ -6582,7 +6613,7 @@ class ZxrObservationTest(unittest.TestCase):
         self.assertNotIn("SBX", audio.processing_choices(self.observed()))
 
     def test_discord_headphone_route_can_switch_between_dsp_and_sbx_at_192_khz(self):
-        self.configure_discord_headphones()
+        self.configure_discord_headphones(historical=True)
         self.control(audio.SBX, mixer.TYPE_BOOLEAN, True)
         before = self.observed()
         target = before.playback_target()
@@ -6595,11 +6626,16 @@ class ZxrObservationTest(unittest.TestCase):
         self.assertEqual(after.card.pcm_started, before.card.pcm_started)
         audio.CURRENT.get().write_clock.assert_not_called()
 
-    def configure_discord_headphones(self):
-        self.configured()
+    def configure_discord_headphones(self, *, historical=False):
+        if historical:
+            self.historical_pcm0()
+        else:
+            self.configured()
         self.active_plex_192()
         self.values["Output Select"] = 0
-        self.graph[0]["info"]["params"]["Route"][0]["name"] = "creative-zxr-output;output-headphones"
+        params = self.graph[0]["info"]["params"]
+        for key in ("Route",) if historical else ("Route", "EnumRoute"):
+            params[key][0]["name"] = "creative-zxr-output;output-headphones"
         stream = next(obj for obj in self.graph if obj["id"] == 40)
         stream["info"]["props"]["application.name"] = "WEBRTC VoiceEngine"
         props = {"channelVolumes": [1., .5], "mute": False, "channelMap": ["FL", "FR"]}
@@ -6639,7 +6675,7 @@ class ZxrObservationTest(unittest.TestCase):
 
     @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
     def test_discord_slider_and_sbx_master_are_actionable_on_zxr_headphones(self):
-        self.configure_discord_headphones()
+        self.configure_discord_headphones(historical=True)
         self.control(audio.SBX, mixer.TYPE_BOOLEAN, True)
         app = Gtk.Application(application_id="org.openblaster.TestZxrDiscord", flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.assertTrue(app.register())
@@ -6690,7 +6726,7 @@ class ZxrObservationTest(unittest.TestCase):
         audio.CURRENT.get().write_clock.assert_not_called()
 
     def test_a_replacement_plex_stream_during_192_khz_recovery_requires_a_new_sbx_request(self):
-        self.configured()
+        self.historical_pcm0()
         self.control("Direct Output", mixer.TYPE_ENUMERATED, 1, items=("Headphones", "Speakers"))
         self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
         self.values["Output Select"] = 2
@@ -7272,7 +7308,7 @@ class ZxrObservationTest(unittest.TestCase):
 
     @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
     def test_gtk_offers_sbx_without_claiming_an_effective_mode_at_192_khz(self):
-        self.configured()
+        self.historical_pcm0()
         self.control(audio.SBX, mixer.TYPE_BOOLEAN, False)
         self.control("FX Surround Switch", mixer.TYPE_BOOLEAN, True)
         self.control("FX Surround Volume", mixer.TYPE_INTEGER, 50, maximum=100)
@@ -8290,13 +8326,7 @@ class ZxrObservationTest(unittest.TestCase):
                            "metadata": [{"subject": 0, "key": "clock." + key, "value": value}
                                         for key, value in (("force-rate", 0), ("force-quantum", 0),
                                                            ("quantum", 128), ("allowed-rates", "[ 48000 96000 ]"))]})
-        driver = self.root / "drivers" / boards.DRIVER
-        module = self.root / "sys/module/snd_hda_codec_creative_ae9"
-        module.mkdir(parents=True)
-        driver.mkdir(parents=True, exist_ok=True)
-        (driver / "module").symlink_to(module)
-        (module / "version").write_text("0.14.1-zxr")
-        (module / "srcversion").write_text("ABC")
+        self.zxr5_identity()
         writer = audio.CURRENT.get()
         writer.begin_observation.return_value = 7
         writer.clock_owner = None

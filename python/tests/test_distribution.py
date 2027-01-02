@@ -93,6 +93,36 @@ class UserInstallationTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(preference.stat().st_mode), 0o600)
         self.assertEqual(third_party.read_text(), "keep")
 
+    def test_desktop_executable_matches_gui_process_name(self):
+        from gi.repository import GioUnix
+
+        self.prefix = self.home / "local-1.0"
+        self.invoke("install.sh")
+        launcher = self.prefix / "bin/open-blaster"
+        desktop = self.prefix / "share/applications/org.openblaster.OpenBlaster.desktop"
+        info = GioUnix.DesktopAppInfo.new_from_filename(str(desktop))
+        self.assertEqual(info.get_executable(), str(launcher))
+        self.invoke("uninstall.sh")
+        self.assertFalse(desktop.exists())
+
+    def test_desktop_quotes_reserved_characters_even_without_spaces(self):
+        self.prefix = self.home / "user's&files"
+        self.invoke("install.sh")
+        launcher = self.prefix / "bin/open-blaster"
+        desktop = self.prefix / "share/applications/org.openblaster.OpenBlaster.desktop"
+        self.assertIn(f'Exec="{launcher}"', desktop.read_text().splitlines())
+        self.assertIn("Open Blaster", self.command(launcher, "--version").stdout)
+        self.invoke("uninstall.sh")
+
+    def test_unsafe_desktop_paths_are_rejected_before_install(self):
+        for component in ('bad"quote', "field%f", "$HOME", "bad\nline", "tick`", "back\\slash"):
+            with self.subTest(component=component):
+                self.prefix = self.home / component
+                result = self.invoke("install.sh", check=False)
+                self.assertIn("without shell or desktop field codes", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.prefix.exists())
+
     def test_installed_payload_matches_verified_stage(self):
         self.invoke("install.sh")
         stage = self.build / "stage/usr/lib/open-blaster"

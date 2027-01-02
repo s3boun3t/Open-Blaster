@@ -132,6 +132,24 @@ class MixerLifetimeTest(unittest.TestCase):
             self.assertEqual(error.exception.errno, errno.ESTALE)
             read.assert_called_once()
 
+    def test_kit_093_pcm_and_firmware(self):
+        from sbae9kit import KIT_VERSION
+        self.assertEqual(KIT_VERSION, "0.9.3")
+        stream = ae9.hw_params_fields("format: DSD_U32_BE\nchannels: 2\nrate: 88200 (88200/1)\n")
+        self.assertEqual(ae9.dsd_info(stream)["bit_clock"], ae9.DSD64_HZ)
+        self.assertIsNone(ae9.dsd_info(dict(stream, format="S32_LE")))
+        with TemporaryDirectory() as root:
+            path = Path(root, boards.OPT_IN_FILES["ae7"][0])
+            path.parent.mkdir(parents=True)
+            path.touch()
+            self.assertTrue(ae9.opted_in("ae7", root))
+            self.assertTrue(ae9.firmware_missing(root))
+            for name in ae9.FIRMWARE_FILES:
+                image = Path(root, ae9.FIRMWARE_DIRS[0], name)
+                image.parent.mkdir(parents=True, exist_ok=True)
+                image.touch()
+            self.assertFalse(ae9.firmware_missing(root))
+
     def test_driver_tool_names_and_reload_notice(self):
         for prefixes, expected in ((("ae-", "ae9-"), "ae-"), (("ae-",), "ae-"),
                                    (("ae9-",), "ae9-"), ((), "ae9-")):
@@ -147,7 +165,10 @@ class MixerLifetimeTest(unittest.TestCase):
                 self.assertEqual(ae9.status_command(key, which), command + " --status")
                 for state, (text, _, reboot) in boards.WAITING[key].items():
                     line = "sudo " + command if reboot else command + " --status"
-                    self.assertEqual(ae9.waiting_info(key, state, which), (text, line, reboot))
+                    if state == "firmware":
+                        line = f"sudo {expected}get-firmware {boards.FIRMWARE_INSTALLER}"
+                    with TemporaryDirectory() as root:
+                        self.assertEqual(ae9.waiting_info(key, state, which, root), (text, line, reboot))
         self.assertEqual(Path(ae9.reload_notice_path()).name, "ae9-reload")
         with self.assertRaises(ValueError):
             ae9.enable_command("ae9")

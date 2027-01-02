@@ -27,7 +27,8 @@ def send_prepared(ctl, element, *, card, admit):
 
 def state(generation=7, rate=48000, balance=(1., 1.), volume=100, processing="DSP"):
     card = audio.CardState(
-        "ae7", "AE-7", "AE7", "0000:01:00.0", "0.13.1", "Enceintes", processing, (rate, 2),
+        "ae7", "AE-7", "AE7", "0000:01:00.0", "0.15.2", "Enceintes", processing, (rate, 2),
+        module=audio.ae9.DRIVER,
         mixer_readable=True, master_writable=True, switch_writable=True, dsp_rates=(48000,), pcm_confirmed=True,
         settings={"direct": audio.Setting(False, (False, True), True),
                   "sbx_master": audio.Setting(False, (False, True), processing != "Direct", processing == "Direct")},
@@ -101,6 +102,52 @@ class Ae7FaderTest(unittest.TestCase):
 
 
 class AdmissionTest(unittest.TestCase):
+    def test_driver_checked_at_emission_for_each_model(self):
+        writer = AudioWriter()
+        emit = Mock()
+        for key in ("ae7", "ae9", "zxr", "ae5"):
+            versions = (None, "", "0.15.1", "0.15.2~rc1", "0.16.0-rc1", "0.14.1-zxr", "0.15.0-zxr5")
+            versions += ("0.15.2", "0.15.1-zxr2") if key == "zxr" else ("0.15.1-zxr1",)
+            for version in versions:
+                writer.card_identity = (key, key.upper(), 2, "0000:01:00.0", None, version, "SRC",
+                                        "1102:0010", "1102:0071", True)
+                with self.subTest(key=key, version=version), self.assertRaises(WriteRefused):
+                    writer.engage(emit)
+                if key == "ae9":
+                    with self.assertRaises(WriteRefused):
+                        writer.require_writable_card("acm_output")
+        emit.assert_not_called()
+
+    def test_qualified_card_replacement_cancels_pending_emission(self):
+        for model, version, device, subsystem in (("ae7", "0.15.2", "1102:0010", "1102:0081"),
+                                                   ("zxr", "0.15.1-zxr1", "1102:0012", "1102:0033")):
+            writer = AudioWriter()
+            writer.generation = writer.bound_generation = next(GENERATIONS)
+            identity = (model, model.upper(), 2, "0000:01:00.0", None, version, "SRC", device, subsystem, True)
+            writer.check_card_identity(identity)
+            emit = Mock()
+            writer.engage(emit)
+            writer.check_card_identity((*identity[:6], "NEW", *identity[7:]))
+            with self.assertRaises(WriteRefused):
+                writer.engage(emit)
+            writer.bound_generation = None
+            writer.check_card_identity((*identity[:-1], False))
+            with self.assertRaises(WriteRefused):
+                writer.engage(emit)
+            emit.assert_called_once_with()
+
+    def test_zxr_emission_requires_fork_and_board_identity(self):
+        writer = AudioWriter()
+        emit = Mock()
+        for source, device, subsystem in ((None, "1102:0012", "1102:0033"),
+                                          ("SRC", "1102:0010", "1102:0033"),
+                                          ("SRC", "1102:0012", "1102:0071")):
+            writer.card_identity = ("zxr", "ZxR", 2, "0000:01:00.0", None, "0.15.1-zxr1",
+                                    source, device, subsystem, True)
+            with self.assertRaises(WriteRefused):
+                writer.engage(emit)
+        emit.assert_not_called()
+
     def test_ae9_writer_rechecks_identity_under_lock(self):
         writer = AudioWriter()
         writer.lib = Mock()

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Qualify the declared shell and the native responsive layout."""
+from dataclasses import replace
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -7,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import audio
+from expected_text import localized
 from overview import Gdk, Gio, GLib, Gtk, Layout, Overview
 from ui import frame, layout, resources
 from test_widget_lifetime import settle
@@ -14,6 +16,70 @@ from test_widget_lifetime import settle
 
 @unittest.skipUnless(Gdk.Display.get_default(), "Affichage GTK requis")
 class UiFrameTest(unittest.TestCase):
+    def test_driver_status_tracks_model_version_and_readiness(self):
+        from test_rate_preferences import zxr
+        from test_session_defaults import native_sample
+
+        app = Gtk.Application(application_id="org.openblaster.TestDriverStatus",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(app.register())
+        window = Overview(app, True, (960, 780))
+        self.addCleanup(settle)
+        self.addCleanup(window.close)
+        for meter in (window.meter, window.playback_meter, window.optical_meter):
+            self.enterContext(patch.object(meter, "start"))
+        queue = self.enterContext(patch.object(window, "queue_request"))
+        window.present()
+        label = window.session_status
+        minimum = localized("Pilote Creative stable 0.15.2 ou ultérieur requis (série 0.x)",
+                            "Stable Creative driver 0.15.2 or newer required (0.x series)")
+        unknown = localized("Pilote Creative ou version non confirmés", "Creative driver or version unconfirmed")
+        fork = localized(
+            "Pilote ZxR 0.15.2-zxrN ou version compatible ultérieure · exception temporaire 0.15.1-zxr1",
+            "ZxR driver 0.15.2-zxrN or a newer compatible version · temporary exception 0.15.1-zxr1")
+
+        def display(sample, message):
+            window.render(sample)
+            window.render(replace(sample))
+            self.assertIs(window.session_status, label)
+            if message:
+                self.assertIsNone(window.ready_target)
+                self.assertFalse(window.scale.is_sensitive())
+                self.assertFalse(window.mute.is_sensitive())
+                self.assertEqual(label.get_opacity(), 1)
+                self.assertEqual(label.get_label(), message)
+            else:
+                self.assertIsNotNone(window.ready_target)
+                self.assertNotIn("0.15.", label.get_label())
+                self.assertNotEqual(label.get_label(), unknown)
+
+        for model in ("ae7", "ae9"):
+            base = native_sample(model)
+            for version in ("0.15.1", "0.15.1-zxr1", "0.15.2-rc1", "0.15.3+git", None, ""):
+                with self.subTest(model=model, version=version):
+                    display(replace(base, card=replace(base.card, driver=version)), minimum if version else unknown)
+            with self.subTest(model=model, module="ca0132"):
+                display(replace(base, card=replace(base.card, module="snd_hda_codec_ca0132")), unknown)
+            with self.subTest(model=model, version=base.card.driver):
+                display(base, None)
+
+        base = zxr()
+        for version in (None, "0.15.1-zxr2", "0.15.2", "0.15.2-zxr1-rc1"):
+            with self.subTest(model="zxr", version=version):
+                display(replace(base, card=replace(base.card, driver=version)), fork)
+        for version in ("0.15.1-zxr1", "0.15.2-zxr1", "0.15.10-zxr2"):
+            display(replace(base, card=replace(base.card, driver=version)), None)
+        display(replace(base, card=replace(base.card, zxr_dma_state="faulted")),
+                localized("Commandes ZxR indisponibles · pilote ou état DMA non confirmé",
+                          "ZxR controls unavailable · driver or DMA state unconfirmed"))
+        window.write_message = "Interruption"
+        window.sync_controls()
+        self.assertEqual(label.get_label(), "Interruption")
+        window.write_message = None
+        window.render(replace(base, simulated=True, card=replace(base.card, driver=None)))
+        self.assertEqual(label.get_label(), "Simulation")
+        queue.assert_not_called()
+
     def test_frame_resource_validates_with_builder_tool(self):
         bundle = resources.verify_lookup(frame.PATH)
         xml = bundle.lookup_data(frame.PATH, Gio.ResourceLookupFlags.NONE).get_data()

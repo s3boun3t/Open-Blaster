@@ -458,7 +458,8 @@ class ZxrTransitionTest(unittest.TestCase):
     def setUp(self):
         import os
         from tempfile import TemporaryDirectory
-        from test_rate_preferences import zxr
+        from test_rate_preferences import historical_zxr, zxr
+        historical_zxr(self)
         self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=self.enterContext(TemporaryDirectory())))
         from types import SimpleNamespace
         self.driver = SimpleNamespace(sample=zxr("Direct"), source_rate=48000, want_direct=True)

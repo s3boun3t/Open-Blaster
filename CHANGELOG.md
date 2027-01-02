@@ -6,6 +6,9 @@
 
 ### Unreleased
 
+- **SbAe9-Kit 0.9.3.** AE-7 and AE-9 now require a stable Creative 0.x driver from 0.15.2. ZxR requires a compatible numbered fork, with a temporary exception for `0.15.1-zxr1` on ZxR only. Unconfirmed versions block writes and automatic profiles.
+- **AE-7 optical output.** A confirmed PCM 4 output remains selectable during Direct PCM playback at 44.1 and 88.2 kHz. Native DSD still blocks selection. With driver 0.15.2, optical output may remain silent after DSD stops until the next PCM playback starts on PCM 0. Restarting PCM 4 alone does not clear the mute.
+
 - **Diagnostics.** View each application's confirmed output separately from the default output. Filter changes and unconfirmed links, and copy the report. An in-memory PipeWire event journal tracks graph changes between snapshots.
 - **ZxR.** Optional routing protection gives a matching stereo output up to 600 ms to appear before WirePlumber chooses a destination. It is off by default, requires confirmation and takes effect the next time WirePlumber starts. Explicit and saved destinations take precedence. The rule supports WirePlumber 0.5 from 0.5.13 and the 0.6 API. To update an earlier rule, turn the option off and back on.
 - **AE-7 and AE-9.** Speaker tests use the confirmed channel layout. Playback shows the optical format and rate when ALSA and PipeWire agree.
@@ -128,6 +131,9 @@ This version includes the changes from the unpublished alpha.2, as well as the s
 ## Français
 
 ### À paraître
+
+- **SbAe9-Kit 0.9.3.** Les AE-7 et AE-9 exigent désormais un pilote Creative stable de la série 0.x à partir de 0.15.2. La ZxR exige un fork numéroté compatible et bénéficie seule de l’exception temporaire `0.15.1-zxr1`. Une version non confirmée bloque les écritures et les profils automatiques.
+- **Sortie optique AE-7.** La sortie PCM 4 confirmée reste sélectionnable en lecture PCM Direct à 44,1 et 88,2 kHz. Le DSD natif bloque toujours sa sélection. Avec le pilote 0.15.2, la sortie optique peut rester muette après l’arrêt du DSD jusqu’au prochain démarrage d’une lecture PCM sur PCM 0. Relancer PCM 4 seul ne lève pas la sourdine.
 
 - **Diagnostic.** Consultez la sortie confirmée de chaque application séparément de la sortie par défaut. Filtrez les changements et les liaisons non confirmées, puis copiez le rapport. Un journal PipeWire en mémoire suit les changements du graphe entre deux relevés.
 - **ZxR.** La protection facultative du routage laisse jusqu’à 600 ms à la sortie stéréo attendue pour apparaître avant le choix de WirePlumber. Désactivée par défaut, elle demande une confirmation et prend effet au prochain démarrage de WirePlumber. Les destinations explicites et enregistrées restent prioritaires. La règle prend en charge WirePlumber 0.5 dès la version 0.5.13 et l’API 0.6. Pour mettre à jour une ancienne règle, décochez puis recochez l’option.

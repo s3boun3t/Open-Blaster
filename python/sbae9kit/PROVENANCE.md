@@ -1,6 +1,6 @@
 # Code repris de SbAe9-SBC
 
-Les quatre modules embarqués reposent sur le Kit 0.9.0.
+Les quatre modules embarqués reposent sur le Kit 0.9.3.
 Les sections antérieures conservent la provenance des versions historiques.
 
 À l’origine, `__init__.py` et `mixer.py` provenaient de la copie installée de
@@ -336,3 +336,36 @@ Base GPL-2.0-only [v0.9.0](https://github.com/3xHelix/SbAe9-Kit/commit/b2a9c5bad
 | boards.py | `5ebf8bf784ea57f93b79f0287a0c0d89f66892b48ce823b64624e35d3100901b` | `5ebf8bf784ea57f93b79f0287a0c0d89f66892b48ce823b64624e35d3100901b` |
 | ae9.py | `7d6b55f7c287e2ae3323de7469fc2c54cabb9abed887b08bf56463ec31f7d5aa` | `fb0188e58e88466ffab4d862b51c4b465f37d0027c90e25007c57441803200be` |
 | mixer.py | `bf26b7c14c57ad77b3409adbe92e752302eb1ec0fa16c0900c22a8823cfb64b6` | `00b653ce5b916a2a73aa421a747b8ec2dd25b2682fb3939f933747d52f5b89d7` |
+
+## 31 décembre 2026 · Kit 0.9.3
+
+Base GPL-2.0-only [SbAe9-Kit 0.9.3, révision a9071dc](https://github.com/3xHelix/SbAe9-Kit/commit/a9071dcf547a7b97fc11542ad2753bda80da41db).
+L’archive locale `Kit.tar.gz` porte cette révision et son SHA-256 est
+`03dcbc7ab86cf147c541d69058a2c4d940cf423e673b56087b76bab38c25297f`.
+Le manifeste de SBC 0.32.1 référence encore le Kit 0.9.1.
+
+Les fichiers `__init__.py` et `boards.py` sont identiques à l’amont.
+Le catalogue distingue désormais les micrologiciels manquants de la prise
+en charge désactivée. Le module `ae9.py` reprend les nouvelles fonctions
+de lecture du format PCM, du DSD et de détection des micrologiciels.
+Il conserve le filtrage local des cartes et des identifiants ALSA,
+l’analyse des versions et la distinction entre version omise et inconnue.
+Le module `mixer.py` garde les adaptations ALSA décrites plus haut,
+y compris la préparation et la vérification des écritures.
+Open Blaster conserve ses propres simulations et son filtre `kit_boards.py`
+qui exclut CA0132 et l’AE-5. Les utilitaires du Kit ne déclenchent
+aucune installation dans Open Blaster.
+
+La règle optique AE-7 suit `sbcommand/card.py` de SBC 0.32.1
+(`optical_holds_in_direct`) et la rubrique AE-7 du journal du pilote
+Creative 0.15.2. Le pilote lève la restriction en Direct PCM à 44,1 et
+88,2 kHz. Le DSD natif reste exclu. Les contrôles de version du pilote,
+d’identité et de routage restent locaux. L’exception `0.15.1-zxr1`
+est temporaire et strictement réservée à la ZxR.
+
+| Module | SHA-256 amont 0.9.3 | SHA-256 intégré |
+| --- | --- | --- |
+| `__init__.py` | `fb60ac939097db593adb9f805e30d95009ed19a05c4830d75c15690b8f30362a` | `fb60ac939097db593adb9f805e30d95009ed19a05c4830d75c15690b8f30362a` |
+| `boards.py` | `010029913bd48e39bc6e4581e1bf626e763badd1a37d365c0bcc3731b5822526` | `010029913bd48e39bc6e4581e1bf626e763badd1a37d365c0bcc3731b5822526` |
+| `ae9.py` | `fe4c547483de8f8144c6e1362846d24d5087488545faed0331ac94a23134babc` | `97d005ff2c9c5915882557941b465b29ad77184d9671ecfc21dd2d1101e977c6` |
+| `mixer.py` | `bf26b7c14c57ad77b3409adbe92e752302eb1ec0fa16c0900c22a8823cfb64b6` | `00b653ce5b916a2a73aa421a747b8ec2dd25b2682fb3939f933747d52f5b89d7` |

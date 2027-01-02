@@ -391,11 +391,12 @@ class PersistentConsentTest(unittest.TestCase):
     def test_auto_readback_follows_pcm_without_assuming_the_source_rate(self):
         view = self.view
         sample = self.sample
-        card = replace(sample.card, pcm=(96000, 2), pcm_endpoint="pcm0p", pcm_confirmed=True)
+        card = replace(sample.card, pcm=(96000, 2), pcm_endpoint="pcm0p", pcm_confirmed=True,
+                       pcm_started="1.2", pcm_format="S32_LE")
         session = sample.session
         stream = audio.PlaybackApplication("Plex", session.analog_sink, 44100, None,
                                            sink_nodes=(session.analog_node,), running=True)
-        session = replace(session, applications=(stream,), playback_active=True, node_rate=96000)
+        session = replace(session, applications=(stream,), playback_active=True, analog_pcm="0", node_rate=96000)
         playing = replace(sample, card=card, session=session)
         view.render(playing)
         view.render(replace(playing))

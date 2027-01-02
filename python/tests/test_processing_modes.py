@@ -363,7 +363,7 @@ class ProcessingModesTest(unittest.TestCase):
 
     def test_sbx_master_with_other_driver_and_direct_off(self):
         driver = Driver("DSP", 48000)
-        driver.sample = replace(driver.sample, card=replace(driver.sample.card, driver="0.14.0"))
+        driver.sample = replace(driver.sample, card=replace(driver.sample.card, driver="0.15.3"))
         after, error, _ = driver.change("SBX")
         self.assertIsNone(error)
         self.assertTrue(after.card.settings["sbx_master"].value)

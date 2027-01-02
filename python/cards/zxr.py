@@ -12,8 +12,7 @@ from .common import EQ_CONTROLS, EQ_GAINS, EQ_BAND_KEYS
 
 # Control names based on SbAe9-SBC 0.25.0, adapted for the ZxR.
 DRIVER_ALIAS = "sb_zxr"
-MINIMUM_SEPARATE_PCM_VERSION = (0, 15, 0, 5)
-MINIMUM_SEPARATE_PCM_DRIVER = "{}.{}.{}-zxr{}".format(*MINIMUM_SEPARATE_PCM_VERSION)
+MINIMUM_SEPARATE_PCM_DRIVER = common.ZXR_EXCEPTION
 OUTPUT_SELECT = "Output Select"
 DIRECT_OUTPUT = "Direct Output"
 LINE_MUTE = ("Rear RCA In Mute Switch", mixer.TYPE_BOOLEAN)
@@ -120,33 +119,31 @@ def integer_readback(key, control, value, *, stored):
 
 def separate_pcms(card):
     """Use the modern safety checks even for unqualified builds of this generation."""
-    match = re.match(r"(\d+)\.(\d+)\.", card.driver or "")
-    return bool(match and tuple(map(int, match.groups())) >= MINIMUM_SEPARATE_PCM_VERSION[:2])
+    version = card.driver
+    match = re.match(r"([0-9]+)\.([0-9]+)\.", version) if isinstance(version, str) and len(version) <= 64 else None
+    return bool(match and tuple(map(int, match.groups())) >= (0, 15))
 
 
 def meets_minimum_driver(card):
-    # The ZxR build number only orders builds of the same upstream release.
-    return common.driver_version(card.driver) >= MINIMUM_SEPARATE_PCM_VERSION
+    return card.key == "zxr" and common.driver_supported(card.key, card.driver)
+
+
+def matches_hardware(pci, srcversion, pci_id, subsystem_id):
+    return bool(pci and srcversion and pci_id == "1102:0012" and subsystem_id in ("1102:0033", "1102:0010"))
 
 
 def driver_ready(card):
-    if not separate_pcms(card):
-        return True
     answering = card.settings.get("card_answering")
     return bool(meets_minimum_driver(card)
                 and card.module == "snd_hda_codec_creative_ae9"
-                and card.module_srcversion and card.pci and card.pci_id == "1102:0012"
-                and card.subsystem_id in ("1102:0033", "1102:0010")
+                and matches_hardware(card.pci, card.module_srcversion, card.pci_id, card.subsystem_id)
                 and card.zxr_dma_state == "active" and card.zxr_dma_quiesce
                 and answering and answering.value is True and not answering.writable
                 and not answering.inactive)
 
 
 def zxr_rate_driver(card):
-    return (card and card.key == "zxr" and card.module == "snd_hda_codec_creative_ae9"
-            and (card.driver == "0.14.1-zxr" or separate_pcms(card)) and card.module_srcversion
-            and driver_ready(card)
-            and card.pci_id == "1102:0012" and card.subsystem_id in ("1102:0033", "1102:0010"))
+    return bool(card and driver_ready(card))
 
 
 def zxr_processed_output(card):

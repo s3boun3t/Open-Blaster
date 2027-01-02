@@ -11,7 +11,7 @@ import shutil
 import signal
 import sys
 import time
-from threading import Event
+from threading import Event, current_thread
 
 from launcher import APP_VERSION
 
@@ -55,7 +55,7 @@ from PIL import Image
 import audio
 from pipewire_native import require_pipewire
 from commands import CommandController, LIVE_SETTINGS, command_state, drain_worker
-from cards import ae9 as ae9_card
+from cards import ae9 as ae9_card, common
 import help_text
 from i18n import gettext_text as tr, ngettext_text as _n, pgettext_text as _p
 import rate_preferences as rates
@@ -86,6 +86,7 @@ from ui.layout import Layout, NAV_COMPACT_BELOW, NAV_COMPACT_WIDTH
 
 
 LOG = logging.getLogger("open_blaster")
+MINIMUM_DRIVER_TEXT = ".".join(map(str, common.MINIMUM_DRIVER))
 H = Gtk.Orientation.HORIZONTAL
 V = Gtk.Orientation.VERTICAL
 PATH_OUTPUTS = {"analog": "analogique", "optical": "optique"}
@@ -962,10 +963,15 @@ class Overview(Gtk.ApplicationWindow):
             status = tr("Switching…") if self.switching else tr("Verifying the setting…")
         elif snapshot.simulated:
             status = "Simulation"
+        elif card and card.key in ("ae7", "ae9") and (card.module != audio.ae9.DRIVER or not card.driver):
+            status = tr("Creative driver or version unconfirmed")
+        elif card and card.key in ("ae7", "ae9") and not common.driver_supported(card.key, card.driver):
+            status = tr("Stable Creative driver {minimum} or newer required (0.x series)").format(
+                minimum=MINIMUM_DRIVER_TEXT)
         elif card and card.key == "zxr" and not audio.zxr_card.driver_ready(card):
             if not audio.zxr_card.meets_minimum_driver(card):
-                status = tr("ZxR driver required · {version} or newer").format(
-                    version=audio.zxr_card.MINIMUM_SEPARATE_PCM_DRIVER)
+                status = tr("ZxR driver {minimum} or a newer compatible version · temporary exception {exception}").format(
+                    minimum=f"{MINIMUM_DRIVER_TEXT}-zxrN", exception=common.ZXR_EXCEPTION)
             else:
                 status = tr("ZxR controls unavailable · driver or DMA state unconfirmed")
         elif direct:
@@ -4841,6 +4847,8 @@ def main():
     except RuntimeError as error:
         print(error, file=sys.stderr)
         return 1
+    # Python 3.14 also sets the Linux process name when renaming the main thread.
+    current_thread().name = "open-blaster"
     app = Gtk.Application(application_id="org.openblaster.OpenBlaster.Sound" if args.sound else "org.openblaster.OpenBlaster",
                           flags=Gio.ApplicationFlags.DEFAULT_FLAGS if args.sound and not args.demo
                           else Gio.ApplicationFlags.NON_UNIQUE)

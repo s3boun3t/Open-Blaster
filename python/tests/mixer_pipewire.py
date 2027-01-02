@@ -502,7 +502,7 @@ def check_optical(writer, generation, hub, pinned):
         ae9 = AudioWriter()
         stack.callback(ae9.close)
         serial = ae9.begin_observation(env)
-        ae9.check_card_identity(("ae9", "AE9", 2, "fixture", None, "0.15.1", None, "1102:0010", "1102:0071"))
+        ae9.check_card_identity(("ae9", "AE9", 2, "fixture", None, "0.15.2", None, "1102:0010", "1102:0071", True))
         for transport, epoch, scope in ((writer, generation, None), (ae9, serial, "sink")):
             for old, new in (names, names[::-1]):
                 dest = nodes[new]

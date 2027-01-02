@@ -2,6 +2,7 @@
 """Inventory policy around the direct PipeWire reader, without any server."""
 import errno
 import fcntl
+import json
 import os
 from pathlib import Path
 import socket
@@ -64,6 +65,17 @@ class FreshTest(unittest.TestCase):
             self.assertEqual(audio.fresh_objects(), [{"id": 2}])
         direct.assert_not_called()
         self.assertEqual(cli.call_count, 2)
+
+    def test_pw_dump_omits_only_null_properties(self):
+        self.writer.connection = None
+        row = node(1, None)
+        row["info"]["props"].update({"media.class": None, "index": 0, "enabled": False, "label": ""})
+        row["info"]["params"] = {"Route": [{"props": {"mute": None}}]}
+        with patch.object(audio, "command", return_value=json.dumps([row])):
+            info = audio.fresh_objects()[0]["info"]
+        self.assertEqual(audio.Node(1, info["props"], info).name, "")
+        self.assertEqual(info["props"], {"index": 0, "enabled": False, "label": ""})
+        self.assertEqual(info["params"], row["info"]["params"])
 
     def test_writer_bound_to_an_old_socket_cannot_select_native_reader(self):
         self.writer.identity = (1, 3)
@@ -172,6 +184,66 @@ class MonitorTest(unittest.TestCase):
     def names(self, now):
         rows = self.monitor.poll(self.environment, now)
         return None if rows is None else {row["id"]: row["info"]["props"]["node.name"] for row in rows}
+
+    def dump_pipe(self):
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, write_end)
+        process = Mock(stdout=os.fdopen(read_end, "rb"), poll=Mock(return_value=None))
+        self.addCleanup(process.stdout.close)
+        self.monitor.refused = True
+        self.enterContext(patch("audio_observer.subprocess.Popen", return_value=process))
+        return write_end
+
+    def test_pw_dump_separator_across_polls_and_legacy_batches(self):
+        fd = self.dump_pipe()
+        first = json.dumps([node(1, "old")], indent=2).encode() + b"\n"
+        second = json.dumps([node(2, "a,b")], indent=2).encode() + b"\n"
+        os.write(fd, first + b",")
+        self.assertIsNone(self.names(1))
+        os.write(fd, b"\n" + second[:-2])
+        self.assertIsNone(self.names(2))
+        os.write(fd, second[-2:] + b',\n[\n{"id": 1, "info": null}\n]\n')
+        self.assertEqual(self.names(3), {2: "a,b"})
+        os.write(fd, first + second)
+        self.assertEqual(self.names(4), {1: "old", 2: "a,b"})
+
+    def test_pw_dump_invalid_separator_renews_inventory(self):
+        batch = b"[\n]\n"
+        invalid = (b",\n", batch + b",\n,\n", batch + b",", batch + b"bad\n")
+        for now, prefix in enumerate(invalid, 1):
+            with self.subTest(prefix=prefix):
+                fd = self.dump_pipe()
+                os.write(fd, prefix + batch)
+                self.assertIsNone(self.names(now))
+                self.assertIsNone(self.monitor.process)
+                self.assertIsNone(self.monitor.objects)
+                self.assertGreater(self.monitor.retry, now)
+        os.write(self.dump_pipe(), batch)
+        self.assertEqual(self.names(len(invalid) + 1), {})
+
+    def test_pw_dump_fragmented_record_stays_bounded(self):
+        fd = self.dump_pipe()
+        with patch("audio_observer.GRAPH_LIMIT", 16):
+            os.write(fd, b"[\n]\n,\n[\n")
+            self.assertIsNone(self.names(1))
+            self.assertIsNotNone(self.monitor.process)
+            os.write(fd, b" " * 13)
+            self.assertIsNone(self.names(2))
+            self.assertIsNone(self.monitor.process)
+            self.assertIsNone(self.monitor.objects)
+
+    def test_pw_dump_null_properties_and_metadata_deletion(self):
+        fd = self.dump_pipe()
+        meta = {"id": 2, "type": "Metadata", "props": {"metadata.name": "default", "label": None},
+                "metadata": [{"subject": 0, "key": "default.audio.sink", "value": {"name": "sink"}}]}
+        os.write(fd, json.dumps([node(1, None), meta], indent=2).encode() + b"\n")
+        row, defaults = self.monitor.poll(self.environment, 1)
+        self.assertEqual(row["info"]["props"], {})
+        self.assertEqual(defaults["props"], {"metadata.name": "default"})
+        meta["metadata"][0]["value"] = None
+        os.write(fd, b",\n" + json.dumps([meta], indent=2).encode() + b"\n")
+        self.assertIsNone(self.monitor.poll(self.environment, 2))
+        self.assertIsNone(self.monitor.objects)
 
     def test_views_merge_by_live_id(self):
         reader = Reader(([node(1, "a"), node(2, "b")], [1, 2]), None,

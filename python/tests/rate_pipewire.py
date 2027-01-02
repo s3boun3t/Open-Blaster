@@ -73,8 +73,14 @@ def verify_zxr_persistence():
                     assert target.generation != previous.generation
                     refuse(lambda: writer.read_clock(previous))
                 previous = target
-                base = zxr("Direct", generation=target.generation)
-                route = replace(target.route, name=base.session.playback_route.name)
+                # On split PCM drivers, 192 kHz on PCM 0 requires stereo speakers.
+                base = zxr(generation=target.generation)
+                speakers = audio.Setting("2.0", ("2.0", "2.1", "5.1"), True)
+                base = replace(base, card=replace(base.card, settings=dict(base.card.settings, speakers=speakers)))
+                route = replace(target.route, name=base.session.playback_route.name,
+                                profile_name=base.session.playback_route.profile_name)
+                base = replace(base, session=replace(base.session, analog_node=route.node_id,
+                               zxr_device=(route.device_id, route.device_serial, route.profile)))
                 key = audio.rate_card_key(base.card)
 
                 def observe():
@@ -118,7 +124,9 @@ def verify_zxr_persistence():
                         start = observe()
                         choice = rates.Preference(0 if quantum == 512 else 192000, quantum, True)
                         consent = audio.rate_consent(start, choice)
-                        assert consent.replace_forcing and consent.plan == RatePlan(choice.rate, quantum)
+                        # Auto on DSP selects the highest compatible processing rate.
+                        expected_rate = choice.rate or 96000
+                        assert consent.replace_forcing and consent.plan == RatePlan(expected_rate, quantum), consent
                         with patch.object(audio, "observe", side_effect=observe):
                             refused, _ = writer.run(audio.change_playback_rate, start.playback_target(),
                                                     choice, approved_plan=consent)

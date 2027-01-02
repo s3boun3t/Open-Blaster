@@ -5,14 +5,25 @@ import re
 from sbae9kit import ae9, mixer
 
 
+MINIMUM_DRIVER = (0, 15, 2)
+ZXR_EXCEPTION = "0.15.1-zxr1"
+
+
 def driver_version(version):
-    """Recognize stable Creative releases and their ZxR revisions."""
+    """Recognize stable Creative releases and numbered ZxR revisions."""
     if not isinstance(version, str) or len(version) > 64:
         return ()
-    match = re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-zxr([0-9]*))?", version)
+    match = re.fullmatch(r"0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-zxr([1-9][0-9]*))?", version)
     if not match:
         return ()
     return (*ae9.version_tuple(version), int(match[1] or 0))
+
+
+def driver_supported(model, version):
+    release = driver_version(version)
+    if model == "zxr":
+        return version == ZXR_EXCEPTION or (release >= MINIMUM_DRIVER and release[-1] > 0)
+    return model in ("ae7", "ae9") and release >= MINIMUM_DRIVER and release[-1] == 0
 
 
 # Control names and wpctl volume convention from SbAe9-SBC 0.25.0.

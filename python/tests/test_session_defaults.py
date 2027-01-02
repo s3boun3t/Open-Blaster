@@ -71,7 +71,7 @@ def native_sample(model="ae7", count=2, *, phones=False, digital=False, basic=Fa
                     speakers=audio.Setting("2.0" if count == 2 else "5.1", ("2.0", "5.1"), True),
                     optical=audio.Setting(True, (False, True), True),
                     mirror=audio.Setting(False, (False, True), True))
-    state = replace(sample.card, module=audio.ae9.DRIVER, driver="0.15.1", settings=controls,
+    state = replace(sample.card, module=audio.ae9.DRIVER, driver="0.15.2", settings=controls,
                     output=output, requested_output=output, ae9_port_writable=True, pcm_confirmed=True,
                     pcm=None, optical_pcm=(None, None), ae9_optical_pcm_audio=True)
     if model == "ae9":
@@ -296,16 +296,28 @@ class NativeOutputsTest(unittest.TestCase):
                 self.assertTrue(audio.change_default(path, destination="optique",
                                                      context=audio.optical_context(sample))[1])
             self.writer.enqueue.assert_not_called()
-        sample = native_sample()
-        for rate in (44100, 88200):
-            direct = replace(sample.card, processing="Direct", pcm=(rate, 2))
-            self.assertIsNone(audio.optical_destination(replace(sample, card=direct)))
+
+    def test_ae7_direct_keeps_independent_pcm4_except_dsd_or_unknown_format(self):
+        for optical in (None, 48000):
+            sample = native_sample(rate=optical)
+            controls = dict(sample.card.settings, direct=audio.Setting(True, (False, True), True))
+            for rate in (44100, 88200):
+                direct = replace(sample.card, processing="Direct", pcm=(rate, 2), pcm_format="S32_LE",
+                                 settings=controls)
+                snap = replace(sample, card=direct)
+                self.assertEqual(audio.optical_destination(snap), "optique")
+                if optical:
+                    self.assertEqual(audio.optical_playback_pcm(snap), ((48000, 2), "S32_LE"))
+                for fmt in ("DSD_U32_BE", "DSD_U8", "unknown", None):
+                    invalid = replace(snap, card=replace(direct, pcm_format=fmt))
+                    self.assertIsNone(audio.optical_destination(invalid))
+                    self.assertIsNone(audio.optical_playback_pcm(invalid))
 
     def test_ae9_default_scope_excludes_route_gain_and_legacy_driver(self):
         writer = AudioWriter()
         writer.lib = MagicMock()
         writer.lib.ob_pw_watch_route.return_value = 0
-        writer.card_identity = ("ae9", "AE9", 2, "0000:01:00.0", None, "0.15.1", None, "1102:0010", "1102:0071")
+        writer.card_identity = ("ae9", "AE9", 2, "0000:01:00.0", None, "0.15.2", None, "1102:0010", "1102:0071", True)
         writer.require_writable_card("sink")
         writer.ae9_scope = "sink"
         writer.watch_route(1, audio.Operation.SET_DEFAULT)
@@ -391,7 +403,7 @@ class DefaultMetadataTest(unittest.TestCase):
         sample = ae7(mode="DSP", channels=6)
         settings = dict(sample.card.settings, speakers=audio.Setting("5.1", ("5.1",), True),
                         mirror=audio.Setting(False, (False, True), True))
-        state = replace(sample.card, driver="0.15.1", module=audio.ae9.DRIVER, pcm=None, pcm_released=True,
+        state = replace(sample.card, driver="0.15.2", module=audio.ae9.DRIVER, pcm=None, pcm_released=True,
                         master_raw=144, master_enabled=True, settings=settings)
         idle = replace(sample, card=state, session=session)
         self.assertEqual(audio.testable_channels(idle), layout)
@@ -517,14 +529,18 @@ class DefaultMetadataTest(unittest.TestCase):
             self.assertIsNone(observed.playback_target())
 
     def test_rate_compatibility_requires_known_driver(self):
-        for version in (None, "", "0.14.1junk", "0.14", "0.14.1~rc1", "0.14.1-other", "1.0.0", "0.12.9"):
+        pref = Preference(96000, restore_at_start=True)
+        for version in (None, "", "0.14.1junk", "0.14", "0.14.1~rc1", "0.14.1-other", "1.0.0", "0.12.9",
+                        "0.13.1", "0.14.1-zxr", "0.15.0", "0.15.1", "0.15.1-zxr1", "0.15.2-rc1",
+                        "0.15.3~rc2", "0.15.2+git", "0.15.3-zxr1", "0.15.2.1", "0.15.2\n"):
             with self.subTest(version=version):
                 sample = replace(snapshot, card=replace(snapshot.card, driver=version))
-                self.assertIsNone(audio.playback_rate_plan(sample, Preference(96000)))
-        for version in ("0.13.1", "0.14.0", "0.14.0-zxr", "0.14.1", "0.14.1-zxr",
-                        "0.15.1", "0.15.1-zxr1", "0.15.2"):
+                self.assertIsNone(sample.playback_target())
+                self.assertIsNone(audio.playback_rate_plan(sample, pref))
+                self.assertIsNone(audio.startup_rate_plan(sample, pref))
+        for version in ("0.15.2", "0.15.10", "0.16.0"):
             sample = replace(snapshot, card=replace(snapshot.card, driver=version))
-            self.assertIsNotNone(audio.playback_rate_plan(sample, Preference(96000)))
+            self.assertIsNotNone(audio.startup_rate_plan(sample, pref))
         with patch.object(audio.ae9, "module_version", return_value="0.14.1"):
             self.assertFalse(audio.ae9.driver_at_least(0, 14, 1, version=None))
             self.assertTrue(audio.ae9.driver_at_least(0, 14, 1))

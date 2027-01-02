@@ -9,17 +9,24 @@ from audio_writer import AudioWriter, WriteRefused
 from overview import displayed_playback_applications
 
 
+def historical_ae9(test, snap):
+    """Exercise the old two-port contract in isolation, never the real writer."""
+    test.enterContext(patch.object(audio.ae9_card, "controls_supported",
+                                   side_effect=lambda version: version == "0.14.1-zxr"))
+    return replace(snap, card=replace(snap.card, driver="0.14.1-zxr"))
+
+
 def ae9_sample():
     demo = audio.demo()
     route = audio.PlaybackRoute(
-        21, 121, "creative-ae9-speakers", 1, "Enceintes", True, True,
+        21, 121, "analog-output", 1, "Enceintes", True, True,
         device_id=20, device_serial=120, profile_device=0, active_index=2,
         profile_confirmed=True, profile_name="output:analog-stereo+input:analog-stereo",
     )
     settings = dict(demo.card.settings, output=audio.Setting("Speakers", ("Speakers", "Headphones"), False),
                     master_volume=audio.Setting(218, tuple(range(255)), False),
                     master_switch=audio.Setting(True, (False, True), False))
-    card = replace(demo.card, driver="0.14.1-zxr", output="Enceintes", requested_output="Enceintes", settings=settings,
+    card = replace(demo.card, driver="0.15.2", output="Enceintes", requested_output="Enceintes", settings=settings,
                    pcm=None, pcm_format=None, ae9_running_pcms=frozenset(), ae9_model_confirmed=True,
                    master_writable=True, switch_writable=True)
     target = audio.StreamTarget(30, 130, 121, 7, "ae9", route)
@@ -206,7 +213,7 @@ class Ae9MasterTest(TestCase):
 
     def test_terminal_scope_closes_on_second_send_or_invalidation(self):
         writer = AudioWriter()
-        writer.card_identity = ("ae9", "AE9", 1, self.before.card.pci, None, "0.14.1-zxr", None, "1102:0010", "1102:0071")
+        writer.card_identity = ("ae9", "AE9", 1, self.before.card.pci, None, "0.15.2", None, "1102:0010", "1102:0071", True)
         writer.lib = MagicMock()
         writer.lib.ob_pw_check.return_value = writer.lib.ob_pw_bind.return_value = 0
         writer.connection = 1

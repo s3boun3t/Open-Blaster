@@ -132,7 +132,11 @@ def planned_files(payload, launcher, app):
     desktop, mode = payload[Path("usr/share") / DESKTOP]
     if desktop.count(b"Exec=open-blaster\n") != 1:
         raise ValueError("Unexpected desktop launcher")
-    files["desktop"] = desktop.replace(b"Exec=open-blaster\n", f'Exec="{launcher}"\n'.encode()), mode
+    # GIO keeps the quotes in get_executable(), breaking program-name matching.
+    executable = str(launcher)
+    if not re.fullmatch(r"[a-zA-Z0-9_./+-]+", executable):
+        executable = f'"{executable}"'
+    files["desktop"] = desktop.replace(b"Exec=open-blaster\n", f"Exec={executable}\n".encode()), mode
     files["icon"] = payload[Path("usr/share") / ICON]
     return files
 

@@ -196,20 +196,21 @@ class PlaybackPageTest(unittest.TestCase):
                     finish(dialog.return_value, Mock())
                     queue.assert_not_called()
 
-    def test_native_direct_silence_and_external_default(self):
+    def test_native_direct_pcm_and_dsd_optical_availability(self):
         from test_session_defaults import native_sample
 
         w = self.window
         base = native_sample()
-        direct = replace(base, card=replace(base.card, processing="Direct", pcm=(44100, 2),
+        direct = replace(base, card=replace(base.card, processing="Direct", pcm=(44100, 2), pcm_format="S32_LE",
                          settings=dict(base.card.settings, direct=audio.Setting(True, (False, True), True))))
         with patch.object(w, "queue_request") as queue:
             w.render(direct)
             w.show_page("playback")
             w.render(replace(direct))
             button = w.path_buttons["optical"]
-            self.assertFalse(button.is_sensitive())
-            self.assertIn("Direct", button.get_tooltip_text())
+            self.assertTrue(button.is_sensitive())
+            w.render(replace(direct, card=replace(direct.card, pcm=(88200, 2), pcm_format="DSD_U32_BE")))
+            self.assertFalse(w.path_buttons["optical"].is_sensitive())
             digital = native_sample(digital=True)
             app = audio.PlaybackApplication("Pinned", "Analog", 48000, None, running=True, sink_nodes=(21,))
             w.render(replace(digital, session=replace(digital.session, playback_active=True, applications=(app,))))
@@ -499,7 +500,7 @@ class PlaybackPageTest(unittest.TestCase):
                           node_rate=44100, node_format="S32LE")
         settings = dict(sample.card.settings, speakers=audio.Setting("5.1", ("5.1",), True),
                         mirror=audio.Setting(False, (False, True), True))
-        card = replace(sample.card, driver="0.15.1", module=audio.ae9.DRIVER, pcm=(44100, 6),
+        card = replace(sample.card, driver="0.15.2", module=audio.ae9.DRIVER, pcm=(44100, 6),
                        pcm_endpoint="pcm0p", pcm_started="12.30", pcm_format="S32_LE",
                        master_raw=180, master_enabled=True, settings=settings)
         snap = replace(sample, card=card, session=session)

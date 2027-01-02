@@ -37,6 +37,7 @@ class DemoSnapshotTest(unittest.TestCase):
             with self.subTest(model=key):
                 snapshot = audio.demo(key)
                 self.assertEqual(snapshot.card.key, key)
+                self.assertEqual(snapshot.card.driver, "0.15.1-zxr1" if key == "zxr" else "0.15.2")
                 self.assertIsNone(snapshot.playback_target())
                 self.assertIsNone(snapshot.capture_target("mic"))
                 self.assertIsNone(audio.optical_target(snapshot))

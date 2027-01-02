@@ -22,6 +22,8 @@ from .boards import (  # noqa: F401
     ae7_waiting, ca0132_identify, card_id, card_models, current, detect_cards, driver_tool,
     enable_command, find_card, find_cards, identify, our_card_numbers, refresh, status_command,
     tool_name, waiting, waiting_info,
+    FIRMWARE_COMMAND, FIRMWARE_DIRS, FIRMWARE_FILES, OPT_IN_FILES, firmware_command,
+    firmware_missing, old_firmware, opted_in,
 )
 
 
@@ -254,6 +256,57 @@ def pcm_open_at(pcm="pcm0p", card_id=None):
     pcm1c optical in, pcm2c What U Hear. None when it's closed. `card_id`:
     the detected card by default."""
     return parse_hw_params(_read(boards.proc_path(card_id or boards.card_id(), pcm, "sub0", "hw_params")))
+
+
+# The open PCM's sample format and native DSD (kit 0.9.1; SBC and AudioMon each
+# had their own). Over ALSA a DSD frame carries 8, 16 or 32 one-bit samples
+# per channel, so the DSD bit clock is the PCM's "rate" times that (DSD_U32_BE
+# at 88200 = DSD64, 2.8224 MHz).
+DSD_BITS = {"DSD_U8": 8, "DSD_U16_LE": 16, "DSD_U16_BE": 16, "DSD_U32_LE": 32, "DSD_U32_BE": 32}
+DSD64_HZ = 2822400
+
+
+def hw_params_fields(text):
+    """A /proc hw_params text as {"format": "S32_LE", "channels": "2",
+    "rate": "48000", "period_size": ..., ...} (strings, as written), or None
+    while the PCM is closed."""
+    fields = dict(re.findall(r"^(\w+):\s*(\S+)", text or "", re.M))
+    return fields if "format" in fields else None
+
+
+def pcm_stream(pcm="pcm0p", card_id=None):
+    """hw_params_fields() of an open PCM (pcm0p playback, pcm0c, pcm1c,
+    pcm2c, pcm4p optical out), or None while it's closed or the card is
+    gone. `card_id`: the detected card by default."""
+    return hw_params_fields(_read(boards.proc_path(card_id or boards.card_id(), pcm, "sub0",
+                                                   "hw_params")))
+
+
+def pcm_format(pcm="pcm0p", card_id=None):
+    """The open PCM's sample format ("S32_LE", "DSD_U32_BE"), or None while it's closed."""
+    return (pcm_stream(pcm, card_id) or {}).get("format")
+
+
+def dsd_info(fields):
+    """A native DSD stream from hw_params_fields() / pcm_stream(), as
+    {"format", "rate", "channels", "bit_clock", "name"} ("DSD64", "DSD128";
+    "DSD" for an odd clock), or None for PCM or a closed PCM."""
+    fields = fields or {}
+    bits = DSD_BITS.get(str(fields.get("format", "")).upper())
+    try:
+        rate = int(fields.get("rate", ""))
+    except ValueError:
+        rate = None
+    if not bits or not rate:
+        return None
+    clock = rate * bits
+    n, odd = divmod(clock, 44100)
+    try:
+        channels = int(fields.get("channels", 2))
+    except ValueError:
+        channels = 2
+    return {"format": fields["format"], "rate": rate, "channels": channels, "bit_clock": clock,
+            "name": f"DSD{n}" if not odd and n >= 32 else "DSD"}
 
 
 def card_present(card_id=None):

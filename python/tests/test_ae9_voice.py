@@ -7,7 +7,7 @@ from unittest.mock import patch, MagicMock
 import audio
 from cards import ae9
 from test_ae9_capture import sample
-from test_ae9_master import master_state
+from test_ae9_master import master_state, historical_ae9
 
 
 def with_voice(snap, **values):
@@ -17,9 +17,12 @@ def with_voice(snap, **values):
     return replace(snap, card=replace(snap.card, capture_settings=settings))
 
 
-def headphones():
+def headphones(test=None):
     snap = master_state(sample(), 9)
-    route = replace(snap.session.ae9_analog_route, output="Casque", name="creative-ae9-headphones")
+    if test:
+        snap = historical_ae9(test, snap)
+    route = replace(snap.session.ae9_analog_route, output="Casque",
+                    name="creative-ae9-headphones" if test else "analog-output")
     settings = dict(snap.card.settings, line_virtual=audio.Setting(False, (False, True), True),
                     direct=audio.Setting(False, (False, True), True))
     capture = dict(snap.card.capture_settings, phantom=audio.Setting(False, (False, True), False),
@@ -55,8 +58,14 @@ class CrystalVoiceTest(TestCase):
         self.assertTrue(audio.ae9_capture_allowed(off, off.capture_target("mic"), "voice", True))
         self.assertNotEqual(audio.ae9_voice_basis(active), audio.ae9_voice_basis(off))
 
-    def test_monitor_requires_explicit_session_and_headphones(self):
+    def test_new_driver_does_not_inherit_historical_listen_permission(self):
         snap = headphones()
+        self.assertIsNotNone(snap.playback_target())
+        self.assertIsNone(audio.ae9_listen_basis(snap))
+        self.assertFalse(audio.ae9_listen_modes(snap))
+
+    def test_monitor_requires_explicit_session_and_headphones(self):
+        snap = headphones(self)
         self.assertTrue(audio.ae9_listen_basis(snap))
         self.assertEqual(audio.ae9_listen_modes(snap), ("hardware", "software"))
         self.assertFalse(audio.ae9_capture_allowed(snap, snap.capture_target("mic"), "monitor", True))
@@ -68,7 +77,7 @@ class CrystalVoiceTest(TestCase):
             self.assertFalse(audio.ae9_listen_modes(invalid))
 
     def test_direct_and_cancelled_session(self):
-        snap = headphones()
+        snap = headphones(self)
         settings = dict(snap.card.settings, direct=audio.Setting(True, (False, True), True))
         direct = replace(snap, card=replace(snap.card, settings=settings))
         self.assertEqual(audio.ae9_listen_modes(direct), ("software",))
@@ -86,7 +95,7 @@ class CrystalVoiceTest(TestCase):
             audio.CURRENT.reset(token)
 
     def test_feedback_graph(self):
-        snap = headphones()
+        snap = headphones(self)
         mic = snap.capture_target("mic").node_id
         from types import SimpleNamespace
         record = SimpleNamespace(id=50, props={"client.id": 12, "media.class":"Stream/Input/Audio"})
@@ -104,7 +113,7 @@ class CrystalVoiceTest(TestCase):
         self.addCleanup(win.close)
         for meter in (win.meter, win.playback_meter, win.optical_meter):
             self.enterContext(patch.object(meter, "start"))
-        snap = with_voice(headphones(), voice=True, echo=True)
+        snap = with_voice(headphones(self), voice=True, echo=True)
         win.render(snap)
         win.render(replace(snap))
         win.show_page("recording")
@@ -164,7 +173,7 @@ class CrystalVoiceTest(TestCase):
             audio.CURRENT.reset(token)
 
     def test_hardware_session_stops_only_its_own_activation(self):
-        first = headphones()
+        first = headphones(self)
         target = first.capture_target("mic")
         active = with_voice(first, monitor=True)
         writer = MagicMock()
@@ -196,7 +205,7 @@ class CrystalVoiceTest(TestCase):
                     mixer.return_value.close.assert_called_once()
 
     def test_software_listening_releases_both_clients_on_link_loss(self):
-        first = headphones()
+        first = headphones(self)
         ready = replace(first, card=replace(first.card, pcm=(48000, 2), pcm_endpoint="pcm0p"),
                         session=replace(first.session, ae9_test_links=("FL", "FR")))
         lost = replace(ready, session=replace(ready.session, ae9_test_links=()))
@@ -225,7 +234,7 @@ class CrystalVoiceTest(TestCase):
             audio.CURRENT.reset(token)
 
     def test_warmup_broken_pipe_still_releases_owned_monitor(self):
-        first = headphones()
+        first = headphones(self)
         first = replace(first, card=replace(first.card, processing="DSP"))
         ready = replace(first, card=replace(first.card, pcm=(48000, 2), pcm_endpoint="pcm0p"),
                         session=replace(first.session, ae9_test_links=("FL", "FR")))
@@ -261,7 +270,7 @@ class CrystalVoiceTest(TestCase):
                     self.assertEqual(audio.TEST_TOKEN.get(), "outer")
 
     def test_monitor_stop_refuses_replaced_card(self):
-        first = headphones()
+        first = headphones(self)
         target = first.capture_target("mic")
         handle, card = MagicMock(), MagicMock()
         with (patch.object(audio, "alsa_target_card", return_value=card),

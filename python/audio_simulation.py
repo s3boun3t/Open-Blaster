@@ -28,7 +28,7 @@ def demo(model, *, snapshot_factory):
     microphone = CaptureSource(CaptureTarget("AE9", pci, "mic", 23, 123, generation, model="ae9"),
                                "ACM · Microphone", "running", None, None, ("FL", "FR"), (rate, 2, "S32LE"))
     return snapshot_factory(
-        CardState("ae9", DEMO_CARDS[model], "AE9", pci, "0.14.0",
+        CardState("ae9", DEMO_CARDS[model], "AE9", pci, "0.15.2",
                   "Casque", None, (rate, 2), (rate, 2), True,
                   pcm_format="S32_LE", pcm_endpoint="pcm0p", requested_output="Casque",
                   settings={"output": Setting("Headphones", (), False),
@@ -87,7 +87,7 @@ def _demo_stereo_card(model, *, snapshot_factory):
         playback.update(direct=observed(False), jack_front=observed(True),
                         jack_headphones=observed(False), optical=observed(True), mirror=observed(False))
     card = CardState(
-        model, board.name, board.card_id, device, "0.14.1-zxr" if zxr else "0.14.0",
+        model, board.name, board.card_id, device, "0.15.1-zxr1" if zxr else "0.15.2",
         output="Enceintes", processing="DSP" if zxr else "DSP · SBX actif",
         pcm=pcm[0], capture=pcm[0], mixer_readable=True, pcm_format=pcm[1],
         settings=playback, pcm_endpoint="pcm0p", pcm_confirmed=True, direct_supported=True,

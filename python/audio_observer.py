@@ -123,6 +123,24 @@ class MixerReadback:
             raise
 
 
+def decode_pw_dump(raw):
+    """Decode one inventory or update, leaving removals and metadata values intact."""
+    objects = json.loads(raw)
+    if not isinstance(objects, list):
+        raise ValueError("Invalid pw-dump batch")
+    for obj in objects:
+        if not isinstance(obj, dict):
+            raise ValueError("Invalid pw-dump object")
+        # Newer pw-dump writes unset properties as null. Only filter the
+        # object's property maps, never route parameters or metadata entries.
+        for owner in (obj, obj.get("info")):
+            if isinstance(owner, dict):
+                props = owner.get("props")
+                if isinstance(props, dict) and None in props.values():
+                    owner["props"] = {key: value for key, value in props.items() if value is not None}
+    return objects
+
+
 def graph_kind(obj):
     return obj.get("type", "").rsplit(":", 1)[-1]
 
@@ -354,7 +372,10 @@ class GraphMonitor:
             # pw-dump's top-level array terminates at a column-zero ']'.
             # Nested structures are indented, JSON strings escape newlines.
             while (end := self.buffer.find(b"\n]\n")) >= 0:
-                batch = json.loads(self.buffer[:end + 2])
+                # Newer pw-dump puts a comma on its own line between arrays.
+                # Keep it buffered until the following array is complete.
+                start = 2 if self.objects is not None and self.buffer.startswith(b",\n") else 0
+                batch = decode_pw_dump(self.buffer[start:end + 2])
                 del self.buffer[:end + 3]
                 if not self.apply(batch):
                     raise ValueError("PipeWire metadata changed; renew inventory")

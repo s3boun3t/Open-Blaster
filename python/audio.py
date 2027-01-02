@@ -4,7 +4,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial, wraps
-import json
 import logging
 import os
 from pathlib import Path
@@ -27,7 +26,7 @@ from audio_types import (
 from audio_math import confirmed_gains, route_gains, scaled_gains, stereo_balance
 from audio_simulation import DEMO_CARDS, demo as _simulate_demo, _demo_stereo_card as _simulate_stereo_card
 from audio_writer import CURRENT, Operation, WriteRefused
-from audio_observer import OBSERVATION
+from audio_observer import OBSERVATION, decode_pw_dump
 # Keep the audio.* entry points while passing the existing read substitutions at call time.
 from audio_core import card_readback as _card_readback, graph as _graph
 from audio_core import zxr_routing
@@ -307,7 +306,7 @@ def fresh_objects():
     if raw is None:
         return None
     try:
-        objects = json.loads(raw)
+        objects = decode_pw_dump(raw)
     except ValueError:
         return None
     return None if use_direct and time.monotonic() >= deadline else objects
@@ -767,9 +766,9 @@ def observe_audio():
             observer.drop_mixer()
         return Snapshot(None, "La carte audio a changé. Nouvelle détection au prochain relevé.")
     if writer := CURRENT.get():
-        identity = (card.key, card.id, card.index, pci, state.module_build_id, state.driver, state.module_srcversion)
-        if card.key == "ae9":
-            identity += state.pci_id, state.subsystem_id
+        # Losing the module or the fork's capabilities also invalidates pending writes.
+        identity = (card.key, card.id, card.index, pci, state.module_build_id, state.driver,
+                    state.module_srcversion, state.pci_id, state.subsystem_id, _targets.driver_ready(state))
         writer.check_card_identity(identity)
     return Snapshot(state, "Carte détectée", session)
 

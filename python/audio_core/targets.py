@@ -21,9 +21,17 @@ from .graph import graph_index, object_serial
 PROCESSING_MODES = ("DSP", "SBX", "Direct")
 
 
+def driver_ready(card):
+    if card.key == "zxr":
+        return zxr_card.driver_ready(card)
+    if card.key == "ae9":
+        return card.module == ae9.DRIVER and ae9_card.controls_supported(card.driver)
+    return card.module == ae9.DRIVER and common.driver_supported(card.key, card.driver)
+
+
 def playback_target(snapshot):
     card, session = snapshot.card, snapshot.session
-    if snapshot.simulated or not card or not card.pci or not session:
+    if snapshot.simulated or not card or not card.pci or not session or not driver_ready(card):
         return None
     if card.key == "ae9":
         route = session.ae9_analog_route
@@ -47,8 +55,6 @@ def playback_target(snapshot):
     if not route:
         return None
     if card.key == "zxr":
-        if not zxr_card.driver_ready(card):
-            return None
         if zxr_card.separate_pcms(card) and (
                 not route.profile_name or session.zxr_device != (route.device_id, route.device_serial, route.profile)):
             return None
@@ -314,7 +320,7 @@ def ae9_playback_pcm(snapshot, *, optical=False):
 
 def capture_target(snapshot, key):
     target = snapshot.identified_capture(key)
-    if not target:
+    if not target or not driver_ready(snapshot.card):
         return None
     if snapshot.card.key == "ae9":
         binding = target.binding
@@ -414,8 +420,9 @@ def native_optical_blocker(card, session):
         direct = ae9_card.active_value(card.settings, "direct")
         if direct is None or not card.processing:
             return tr("Control unavailable for this output.")
-        if (direct or card.processing == "Direct") and card.pcm and card.pcm[0] in (44100, 88200):
-            return tr("S/PDIF is silent during Direct playback at 44.1 or 88.2 kHz on the AE-7.")
+        # Since 0.15.2 Direct PCM no longer silences PCM 4. Native DSD still does.
+        if card.pcm and card.pcm_format != "S32_LE":
+            return tr("PCM format unconfirmed")
     pcm, encoding = card.optical_pcm
     if pcm is None:
         if encoding is None and not session.optical_running:
@@ -509,7 +516,7 @@ def optical_active(session):
 
 def application_stream(snapshot, target):
     if (target is None or snapshot.simulated or not snapshot.session or not snapshot.card
-            or snapshot.card.key not in ("ae7", "zxr", "ae9") or snapshot.card.key != target.model or snapshot.generation is None
+            or not driver_ready(snapshot.card) or snapshot.card.key != target.model or snapshot.generation is None
             or target.generation != snapshot.generation):
         return None
     if target.model == "zxr":
@@ -699,11 +706,9 @@ def zxr_direct_clock_ready(snapshot):
 
 
 def rate_card_key(card):
-    if not card or not card.pci or not card.pci_id or not card.subsystem_id:
+    if not card or not card.pci or not card.pci_id or not card.subsystem_id or not driver_ready(card):
         return None
-    ae7_clock = (card.key == "ae7" and card.module in (None, ae9.DRIVER)
-                 and (0, 13, 1) <= common.driver_version(card.driver) < (1,))
-    if ae7_clock or zxr_rate_driver(card) or (card.key == "ae9" and card.ae9_rates and card.ae9_model_confirmed):
+    if card.key in ("ae7", "zxr") or (card.key == "ae9" and card.ae9_rates and card.ae9_model_confirmed):
         return f"{card.key}:{card.pci}:{card.pci_id}:{card.subsystem_id}"
     return None
 

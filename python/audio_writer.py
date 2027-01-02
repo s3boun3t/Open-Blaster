@@ -15,7 +15,7 @@ from threading import Event, Lock
 from rate_preferences import RatePlan
 
 from i18n import gettext_text as tr
-from cards import ae9 as ae9_card
+from cards import ae9 as ae9_card, common, zxr as zxr_card
 from audio_observer import AudioObserver
 from pipewire_native import require_pipewire
 LOG = logging.getLogger("open_blaster.writer")
@@ -156,12 +156,17 @@ class AudioWriter:
         self.closing.set()
 
     def require_writable_card(self, scope=None):
+        identity = self.card_identity
+        if identity is not None:
+            if len(identity) != 10:
+                raise WriteRefused(tr("Audio connection renewed. Request canceled."))
+            model, _, _, pci, _, version, source, device, subsystem, ready = identity
+            if (ready is not True or not common.driver_supported(model, version)
+                    or model == "zxr" and not zxr_card.matches_hardware(pci, source, device, subsystem)):
+                raise WriteRefused(tr("Audio connection renewed. Request canceled."))
         if scope:
-            if (self.card_identity and len(self.card_identity) == 9 and self.card_identity[0] == "ae9"
-                    and ae9_card.controls_supported(self.card_identity[5])
-                    and (scope not in ("acm_output", "sink") or ae9_card.single_port_driver(self.card_identity[5]))
-                    and self.card_identity[-2] in ("1102:0010", "1102:0012")
-                    and self.card_identity[-1] == "1102:0071"
+            if (identity and model == "ae9"
+                    and ae9_card.matches_hardware(pci, device, subsystem)
                     and scope in ("master", "stream", "output", "acm_output", *ae9_card.ACM_SWITCHES, *ae9_card.FORMAT_CHOICES, *ae9_card.CAPTURE_WRITES,
                                   *ae9_card.DSP_CONTROLS, *ae9_card.SETUP_CONTROLS,
                                   "source", "sink", "capture_node", "capture_route", "capture_stream", "clock")):
@@ -339,6 +344,7 @@ class AudioWriter:
         # Called under the PipeWire and emission locks. Kit rechecks the
         # prepared descriptor and open ALSA card immediately before the ioctl.
         def admit():
+            self.require_writable_card(self.ae9_scope)
             if (self.closing.is_set() or self.generation != self.bound_generation
                     or self.card_identity != self.ae9_card
                     or (card.key, card.id, card.index) != self.ae9_card[:3]

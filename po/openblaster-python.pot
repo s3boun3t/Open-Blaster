@@ -5124,8 +5124,17 @@ msgid "Nominal quantum"
 msgstr ""
 
 #: python/overview.py
+msgid "Creative driver or version unconfirmed"
+msgstr ""
+
+#: python/overview.py
 #, python-brace-format
-msgid "ZxR driver required · {version} or newer"
+msgid "Stable Creative driver {minimum} or newer required (0.x series)"
+msgstr ""
+
+#: python/overview.py
+#, python-brace-format
+msgid "ZxR driver {minimum} or a newer compatible version · temporary exception {exception}"
 msgstr ""
 
 #: python/overview.py
@@ -5440,8 +5449,4 @@ msgstr ""
 
 #: python/audio_core/targets.py
 msgid "PCM 4 or IEC958 audio mode unconfirmed"
-msgstr ""
-
-#: python/audio_core/targets.py
-msgid "S/PDIF is silent during Direct playback at 44.1 or 88.2 kHz on the AE-7."
 msgstr ""

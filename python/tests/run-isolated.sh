@@ -114,6 +114,8 @@ print("Relevé de simulation AE-9 confirmé.")
             app=$!
             trap "kill -TERM $app 2>/dev/null || true" EXIT
             timeout 8 xdotool search --sync --onlyvisible --pid "$app" --name "^Open Blaster"
+            test "$(cat "/proc/$app/comm")" = open-blaster
+            test "/proc/$app/exe" -ef /usr/bin/python3
             kill -TERM "$app"
             status=0
             wait "$app" || status=$?

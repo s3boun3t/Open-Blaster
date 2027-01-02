@@ -122,8 +122,7 @@ def fixture(model, direct=False, phones=False):
     if model == "ae9":
         base = sample(False)
         route = base.session.ae9_analog_route
-        selected = next(p for p in route.routes if p.output == port)
-        route = replace(route, output=port, active_index=selected.index, name=selected.name)
+        route = replace(route, output=port, routes=())
         return with_route(base, route, port)
     base = Driver("Direct" if direct else "DSP", 48000, expanded=True).observe()
     ports = (audio.OutputRoute(1, "ae7-mint-speakers-stereo", "Enceintes"),
@@ -171,7 +170,7 @@ class Session:
         card = self.base.card
         if model == "ae9":
             self.writer.check_card_identity((model, card.alsa, 0, card.pci, card.module_build_id, card.driver,
-                                             card.module_srcversion, card.pci_id, card.subsystem_id))
+                                             card.module_srcversion, card.pci_id, card.subsystem_id, True))
         self.hub = Probe(stack, "hub")
         self.device = self.hub.create("device", "private-device")
         route = self.base.session.ae9_analog_route or self.base.session.playback_route
@@ -341,7 +340,21 @@ class Session:
         target = before.playback_target()
         event("switch", model=self.model, value=value, mode=audio.requested_processing(before.card),
               outputs=audio.choices_for(before, "output"), route=str(target.route), pcm=before.card.pcm)
-        if profile or not mode:
+        if self.model == "ae9" and not mode:
+            # One ACP port since 0.15.0. Only the simulated ALSA selection changes.
+            def select(sample, bound, key, requested, basis):
+                assert bound == target and key == "output" and requested == value
+                assert basis == audio.ae9_switch_basis(sample)
+                self.phones = requested == "Casque"
+                self.base = fixture("ae9", phones=self.phones)
+                return self.observe(), None
+
+            with patch.object(audio, "change_ae9_scalar", side_effect=select):
+                after, error = self.writer.run(audio.change_setting, target, setting="output",
+                                               value=value, mint_expected=audio.ae9_switch_basis(before))
+            assert not error, error
+            self.confirm_device(target.route)
+        elif profile or not mode:
             expected = (target.route.alternate_profile if profile else
                         next(p.index for p in target.route.routes if p.output == value))
             kind = "Profile" if profile else "Route"

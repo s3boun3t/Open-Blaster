@@ -229,20 +229,38 @@ class RatePreferenceGtkTest(unittest.TestCase):
 
 
 
+def historical_zxr(test):
+    """Keep the former PCM 0 Direct scenarios isolated from current admission."""
+    ready = audio.zxr_card.driver_ready
+
+    def legacy(card):
+        if card and card.key == "zxr" and card.driver == "0.14.1-zxr":
+            return bool(card.module == audio.ae9.DRIVER and card.module_srcversion
+                        and card.pci_id == "1102:0012" and card.subsystem_id in ("1102:0010", "1102:0033"))
+        return ready(card)
+
+    test.enterContext(patch.object(audio.zxr_card, "driver_ready", side_effect=legacy))
+
+
 def zxr(mode="DSP", generation=7, clock=None):
     base = ae7()
-    route = replace(base.session.playback_route, name="creative-zxr-output;output-speaker")
+    route = replace(base.session.playback_route, name="creative-zxr-output;output-speaker",
+                    profile_name="output:stereo-fallback+input:stereo-fallback")
     settings = {
+        "card_answering": audio.Setting(True, (), False),
         "output": audio.Setting("Direct Stereo" if mode == "Direct" else "Speakers",
                                 ("Headphones", "Speakers", "Direct Stereo"), True),
         "direct_output": audio.Setting("Speakers", ("Headphones", "Speakers"), True),
         "sbx_master": audio.Setting(mode == "SBX", (False, True), True),
     }
     card = replace(base.card, key="zxr", name="ZxR", alsa="ZxR", pci_id="1102:0012", subsystem_id="1102:0010",
-                   module="snd_hda_codec_creative_ae9", driver="0.14.1-zxr", module_srcversion="ABC",
+                   module="snd_hda_codec_creative_ae9", driver="0.14.1-zxr" if mode == "Direct" else "0.15.1-zxr1",
+                   module_srcversion="ABC",
+                   zxr_dma_state="active", zxr_dma_quiesce=True,
                    requested_output="Enceintes", settings=settings, pcm=None, processing=None)
     session = replace(base.session, default_sink="ZxR", analog_sink="ZxR", default_output="analogique",
                       analog_node=route.node_id, playback_route=route, playback_active=False, node_rate=None,
+                      zxr_device=(route.device_id, route.device_serial, route.profile),
                       graph_clock=clock or rates.GraphClock(0, 0, (44100, 48000, 88200, 96000, 192000), 32, 2048))
     return replace(base, card=card, session=session, generation=generation,
                    clock_observation=(8, rates.RatePlan(0, 0)))
@@ -380,6 +398,9 @@ class ZxrRoutingTest(unittest.TestCase):
 
 
 class ZxrPolicyTest(unittest.TestCase):
+    def setUp(self):
+        historical_zxr(self)
+
     def test_explicit_quantum_at_192_khz_is_exact_in_automatic_and_fixed_modes(self):
         sample = zxr("Direct")
         sample = replace(sample, card=replace(sample.card, pcm=(192000, 2), pcm_endpoint="pcm0p",

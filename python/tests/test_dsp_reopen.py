@@ -15,9 +15,9 @@ DSP_RATES = (48000,)
 
 def snapshot(rate, *, node_rate=None):
     card = audio.CardState(
-        "ae7", "AE-7", "AE7", "0000:07:00.0", "0.13.1", "Enceintes",
+        "ae7", "AE-7", "AE7", "0000:07:00.0", "0.15.2", "Enceintes",
         "Direct" if rate != 48000 else "DSP", (rate, 2),
-        mixer_readable=True, master_writable=True, switch_writable=True,
+        module=audio.ae9.DRIVER, mixer_readable=True, master_writable=True, switch_writable=True,
         settings={"direct": audio.Setting(False, (False, True), True)},
     )
     session = audio.Session("AE-7", "AE-7", (65, False), None, (), ROUTE, 2,

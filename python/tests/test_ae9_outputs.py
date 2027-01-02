@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import audio
 from audio_writer import AudioWriter, Operation, WriteRefused
 from overview import Gdk, Gio, Gtk, Overview, selected_output
-from test_ae9_master import ae9_sample, channel_state
+from test_ae9_master import ae9_sample, channel_state, historical_ae9
 
 
 def with_route(snapshot, route, requested):
@@ -34,7 +34,7 @@ class Ae9OutputsTest(TestCase):
         self.headphones = audio.OutputRoute(3, "creative-ae9-headphones", "Casque")
         self.stereo = replace(base, routes=(self.speakers, self.headphones),
                               alternate_profile=6, alternate_profile_name=audio.ae9_card.ACP_SURROUND[0])
-        self.phones = replace(self.stereo, output="Casque", name=self.headphones.name, active_index=3,
+        self.phones = replace(self.stereo, output="Casque", active_index=3,
                               alternate_profile=None, alternate_profile_name=None)
         self.surround = replace(self.stereo, profile=6, profile_name=audio.ae9_card.ACP_SURROUND[0],
                                 node_id=26, serial=126, routes=(self.speakers,),
@@ -435,13 +435,25 @@ class Ae9OutputsTest(TestCase):
         self.assertIsNone(read("Casque"))
 
     def test_upstream_switch_is_one_prepared_alsa_write_on_the_same_port(self):
-        self.check_switch_is_one_prepared_alsa_write_on_the_same_port("0.15.0")
+        for version in ("0.15.2", "0.15.10"):
+            with self.subTest(version=version):
+                self.check_switch_is_one_prepared_alsa_write_on_the_same_port(version)
 
-    def test_upstream_0151_switch_is_one_prepared_alsa_write_on_the_same_port(self):
-        self.check_switch_is_one_prepared_alsa_write_on_the_same_port("0.15.1")
-
-    def test_zxr_fork_switch_on_ae9(self):
-        self.check_switch_is_one_prepared_alsa_write_on_the_same_port("0.15.1-zxr1")
+    def test_unqualified_driver_cannot_follow_or_switch_output(self):
+        for version in ("0.15.0", "0.15.1", "0.15.1-zxr1", "0.15.2-rc1", "0.14.1-zxr", None):
+            before = with_route(replace(self.before, card=replace(self.before.card, driver=version)),
+                                replace(self.stereo, name="analog-output", routes=()), "Enceintes")
+            with self.subTest(version=version):
+                self.assertIsNone(before.playback_target())
+                self.assertTrue(before.ae9_command_blocker(before, "identity"))
+                self.assertFalse(audio.choices_for(before, "output"))
+                pending = with_route(before, self.stereo, "Casque")
+                self.writer.ae9_output_sample = pending
+                self.writer.ae9_follow_pending = True
+                with patch.object(audio, "observe", return_value=pending):
+                    audio.refresh_ae9_output()
+                self.assertFalse(self.writer.ae9_follow_pending)
+                self.writer.enqueue.assert_not_called()
 
     def check_switch_is_one_prepared_alsa_write_on_the_same_port(self, version):
         route = replace(self.stereo, name="analog-output", routes=())
@@ -470,7 +482,7 @@ class Ae9OutputsTest(TestCase):
         self.assertEqual(handle.set.call_args.args, (control, "Headphones"))
         self.writer.enqueue.assert_not_called()
         self.writer.reset_mock()
-        for invalid in (replace(before, card=replace(before.card, driver="0.15.2")),
+        for invalid in (replace(before, card=replace(before.card, driver="0.15.3")),
                         replace(before, card=replace(before.card, module="snd_hda_codec_ca0132")),
                         replace(before, session=replace(before.session, ae9_analog_route=None))):
             with patch.object(audio, "observe", return_value=invalid):
@@ -482,18 +494,12 @@ class Ae9OutputsTest(TestCase):
                                                        "Enceintes"), "output"))
 
     def test_upstream_terminal_output_scope_checks_version_descriptor_and_value(self):
-        self.check_terminal_output_scope_checks_version_descriptor_and_value("0.15.0")
-
-    def test_upstream_0151_terminal_output_scope_checks_version_descriptor_and_value(self):
-        self.check_terminal_output_scope_checks_version_descriptor_and_value("0.15.1")
-
-    def test_zxr_fork_terminal_output_on_ae9(self):
-        self.check_terminal_output_scope_checks_version_descriptor_and_value("0.15.1-zxr1")
+        self.check_terminal_output_scope_checks_version_descriptor_and_value("0.15.2")
 
     def check_terminal_output_scope_checks_version_descriptor_and_value(self, version):
         writer = AudioWriter()
         writer.card_identity = writer.ae9_card = ("ae9", "AE9", 1, self.before.card.pci,
-                                                 None, version, None, "1102:0010", "1102:0071")
+                                                 None, version, None, "1102:0010", "1102:0071", True)
         writer.generation = writer.bound_generation = 7
         writer.ae9_scope = "acm_output"
         card = SimpleNamespace(key="ae9", id="AE9", index=1)
@@ -517,7 +523,15 @@ class Ae9OutputsTest(TestCase):
         with self.assertRaises(WriteRefused):
             writer.require_writable_card("acm_output")
 
+    def historical_ports(self):
+        self.stereo = replace(self.stereo, name=self.speakers.name)
+        self.phones = replace(self.phones, name=self.headphones.name)
+        self.surround = replace(self.surround, name=self.speakers.name)
+        self.before = historical_ae9(self, with_route(self.before, self.stereo, "Enceintes"))
+        self.target = self.before.playback_target()
+
     def test_output_same_idempotent_and_convergence_after_event(self):
+        self.historical_ports()
         self.assertEqual(self.apply("output", "Enceintes", [self.before]), (self.before, None))
         self.writer.bound.assert_not_called()
         transition = with_route(self.before, self.phones, "Enceintes")
@@ -531,6 +545,7 @@ class Ae9OutputsTest(TestCase):
         self.writer.finish.assert_called_once()
 
     def test_profile_requires_replacement_on_same_parent_and_preserves_scope(self):
+        self.historical_ports()
         after = with_route(self.before, self.surround, "Enceintes")
         self.assertEqual(self.apply("stream_layout", 6, [self.before, self.before, after]), (after, None))
         self.writer.enqueue.assert_called_once_with(self.connection, 41, Operation.AE9_PROFILE, 6, 0)
@@ -540,6 +555,7 @@ class Ae9OutputsTest(TestCase):
             self.assertTrue(self.apply("stream_layout", 6, [self.before, self.before, sample])[1])
 
     def test_refusals_do_not_send_or_retry(self):
+        self.historical_ports()
         for changed in (replace(self.before, generation=8), with_route(self.before, self.stereo, "Casque"),
                         replace(self.before, card=replace(self.before.card, settings=dict(
                             self.before.card.settings, acm_headphones=audio.Setting(False, (), False)))),
@@ -551,6 +567,7 @@ class Ae9OutputsTest(TestCase):
         self.writer.enqueue.assert_called_once()
 
     def test_external_acm_request_follows_same_mapping_once(self):
+        self.historical_ports()
         pending = with_route(self.before, self.stereo, "Casque")
         # A long ACM knob press changes the ALSA request independently of ACP.
         self.writer.ae9_output_sample = None
@@ -566,6 +583,7 @@ class Ae9OutputsTest(TestCase):
         self.assertFalse(self.writer.ae9_follow_pending)
 
     def test_incremental_acm_follow_retains_mint_convergence_window(self):
+        self.historical_ports()
         pending = with_route(self.before, self.stereo, "Casque")
         after = with_route(self.before, self.phones, "Casque")
         self.writer.ae9_output_sample = self.before
@@ -583,6 +601,7 @@ class Ae9OutputsTest(TestCase):
         self.assertFalse(self.writer.ae9_follow_pending)
 
     def test_external_route_first_and_initial_mismatch_do_not_trigger_auto_write(self):
+        self.historical_ports()
         divergent = with_route(self.before, self.phones, "Enceintes")
         self.writer.ae9_output_sample = None
         self.writer.ae9_follow_pending = False
@@ -592,6 +611,7 @@ class Ae9OutputsTest(TestCase):
         self.writer.enqueue.assert_not_called()
 
     def test_hardware_switch_timeout_does_not_repeat_and_can_be_recovered(self):
+        self.historical_ports()
         pending = with_route(self.before, self.stereo, "Casque")
         self.writer.ae9_output_sample = self.before
         self.writer.ae9_follow_pending = False
@@ -608,6 +628,7 @@ class Ae9OutputsTest(TestCase):
         self.writer.enqueue.assert_called_once()
 
     def test_surround_external_headphone_request_offers_stereo_recovery(self):
+        self.historical_ports()
         pending = with_route(self.before, self.surround, "Casque")
         self.assertFalse(pending.playback_target().volume)
         self.assertEqual(audio.choices_for(pending, "stream_layout"), (2,))
@@ -618,6 +639,7 @@ class Ae9OutputsTest(TestCase):
         self.writer.enqueue.assert_called_once_with(self.connection, 41, Operation.AE9_PROFILE, 1, 0)
 
     def test_foreign_default_and_insertion_change_cancel_acp_write(self):
+        self.historical_ports()
         for session in (replace(self.before.session, ae9_defaults=(("other",), ("mic",), ("mic",))),
                         replace(self.before.session, ae9_defaults=(("analog",), ("other",), ("mic",)))):
             changed = replace(self.before, session=session)
@@ -668,7 +690,7 @@ class Ae9OutputsTest(TestCase):
     def test_acm_terminal_admission_checks_descriptor_scope_and_generation(self):
         writer = AudioWriter()
         writer.card_identity = writer.ae9_card = ("ae9", "AE9", 1, self.before.card.pci,
-                                                 None, "0.14.1-zxr", None, "1102:0010", "1102:0071")
+                                                 None, "0.15.2", None, "1102:0010", "1102:0071", True)
         writer.generation = writer.bound_generation = 7
         writer.ae9_scope = "acm_auto"
         card = SimpleNamespace(key="ae9", id="AE9", index=1)

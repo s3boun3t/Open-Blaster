@@ -13,13 +13,13 @@ from .common import EQ_BAND_KEYS, EQ_GAINS
 PCI_IDS = ("1102:0010", "1102:0012")
 SUBSYSTEM_ID = "1102:0071"
 MODEL_NAME = "Sound Blaster AE-9"
-# Both driver families use a single ACP port from 0.15 onwards.
+# The supported releases use a single ACP port.
 def single_port_driver(version):
-    return common.driver_version(version) >= (0, 15, 0)
+    return common.driver_supported("ae9", version)
 
 
 def controls_supported(version):
-    return version == "0.14.1-zxr" or single_port_driver(version)
+    return single_port_driver(version)
 
 
 UPSTREAM_OUTPUT_PORT = "analog-output"
